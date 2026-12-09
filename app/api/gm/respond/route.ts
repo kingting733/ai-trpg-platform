@@ -20,8 +20,11 @@ import {
   checkObjectiveProgress,
   incompleteObjectives,
   applyVerdict,
+  appendPendingObjectiveTurn,
+  coercePendingObjectiveTurns,
   Objective,
   ObjectiveProgress,
+  PendingObjectiveTurn,
 } from "@/lib/ai/objectives";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import {
@@ -65,6 +68,23 @@ import {
 function npcWound(hp: number, max: number): string {
   const r = max > 0 ? hp / max : 0;
   return r > 0.66 ? "輕傷" : r > 0.33 ? "負傷" : "重傷，搖搖欲墜";
+}
+
+let loggedMissingPendingObjectiveTurnsCol = false;
+
+function logMissingPendingObjectiveTurnsColOnce(detail?: string): void {
+  if (loggedMissingPendingObjectiveTurnsCol) return;
+  loggedMissingPendingObjectiveTurnsCol = true;
+  console.warn(
+    `[objectives:pending] rooms.pending_objective_turns column is missing (run supabase/migrations/add_pending_objective_turns.sql manually) — treating as no pending turns.${detail ? ` (${detail})` : ""}`
+  );
+}
+
+function isMissingPendingTurnsColumnError(e: { code?: string; message?: string } | null | undefined): boolean {
+  if (!e) return false;
+  if (e.code === "42703" || e.code === "PGRST204") return true;
+  const m = (e.message ?? "").toLowerCase();
+  return m.includes("pending_objective_turns") && (m.includes("does not exist") || m.includes("schema cache"));
 }
 
 export async function POST(request: Request) {
@@ -2200,14 +2220,54 @@ export async function POST(request: Request) {
       }
 
       if (sharedObjectives.length > 0) {
+        let pendingTurnsSupported = Object.prototype.hasOwnProperty.call(room, "pending_objective_turns");
+        let pendingTurns: PendingObjectiveTurn[] = [];
+        if (!pendingTurnsSupported) {
+          logMissingPendingObjectiveTurnsColOnce();
+        } else {
+          pendingTurns = coercePendingObjectiveTurns((room as Record<string, unknown>).pending_objective_turns);
+          try {
+            const { data: freshPendingRow, error: pendingReadErr } = await admin
+              .from("rooms")
+              .select("pending_objective_turns")
+              .eq("id", roomId)
+              .maybeSingle();
+            if (pendingReadErr) {
+              if (isMissingPendingTurnsColumnError(pendingReadErr)) {
+                pendingTurnsSupported = false;
+                pendingTurns = [];
+                logMissingPendingObjectiveTurnsColOnce(pendingReadErr.message);
+              } else {
+                console.error(
+                  `[objectives:pending] could not refresh pending_objective_turns for room=${roomId}; using request-start snapshot:`,
+                  pendingReadErr.message
+                );
+              }
+            } else if (freshPendingRow && Object.prototype.hasOwnProperty.call(freshPendingRow, "pending_objective_turns")) {
+              pendingTurns = coercePendingObjectiveTurns((freshPendingRow as Record<string, unknown>).pending_objective_turns);
+            }
+          } catch (err) {
+            console.error(
+              `[objectives:pending] unexpected error reading pending_objective_turns for room=${roomId}:`,
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+
         const verdict = await checkObjectiveProgress(
           incompleteObjectives(sharedObjectives, sharedProgress),
           storyLogSoFar,
           actionText,
           actingName,
           gmResponse.narration,
-          sharedProgress
+          sharedProgress,
+          pendingTurns
         );
+        // Note: completions recovered from `pendingTurns` are stamped with the
+        // current turn's `actingName` and `room.current_round` rather than the
+        // original unjudged turn's actor/round. Intentional: the judge returns
+        // a flat list of completed ids across current + pending turns, and
+        // objective completion is team-wide.
         const applied = applyVerdict(sharedObjectives, sharedProgress, verdict, actingName, room.current_round);
         if (applied.changed) {
           sharedProgress = applied.progress;
@@ -2237,6 +2297,60 @@ export async function POST(request: Request) {
               mergedProgress
             );
             await supabase.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+          }
+        }
+
+        if (pendingTurnsSupported) {
+          if (verdict.judged === false) {
+            const nextPending = appendPendingObjectiveTurn(pendingTurns, {
+              round: room.current_round,
+              actor: actingName,
+              action: actionText,
+              narration: gmResponse.narration,
+            });
+            try {
+              const { error: pendingWriteErr } = await admin
+                .from("rooms")
+                .update({ pending_objective_turns: nextPending })
+                .eq("id", roomId);
+              if (pendingWriteErr) {
+                if (isMissingPendingTurnsColumnError(pendingWriteErr)) {
+                  logMissingPendingObjectiveTurnsColOnce(pendingWriteErr.message);
+                } else {
+                  console.error(
+                    `[objectives:pending] failed to persist pending_objective_turns for room=${roomId}:`,
+                    pendingWriteErr.message
+                  );
+                }
+              }
+            } catch (err) {
+              console.error(
+                `[objectives:pending] unexpected error persisting pending_objective_turns for room=${roomId}:`,
+                err instanceof Error ? err.message : err
+              );
+            }
+          } else if (pendingTurns.length > 0) {
+            try {
+              const { error: pendingClearErr } = await admin
+                .from("rooms")
+                .update({ pending_objective_turns: [] })
+                .eq("id", roomId);
+              if (pendingClearErr) {
+                if (isMissingPendingTurnsColumnError(pendingClearErr)) {
+                  logMissingPendingObjectiveTurnsColOnce(pendingClearErr.message);
+                } else {
+                  console.error(
+                    `[objectives:pending] failed to clear pending_objective_turns for room=${roomId}:`,
+                    pendingClearErr.message
+                  );
+                }
+              }
+            } catch (err) {
+              console.error(
+                `[objectives:pending] unexpected error clearing pending_objective_turns for room=${roomId}:`,
+                err instanceof Error ? err.message : err
+              );
+            }
           }
         }
         // No player-visible "✓ 目標達成" line: objective wording is GM-internal

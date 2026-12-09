@@ -46,6 +46,63 @@ export interface ObjectiveVerdict {
   completed: string[];
   /** id → cumulative progress note, for objectives that advanced but are not done. */
   notes: Record<string, string>;
+  /**
+   * False when the judge failed to produce a parseable verdict (empty AI
+   * response after retry, or invalid JSON), signalling the caller to carry this
+   * turn forward in `rooms.pending_objective_turns`.
+   */
+  judged?: boolean;
+}
+
+/** An earlier turn whose objective check failed and must be judged on catch-up. */
+export interface PendingObjectiveTurn {
+  round: number;
+  actor: string;
+  action: string;
+  narration: string;
+}
+
+/** Maximum number of unjudged turns retained on a room row. */
+export const MAX_PENDING_OBJECTIVE_TURNS = 3;
+
+/** Truncation cap for stored narration on an unjudged turn. */
+export const PENDING_TURN_NARRATION_MAX = 600;
+
+/** Per-attempt HTTP timeout passed to `callAI` by `checkObjectiveProgress`. */
+const JUDGE_TIMEOUT_MS = 8_000;
+
+/** Safely coerce raw JSONB from `rooms.pending_objective_turns`. */
+export function coercePendingObjectiveTurns(raw: unknown): PendingObjectiveTurn[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: PendingObjectiveTurn[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const round = typeof rec.round === "number" && Number.isFinite(rec.round) ? rec.round : 0;
+    const actor = typeof rec.actor === "string" ? rec.actor : "";
+    const action = typeof rec.action === "string" ? rec.action : "";
+    const narration = typeof rec.narration === "string" ? rec.narration.slice(0, PENDING_TURN_NARRATION_MAX) : "";
+    if (!action && !narration) continue;
+    valid.push({ round, actor, action, narration });
+  }
+  return valid.slice(-MAX_PENDING_OBJECTIVE_TURNS);
+}
+
+/**
+ * Append an unjudged turn (truncating `narration` to ~600 chars) and keep only
+ * the most recent 3 entries so `pending_objective_turns` never grows unbounded.
+ */
+export function appendPendingObjectiveTurn(
+  existing: PendingObjectiveTurn[],
+  turn: PendingObjectiveTurn
+): PendingObjectiveTurn[] {
+  const normalized: PendingObjectiveTurn = {
+    round: turn.round,
+    actor: turn.actor,
+    action: turn.action,
+    narration: turn.narration.slice(0, PENDING_TURN_NARRATION_MAX),
+  };
+  return [...existing, normalized].slice(-MAX_PENDING_OBJECTIVE_TURNS);
 }
 
 /** Hard cap on a stored progress note. Long notes are a sign the judge is narrating, not tracking. */
@@ -142,6 +199,8 @@ export async function callAI(
    *  too rigid for anything generative (it makes repeated calls with similar
    *  inputs return near-identical text). */
   temperature = 0.1,
+  /** Optional per-request HTTP timeout in ms. Omit for no timeout (default). */
+  timeoutMs?: number,
 ): Promise<string> {
   const provider = process.env.AI_PROVIDER ?? "deepseek";
   // Use AI_CLASSIFY_MODEL (fast non-thinking model) — objective checking is
@@ -154,8 +213,12 @@ export async function callAI(
     return "";
   }
 
+  const makeSignal = () =>
+    typeof timeoutMs === "number" && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+
   try {
     if (provider === "anthropic") {
+      const signal = makeSignal();
       const res = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: {
@@ -169,6 +232,7 @@ export async function callAI(
           messages: [{ role: "user", content: user }],
           max_tokens: maxTokens,
         }),
+        ...(signal ? { signal } : {}),
       });
       if (!res.ok) {
         console.error(`[${label}] callAI HTTP ${res.status} ${res.statusText} (model=${model}) — returning empty result.`);
@@ -196,6 +260,7 @@ export async function callAI(
     // `thinking` is resolved ONCE and reused by the retry below, which flips it
     // off. Returns the parsed body so the caller can inspect usage.
     const post = async (frag: Record<string, unknown>) => {
+      const signal = makeSignal();
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
@@ -206,6 +271,7 @@ export async function callAI(
           temperature,
           ...frag,
         }),
+        ...(signal ? { signal } : {}),
       });
       return res;
     };
@@ -327,6 +393,52 @@ Return ONLY valid JSON, no markdown:
 }
 
 /**
+ * Build the `user` message for `checkObjectiveProgress`. Exported as a pure
+ * helper so tests can assert section ordering offline: `pendingTurns` MUST sit
+ * outside (after) `THIS TURN —`, never nested under the `RECENT STORY (context
+ * only — do NOT judge completion from this)` block.
+ */
+export function buildObjectiveJudgeUserPrompt(
+  incomplete: Objective[],
+  recentLog: string[],
+  playerAction: string,
+  actingCharacter: string,
+  gmNarration: string,
+  progress: ObjectiveProgress,
+  pendingTurns: PendingObjectiveTurn[] = []
+): string {
+  const checklist = incomplete
+    .map((o) => {
+      const note = progress[o.id]?.note;
+      return `- ${o.id}: ${o.text}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
+    })
+    .join("\n");
+
+  const pendingBlock =
+    pendingTurns.length > 0
+      ? `\n\n---\nEARLIER TURNS THAT WERE NEVER JUDGED (judge these too, same rules as THIS TURN):\n` +
+        pendingTurns
+          .map(
+            (t) =>
+              `[Round ${t.round}] ${t.actor}'s ACTION: ${t.action}\nGM NARRATION OF OUTCOME: ${t.narration}`
+          )
+          .join("\n\n")
+      : "";
+
+  return `INCOMPLETE OBJECTIVES:
+${checklist}
+
+RECENT STORY (context only — do NOT judge completion from this):
+${recentLog.slice(-6).join("\n")}
+
+THIS TURN —
+${actingCharacter}'s ACTION: ${playerAction}
+GM NARRATION OF OUTCOME: ${gmNarration}${pendingBlock}
+
+Which objectives were ACTUALLY completed ${pendingTurns.length > 0 ? "THIS turn (or in the EARLIER TURNS THAT WERE NEVER JUDGED above)" : "THIS turn"}, and which multi-step ones advanced? Be strict.`;
+}
+
+/**
  * Given the objectives that are STILL INCOMPLETE, decide which ones the latest
  * action + GM narration just satisfied, and record partial progress on the
  * ones that advanced without finishing.
@@ -344,17 +456,12 @@ export async function checkObjectiveProgress(
   playerAction: string,
   actingCharacter: string,
   gmNarration: string,
-  progress: ObjectiveProgress
+  progress: ObjectiveProgress,
+  pendingTurns: PendingObjectiveTurn[] = []
 ): Promise<ObjectiveVerdict> {
-  const none: ObjectiveVerdict = { completed: [], notes: {} };
+  const none: ObjectiveVerdict = { completed: [], notes: {}, judged: true };
   if (incomplete.length === 0) return none;
-
-  const checklist = incomplete
-    .map((o) => {
-      const note = progress[o.id]?.note;
-      return `- ${o.id}: ${o.text}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
-    })
-    .join("\n");
+  const unjudged: ObjectiveVerdict = { completed: [], notes: {}, judged: false };
 
   const system = `You are an objective-completion judge for a multiplayer RPG. You are given the CURRENTLY-INCOMPLETE objectives (each with any PROGRESS SO FAR recorded on earlier turns), plus ${actingCharacter}'s most recent action and the GM's narration of its outcome. Every objective is team-wide: any character completing it counts for the whole party. Decide (a) which objectives were JUST and ACTUALLY completed on THIS turn, and (b) for multi-step objectives that advanced but did not finish, what the cumulative progress now is.
 
@@ -382,32 +489,35 @@ Never invent objective ids. Only use ids from the list.
 Return ONLY valid JSON, no markdown:
 {"completed":["obj_id", ...],"progress":{"obj_id":"cumulative note", ...}}  // both may be empty`;
 
-  const user = `INCOMPLETE OBJECTIVES:
-${checklist}
-
-RECENT STORY (context only — do NOT judge completion from this):
-${recentLog.slice(-6).join("\n")}
-
-THIS TURN —
-${actingCharacter}'s ACTION: ${playerAction}
-GM NARRATION OF OUTCOME: ${gmNarration}
-
-Which objectives were ACTUALLY completed THIS turn, and which multi-step ones advanced? Be strict.`;
+  const user = buildObjectiveJudgeUserPrompt(
+    incomplete,
+    recentLog,
+    playerAction,
+    actingCharacter,
+    gmNarration,
+    progress,
+    pendingTurns
+  );
 
   // Observability: every no-completion turn should explain WHY (model error vs.
   // bad JSON vs. ids filtered out vs. a genuine "nothing done"), so a creator
   // reporting "objectives never fire" can be diagnosed from logs instead of
   // guessing. Keyed by acting character + the objective ids it was asked about.
   const askedIds = incomplete.map((o) => o.id).join(",");
-  const tag = `objectives:check actor=${actingCharacter} asked=[${askedIds}] action=${JSON.stringify(playerAction.slice(0, 120))} narration=${JSON.stringify(gmNarration.slice(0, 400))}`;
+  const tag = `objectives:check actor=${actingCharacter} asked=[${askedIds}] pending=${pendingTurns.length} action=${JSON.stringify(playerAction.slice(0, 120))} narration=${JSON.stringify(gmNarration.slice(0, 400))}`;
 
   // 800 (not ~50 the JSON needs): if AI_CLASSIFY_MODEL is a reasoning model,
   // hidden thinking tokens are drawn from this budget BEFORE any visible JSON is
   // emitted, so too small a cap yields an empty 200 response. Tunable via env.
-  const raw = await callAI(system, user, Number(process.env.AI_CLASSIFY_MAX_TOKENS) || 800, "objectives:check");
+  const maxTokens = Number(process.env.AI_CLASSIFY_MAX_TOKENS) || 800;
+  let raw = await callAI(system, user, maxTokens, "objectives:check:attempt1", 0.1, JUDGE_TIMEOUT_MS);
   if (!raw) {
-    console.warn(`[${tag}] no verdict — callAI returned empty (model error or AI disabled). Treating as none completed.`);
-    return none;
+    console.warn(`[${tag}] attempt 1/2 returned empty — retrying once.`);
+    raw = await callAI(system, user, maxTokens, "objectives:check:attempt2", 0.1, JUDGE_TIMEOUT_MS);
+  }
+  if (!raw) {
+    console.error(`[${tag}] attempt 2/2 also returned empty (model error, timeout, or AI disabled) — deferring turn to pending_objective_turns.`);
+    return unjudged;
   }
   try {
     const parsed = JSON.parse(extractJSON(raw));
@@ -432,9 +542,9 @@ Which objectives were ACTUALLY completed THIS turn, and which multi-step ones ad
       `${Object.keys(notes).length ? ` progress=${JSON.stringify(notes)}` : ""}` +
       `${completed.length === 0 && Object.keys(notes).length === 0 ? " (genuine none)" : ""}`
     );
-    return { completed, notes };
+    return { completed, notes, judged: true };
   } catch (err) {
-    console.error(`[${tag}] could not parse judge JSON — treating as none completed. error=${err instanceof Error ? err.message : err} raw=${JSON.stringify(raw.slice(0, 300))}`);
-    return none;
+    console.error(`[${tag}] could not parse judge JSON — deferring turn to pending_objective_turns. error=${err instanceof Error ? err.message : err} raw=${JSON.stringify(raw.slice(0, 300))}`);
+    return unjudged;
   }
 }
