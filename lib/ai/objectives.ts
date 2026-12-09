@@ -318,17 +318,81 @@ export async function callAI(
   }
 }
 
-function extractJSON(raw: string): string {
-  let s = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
+function sliceJsonBounds(input: string): string {
+  const starts = [input.indexOf("{"), input.indexOf("[")].filter((i) => i !== -1);
+  const start = starts.length ? Math.min(...starts) : -1;
+  const ends = [input.lastIndexOf("}"), input.lastIndexOf("]")];
+  const end = Math.max(...ends);
+  if (start !== -1 && end > start) return input.slice(start, end + 1);
+  return input;
+}
+
+/**
+ * Strip `// ...` line comments and `/* ... *\/` block comments that appear
+ * OUTSIDE double-quoted JSON string literals, preserving `//` or `/*` inside
+ * strings (e.g. URLs or zh-TW progress notes) as well as escaped quotes `\"`.
+ */
+function stripJsonComments(input: string): string {
+  let out = "";
+  let inString = false;
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < input.length) {
+        out += input[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && input[i + 1] === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && input[i + 1] === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        i++;
+      }
+      if (i < input.length) i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.trim();
+}
+
+export function extractJSON(raw: string): string {
+  const unfenced = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
+  let s = unfenced;
   if (!s.startsWith("{") && !s.startsWith("[")) {
     // find the first { or [ and matching close
-    const starts = [s.indexOf("{"), s.indexOf("[")].filter((i) => i !== -1);
-    const start = starts.length ? Math.min(...starts) : -1;
-    const ends = [s.lastIndexOf("}"), s.lastIndexOf("]")];
-    const end = Math.max(...ends);
-    if (start !== -1 && end > start) s = s.slice(start, end + 1);
+    s = sliceJsonBounds(s);
   }
-  return s;
+  try {
+    JSON.parse(s);
+    return s;
+  } catch {
+    // Second-attempt defense: only strip JS-style comments if `s` did not
+    // already parse as valid JSON, so valid responses are never altered.
+    return sliceJsonBounds(stripJsonComments(unfenced));
+  }
 }
 
 /**
@@ -486,8 +550,8 @@ PROGRESS NOTES — for objectives NOT completed this turn:
 Be fair, not paranoid: when the action plainly does the thing and the narration shows it working out, CREDIT it — do not withhold completion just because the GM phrased the success indirectly. But never invent a success the narration does not support. Completing ZERO objectives on a turn is normal and fine.
 Never invent objective ids. Only use ids from the list.
 
-Return ONLY valid JSON, no markdown:
-{"completed":["obj_id", ...],"progress":{"obj_id":"cumulative note", ...}}  // both may be empty`;
+Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empty:
+{"completed":["obj_id","obj_id_2"],"progress":{"obj_id":"cumulative note"}}`;
 
   const user = buildObjectiveJudgeUserPrompt(
     incomplete,
