@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { buildPartyRoster, buildLanguageInstruction, ROSTER_CONSTRAINT, ScenarioGMContext, NpcEntry } from "@/lib/ai/gm";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import { thinkingFragment } from "@/lib/ai/settings";
@@ -44,7 +45,8 @@ function parseOpening(raw: string): OpeningScene | null {
       : [];
     if (!scene || choices.length < 3) return null;
     return { scene, choices: [choices[0], choices[1], choices[2]] };
-  } catch {
+  } catch (err) {
+    console.error("[gm/opening] parseOpening JSON.parse failed:", err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -226,7 +228,17 @@ export async function POST(request: Request) {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
-  const { roomId } = await request.json() as { roomId: string };
+  let roomId = "";
+  try {
+    const body = (await request.json()) as { roomId?: string };
+    roomId = typeof body?.roomId === "string" ? body.roomId.trim() : "";
+  } catch (err) {
+    console.error("[gm/opening] failed to parse request body:", err);
+    return NextResponse.json({ error: "無效的請求格式。" }, { status: 400 });
+  }
+  if (!roomId) {
+    return NextResponse.json({ error: "缺少房間 ID。" }, { status: 400 });
+  }
 
   const { data: room } = await supabase
     .from("rooms")
@@ -234,6 +246,21 @@ export async function POST(request: Request) {
     .eq("id", roomId)
     .single();
   if (!room) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+
+  // Caller must be a player in this room before generating or writing anything.
+  const { data: rp, error: rpErr } = await supabase
+    .from("room_players")
+    .select("user_id")
+    .eq("room_id", roomId)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (rpErr) {
+    console.error("[gm/opening] room_players lookup failed:", rpErr);
+    return NextResponse.json({ error: "驗證房間成員身分失敗。" }, { status: 500 });
+  }
+  if (!rp) {
+    return NextResponse.json({ error: "你不在此房間中。" }, { status: 403 });
+  }
 
   const { data: characters } = await supabase
     .from("characters")
@@ -283,12 +310,18 @@ export async function POST(request: Request) {
     scenario?.language ?? null
   );
 
-  await supabase.from("story_logs").insert({
+  const admin = createAdminClient();
+
+  const { error: openingLogErr } = await admin.from("story_logs").insert({
     room_id: roomId,
     round_number: 1,
     entry_type: "gm_response",
     content: opening.scene,
   });
+  if (openingLogErr) {
+    console.error("[gm/opening] failed to insert gm_response story_log:", openingLogErr);
+    return NextResponse.json({ error: "寫入開場劇情失敗。" }, { status: 500 });
+  }
 
   // === SEED THE LOCATION SYSTEM AT GAME START ===
   // The location panel (current location + travelable exits) only renders once
@@ -309,7 +342,7 @@ export async function POST(request: Request) {
       const startImage = startNode?.node_image?.trim();
       const startText = startNode?.node_text?.trim();
       if (startImage || startText) {
-        await supabase.from("story_logs").insert({
+        const { error: mediaLogErr } = await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: 1,
           entry_type: "location_media",
@@ -319,6 +352,9 @@ export async function POST(request: Request) {
               : `📍 你身處「${locationShortName(startNode!.name)}」。`,
           media_url: startImage || null,
         });
+        if (mediaLogErr) {
+          console.error("[gm/opening] failed to insert location_media story_log:", mediaLogErr);
+        }
       }
       // Reveal neighbours the start node discovers, and unlock any node whose
       // conditions are already met (e.g. visit:<start>). Only unlocks announce
@@ -326,21 +362,28 @@ export async function POST(request: Request) {
       applyDiscovers(locationGraph, locationState, locationState.current);
       const unlocks = evaluateUnlocks(locationGraph, locationState, 1, {});
       if (unlocks.unlocked.length) {
-        await supabase.from("story_logs").insert({
+        const { error: unlockLogErr } = await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: 1,
           entry_type: "system",
           content: `🗺 新地點解鎖：${unlocks.unlocked.map((n) => locationShortName(n.name)).join("、")}`,
         });
+        if (unlockLogErr) {
+          console.error("[gm/opening] failed to insert unlock story_log:", unlockLogErr);
+        }
       }
     }
   }
 
-  await supabase.from("rooms").update({
+  const { error: roomUpdateErr } = await admin.from("rooms").update({
     current_choices: opening.choices,
     current_choices_for_player_id: firstPlayerId,
     ...(locationState ? { location_state: locationState } : {}),
   }).eq("id", roomId);
+  if (roomUpdateErr) {
+    console.error("[gm/opening] failed to update room choices/location_state:", roomUpdateErr);
+    return NextResponse.json({ error: "更新房間開場狀態失敗。" }, { status: 500 });
+  }
 
   return NextResponse.json({ ...opening, choicesForPlayerId: firstPlayerId });
 }

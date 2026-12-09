@@ -10,6 +10,32 @@ code deploy** — running it first breaks character creation. Motivating urgency
 with Mythos v1, the old client-side insert could forge `cthulhu_knowledge` /
 `mythos_skills` (free spells at 70% cast rate), not just hp/skills.
 
+**Phase 3** (2026-12-09) — a live-DB audit (`pg_policies` + Supabase security
+advisors) found phase 1 had NOT closed the currency hole: it dropped
+`"users_update_own"`, but the live policy is `"Users can update own profile"`,
+so `DROP POLICY IF EXISTS` was a silent no-op and any player could still set
+their own `points` **and `role = 'admin'`**. Also open: `adjust_points` /
+`claim_starter_card` executable by `anon` (mint/drain anyone's points), `rooms`
+UPDATE by any participant with no WITH CHECK (forge endings/objectives/
+inventory), `room_players` UPDATE, `story_logs` INSERT into any room (fake GM
+text that is fed back into the GM prompt), and every user's email readable with
+the public anon key. Code: `/api/rooms/[id]/{start,init-turns,end}`,
+`/api/account/{username,bootstrap}`, rpc calls on the admin client, gm/opening
+writes on the admin client. SQL: `harden_rls_phase3.sql` — drops policies **by
+command in a loop, never by guessed name**, adds BEFORE triggers that pin
+privileged columns for non-service writers, column-level SELECT on `users`.
+**Run it AFTER the code deploy.**
+
+**Lesson:** verify a hardening migration against `pg_policies` after running
+it. `DROP POLICY IF EXISTS <wrong name>` succeeds and fixes nothing.
+
+Verification query (expect no UPDATE rows for users/rooms/room_players, no
+INSERT for story_logs):
+```sql
+select tablename, cmd, policyname from pg_policies
+where schemaname='public' and cmd <> 'SELECT' order by 1,2;
+```
+
 ## RULE: hardened table ⇒ service-role write
 
 Once a table's client INSERT/UPDATE/DELETE policies are dropped, **every** route

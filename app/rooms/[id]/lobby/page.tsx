@@ -87,15 +87,23 @@ export default function LobbyPage({ params }: { params: { id: string } }) {
     if (!room) return;
     setLoading(true);
     setError(null);
-    const supabase = createClient();
 
-    const { error: updateError } = await supabase
-      .from("rooms")
-      .update({ status: "in_progress" })
-      .eq("id", room.id);
-
-    if (updateError) {
-      setError(updateError.message);
+    try {
+      const res = await fetch(`/api/rooms/${room.id}/start`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const j = await res.json().catch((parseErr) => {
+          console.error("[rooms/lobby] failed to parse start error response:", parseErr);
+          return null;
+        });
+        setError(j?.error ?? "開始遊戲失敗，請稍後再試。");
+        setLoading(false);
+        return;
+      }
+    } catch (err) {
+      console.error("[rooms/lobby] start game request failed:", err);
+      setError("網路錯誤，請再試一次。");
       setLoading(false);
       return;
     }

@@ -51,29 +51,39 @@ export default function AccountPage() {
     if (u === username) { setSuccess("未做任何變更。"); return; }
 
     setSaving(true);
-    const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) { router.push("/login"); return; }
+    try {
+      const res = await fetch("/api/account/username", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: u }),
+      });
 
-    const { error: updateError } = await supabase
-      .from("users")
-      .update({ username: u })
-      .eq("id", user.id);
+      if (res.status === 401) {
+        router.push("/login");
+        return;
+      }
 
-    setSaving(false);
-    if (updateError) {
-      setError(
-        updateError.message.toLowerCase().includes("unique") ||
-        updateError.message.toLowerCase().includes("duplicate")
-          ? "該使用者名稱已被使用。"
-          : updateError.message
-      );
-      return;
+      let data: { error?: string; username?: string } | null = null;
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        console.error("[account] failed to parse username response:", parseErr);
+      }
+
+      if (!res.ok) {
+        setError(data?.error ?? "更新使用者名稱失敗，請稍後再試。");
+        return;
+      }
+
+      setUsername(data?.username ?? u);
+      setSuccess("使用者名稱已更新！");
+      router.refresh();
+    } catch (err) {
+      console.error("[account] username update failed:", err);
+      setError("網路連線失敗，請稍後再試。");
+    } finally {
+      setSaving(false);
     }
-
-    setUsername(u);
-    setSuccess("使用者名稱已更新！");
-    router.refresh();
   }
 
   async function handleLogout() {
