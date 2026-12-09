@@ -35,7 +35,7 @@ export default function SignupPage() {
     // Pre-check username availability (best-effort before signUp)
     const { count } = await supabase
       .from("users")
-      .select("*", { count: "exact", head: true })
+      .select("id", { count: "exact", head: true })
       .eq("username", u);
 
     if ((count ?? 0) > 0) {

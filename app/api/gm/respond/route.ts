@@ -348,7 +348,7 @@ export async function POST(request: Request) {
         npc = { ...npc, hp: Math.max(0, npc.hp - attack.damage) };
         if (npc.hp <= 0) npc.alive = false;
         npcStates[stateKey] = npc;
-        await supabase.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+        await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
         npcStateNow = npcStates; // keep in-memory state current for endings eval
         attack.target_hp_after = npc.hp;
         attack.target_died = !npc.alive;
@@ -419,7 +419,7 @@ export async function POST(request: Request) {
         states[key] = { hp: maxHp, max_hp: maxHp, alive: true, stance: "hostile" };
       }
       npcStateNow = states;
-      await supabase.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
     }
 
     // The horror SAN check stacks on top of the attack, exactly like every
@@ -487,7 +487,7 @@ export async function POST(request: Request) {
       // Surviving victims of forbidden magic turn hostile (same as being attacked).
       if (npc.alive) (npc as any).stance = "hostile";
       npcStates[stateKey] = npc;
-      await supabase.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
       npcStateNow = npcStates;
       attackSystemLog = npc.alive
         ? `🜏 ${mythosTargetName} 被 ${resolvedActor.name} 的「${mythosSpell.zh}」灼傷（−${damage} HP，剩餘 ${npc.hp}/${npc.max_hp}）`
@@ -504,7 +504,7 @@ export async function POST(request: Request) {
       const key = npcStateKey(mythosTargetName, npcRoster);
       const cur: any = npcStateNow[key] ?? npcStateEntry(mythosTargetName, npcRoster, npcStateNow) ?? { hp: 10, max_hp: 10, alive: true };
       npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
-      await supabase.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
       attackSystemLog = `🜏 ${resolvedActor.name} 舉起「${mythosSpell.zh}」，${mythosTargetName} 退避了，不再敵對。`;
       attackLedgerEntries.push({
         turn: room.current_round, type: "event", character: mythosTargetName,
@@ -563,7 +563,7 @@ export async function POST(request: Request) {
   // mechanical row that follows (travel, items, SAN media, unlocks) has
   // created_at >= this — the prelude query below uses it to stream the
   // mechanics to the client BEFORE the GM narration (variant B).
-  const { data: actionRow } = await supabase.from("story_logs").insert({
+  const { data: actionRow } = await admin.from("story_logs").insert({
     room_id: roomId,
     round_number: room.current_round,
     entry_type: "action",
@@ -576,7 +576,7 @@ export async function POST(request: Request) {
 
   // Contested-attack damage feedback (written after the action so it reads in order).
   if (attackSystemLog) {
-    await supabase.from("story_logs").insert({
+    await admin.from("story_logs").insert({
       room_id: roomId,
       round_number: room.current_round,
       entry_type: "system",
@@ -648,7 +648,7 @@ export async function POST(request: Request) {
     const startImage = startNode?.node_image?.trim();
     const startText = startNode?.node_text?.trim();
     if (startImage || startText) {
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "location_media",
@@ -666,7 +666,7 @@ export async function POST(request: Request) {
     if (seededDiscovers.length) locationProgress = true;
     if (seededUnlocks.unlocked.length) {
       locationProgress = true;
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
@@ -772,7 +772,7 @@ export async function POST(request: Request) {
           // a discover whose conditions already hold unlocks there this turn).
           travelDirective = { kind: "arrived", node: targetNode, firstVisit };
           locationProgress = true;
-          await supabase.from("story_logs").insert({
+          await admin.from("story_logs").insert({
             room_id: roomId,
             round_number: room.current_round,
             entry_type: "system",
@@ -783,7 +783,7 @@ export async function POST(request: Request) {
             const nodeImage = targetNode.node_image?.trim();
             const nodeText = targetNode.node_text?.trim();
             if (nodeImage || nodeText) {
-              await supabase.from("story_logs").insert({
+              await admin.from("story_logs").insert({
                 room_id: roomId,
                 round_number: room.current_round,
                 entry_type: "location_media",
@@ -824,7 +824,7 @@ export async function POST(request: Request) {
         locState.evidence_found.push(ev.id);
         locationProgress = true;
         evidenceAwardedThisTurn.push({ name: ev.name, id: ev.id });
-        await supabase.from("story_logs").insert({
+        await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: room.current_round,
           entry_type: "system",
@@ -839,7 +839,7 @@ export async function POST(request: Request) {
         const evImage = ev.reveal_image?.trim();
         const evText = ev.reveal_text?.trim();
         if (evImage || evText) {
-          await supabase.from("story_logs").insert({
+          await admin.from("story_logs").insert({
             room_id: roomId,
             round_number: room.current_round,
             entry_type: "location_media",
@@ -862,7 +862,7 @@ export async function POST(request: Request) {
     const changes = evaluateUnlocks(locationGraph, locState, room.current_round, objProgress);
     if (changes.unlocked.length) {
       locationProgress = true;
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
@@ -883,7 +883,7 @@ export async function POST(request: Request) {
     for (const enc of locationFiredEncounters) {
       locationProgress = true;
       const encNpcName = npcDisplayName(enc.npc, npcRoster);
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
@@ -925,14 +925,14 @@ export async function POST(request: Request) {
         await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id);
         targetChar.hp = newHp;
 
-        await supabase.from("rooms").update({
+        await admin.from("rooms").update({
           first_aid_log: { round: room.current_round, healed: [...healedThisScene, targetChar.name] },
         }).eq("id", roomId);
 
         firstAidNote = `🩹 ${actingName2} 為 ${targetChar.name} 進行急救，恢復 ${healAmount} HP（${newHp}/${maxHp}）。`;
       }
 
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
@@ -981,8 +981,8 @@ export async function POST(request: Request) {
       const key = npcStateKey(calmRef, npcRoster);
       const cur: any = npcStateNow[key] ?? npcStateEntry(calmRef, npcRoster, npcStateNow) ?? { hp: 10, max_hp: 10, alive: true };
       npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
-      await supabase.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
-      await supabase.from("story_logs").insert({
+      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+      await admin.from("story_logs").insert({
         room_id: roomId, round_number: room.current_round, entry_type: "system",
         content: `🕊 ${npcDisplayName(calmRef, npcRoster)} 被安撫下來，不再敵對。`,
       });
@@ -1081,14 +1081,14 @@ export async function POST(request: Request) {
 
       statesChanged = true;
       attacksDone++;
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId, round_number: room.current_round, entry_type: "system", content: logLine,
       });
     }
 
     if (statesChanged) {
       npcStateNow = states;
-      await supabase.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
     }
   }
 
@@ -1111,7 +1111,7 @@ export async function POST(request: Request) {
   nextPlayerId = nextActor?.user_id ?? user.id;
 
   // Clear old choices immediately (and persist location state if active)
-  await supabase.from("rooms").update({
+  await admin.from("rooms").update({
     current_turn_player_id: nextPlayerId,
     current_round: nextRound,
     current_choices: [],
@@ -1120,7 +1120,7 @@ export async function POST(request: Request) {
   }).eq("id", roomId);
 
   if (nextRound !== room.current_round) {
-    await supabase.from("story_logs").insert({
+    await admin.from("story_logs").insert({
       room_id: roomId,
       round_number: nextRound,
       entry_type: "system",
@@ -1683,7 +1683,7 @@ export async function POST(request: Request) {
       }
     }
 
-    await supabase.from("story_logs").insert({
+    await admin.from("story_logs").insert({
       room_id: roomId,
       round_number: room.current_round,
       entry_type: "gm_response",
@@ -1696,7 +1696,7 @@ export async function POST(request: Request) {
     // saved with no choices, leaving the next player stuck. If an ending IS later
     // triggered, the early-return paths below overwrite room status to completed,
     // and the UI hides choices for a finished game, so writing them now is safe.
-    await supabase.from("rooms").update({
+    await admin.from("rooms").update({
       current_choices: gmResponse.choices,
       current_choices_for_player_id: nextPlayerId,
     }).eq("id", roomId);
@@ -1734,7 +1734,7 @@ export async function POST(request: Request) {
           const nodeImage = dest.node_image?.trim();
           const nodeText = dest.node_text?.trim();
           if (nodeImage || nodeText) {
-            await supabase.from("story_logs").insert({
+            await admin.from("story_logs").insert({
               room_id: roomId,
               round_number: room.current_round,
               entry_type: "location_media",
@@ -1745,13 +1745,13 @@ export async function POST(request: Request) {
             });
           }
         }
-        await supabase.from("story_logs").insert({
+        await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: room.current_round,
           entry_type: "system",
           content: `📍 ${resolvedActor?.name ?? "隊伍"} 前往：${locationShortName(dest.name)}`,
         });
-        await supabase.from("rooms").update({ location_state: locState }).eq("id", roomId);
+        await admin.from("rooms").update({ location_state: locState }).eq("id", roomId);
       }
     }
 
@@ -1782,7 +1782,7 @@ export async function POST(request: Request) {
         if (cur && isNpcHostile(cur, coerceDisposition(decl?.disposition))) {
           calmStates[key] = { ...cur, stance: "neutral" };
           calmChanged = true;
-          await supabase.from("story_logs").insert({
+          await admin.from("story_logs").insert({
             room_id: roomId, round_number: room.current_round, entry_type: "system",
             content: `🕊 ${npcDisplayName(ref, npcRoster)} 與隊伍化解了敵意，不再攻擊。`,
           });
@@ -1790,7 +1790,7 @@ export async function POST(request: Request) {
       }
       if (calmChanged) {
         npcStateNow = calmStates;
-        await supabase.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+        await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
       }
     }
 
@@ -1817,10 +1817,10 @@ export async function POST(request: Request) {
           npc = { ...npc, hp: Math.max(0, npc.hp - dmg.amount) };
           if (npc.hp <= 0) npc.alive = false;
           npcStates[stateKey] = npc;
-          await supabase.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+          await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
           npcStateNow = npcStates; // keep in-memory state current for endings eval
 
-          await supabase.from("story_logs").insert({
+          await admin.from("story_logs").insert({
             room_id: roomId,
             round_number: room.current_round,
             entry_type: "system",
@@ -1840,7 +1840,7 @@ export async function POST(request: Request) {
           await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id);
           targetChar.hp = newHp; // keep in sync for the all-dead check below
 
-          await supabase.from("story_logs").insert({
+          await admin.from("story_logs").insert({
             room_id: roomId,
             round_number: room.current_round,
             entry_type: "system",
@@ -1891,9 +1891,9 @@ export async function POST(request: Request) {
       evidenceAwardedThisTurn.length > 0 || invResult.added.length > 0 || invResult.removed.length > 0;
     inventory = invResult.next;
     if (inventoryChanged) {
-      await supabase.from("rooms").update({ inventory }).eq("id", roomId);
+      await admin.from("rooms").update({ inventory }).eq("id", roomId);
       for (const it of invResult.added) {
-        await supabase.from("story_logs").insert({
+        await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: room.current_round,
           entry_type: "system",
@@ -1901,7 +1901,7 @@ export async function POST(request: Request) {
         });
       }
       for (const name of invResult.removed) {
-        await supabase.from("story_logs").insert({
+        await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: room.current_round,
           entry_type: "system",
@@ -1934,7 +1934,7 @@ export async function POST(request: Request) {
     const memoryUpdate: Record<string, any> = { story_ledger: ledgerToStore };
     if (finalSummary !== storySummary) memoryUpdate.story_summary = finalSummary;
     if (Object.keys(memoryUpdate).length > 0) {
-      await supabase.from("rooms").update(memoryUpdate).eq("id", roomId);
+      await admin.from("rooms").update(memoryUpdate).eq("id", roomId);
     }
 
     // === ENDING DETECTION ===
@@ -1945,13 +1945,13 @@ export async function POST(request: Request) {
       const tplSummary = isZhTL
         ? `冒險已達回合上限（第 ${scenario.failure_turn_limit} 回合），以失敗告終。`
         : `The adventure reached its turn limit (round ${scenario.failure_turn_limit}) and ends in defeat.`;
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
         content: `⚑ THE END — ${tplTitle}`,
       });
-      await supabase.from("rooms").update({
+      await admin.from("rooms").update({
         status: "completed",
         ending_type: "failure",
         ending_title: tplTitle,
@@ -2013,7 +2013,7 @@ export async function POST(request: Request) {
             ? resolvedObjectiveDefs
             : await decomposeObjectives(scenario.ending_conditions, scenario?.language ?? null);
         if (sharedObjectives.length > 0) {
-          await supabase.from("rooms").update({ objectives: sharedObjectives }).eq("id", roomId);
+          await admin.from("rooms").update({ objectives: sharedObjectives }).eq("id", roomId);
         }
       }
 
@@ -2037,7 +2037,7 @@ export async function POST(request: Request) {
             room.current_round,
             livingPlayerNames
           );
-          await supabase.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+          await admin.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
 
           for (const id of newlyDone) {
             const obj = sharedObjectives.find((o) => o.id === id);
@@ -2052,7 +2052,7 @@ export async function POST(request: Request) {
             } else {
               content = isZh ? `✓ 目標達成：${obj.text}` : `✓ Objective complete: ${obj.text}`;
             }
-            await supabase.from("story_logs").insert({
+            await admin.from("story_logs").insert({
               room_id: roomId,
               round_number: room.current_round,
               entry_type: "system",
@@ -2113,7 +2113,7 @@ export async function POST(request: Request) {
 
     if (ending.triggered) {
       // Log the ending as a system entry visible in the story
-      await supabase.from("story_logs").insert({
+      await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
         entry_type: "system",
@@ -2121,7 +2121,7 @@ export async function POST(request: Request) {
       });
 
       // Mark room as completed with ending metadata
-      await supabase.from("rooms").update({
+      await admin.from("rooms").update({
         status: "completed",
         ending_type: ending.type,
         ending_title: ending.title,
@@ -2143,7 +2143,7 @@ export async function POST(request: Request) {
     }
 
     // No ending triggered — update choices for next player as normal
-    await supabase.from("rooms").update({
+    await admin.from("rooms").update({
       current_choices: gmResponse.choices,
       current_choices_for_player_id: nextPlayerId,
     }).eq("id", roomId);

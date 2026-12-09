@@ -543,31 +543,36 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   async function initializeTurns() {
     if (!room || initializing) return;
     setInitializing(true);
-    const supabase = createClient();
 
-    const sorted = [...characters].sort((a, b) => b.dex - a.dex);
-    if (sorted.length === 0) { setInitializing(false); return; }
+    if (characters.length === 0) { setInitializing(false); return; }
 
-    for (let i = 0; i < sorted.length; i++) {
-      await supabase
-        .from("room_players")
-        .update({ turn_order: i + 1 })
-        .eq("room_id", room.id)
-        .eq("user_id", sorted[i].user_id);
+    try {
+      const res = await fetch(`/api/rooms/${room.id}/init-turns`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const j = await res.json().catch((parseErr) => {
+          console.error("[rooms/page] failed to parse init-turns error response:", parseErr);
+          return null;
+        });
+        window.alert(j?.error ?? "初始化行動順序失敗，請稍後再試。");
+        setInitializing(false);
+        return;
+      }
+      // Another player's click already won the race and is generating the
+      // opening — don't request a second opening scene.
+      const ok = await res.json().catch(() => null);
+      if (ok?.alreadyInitialized) {
+        await fetchAll();
+        setInitializing(false);
+        return;
+      }
+    } catch (err) {
+      console.error("[rooms/page] init-turns request failed:", err);
+      window.alert("網路錯誤，無法初始化行動順序。");
+      setInitializing(false);
+      return;
     }
-
-    const firstPlayer = sorted[0];
-    await supabase
-      .from("rooms")
-      .update({ current_turn_player_id: firstPlayer.user_id, current_round: 1 })
-      .eq("id", room.id);
-
-    await supabase.from("story_logs").insert({
-      room_id: room.id,
-      round_number: 1,
-      entry_type: "system",
-      content: `Turn order: ${sorted.map((c) => `${c.name} (DEX ${c.dex})`).join(" → ")}`,
-    });
 
     await fetchAll();
 
@@ -579,7 +584,11 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ roomId: room.id }),
       });
-    } catch {
+      if (!res.ok) {
+        console.error("[rooms/page] opening scene request returned status", res.status);
+      }
+    } catch (err) {
+      console.error("[rooms/page] opening scene request failed:", err);
       // non-blocking
     }
 
@@ -718,8 +727,25 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   async function endGame() {
     if (!room || !window.confirm("確定要結束這場冒險嗎？此操作無法撤銷。")) return;
     setEndingGame(true);
-    const supabase = createClient();
-    await supabase.from("rooms").update({ status: "completed" }).eq("id", room.id);
+    try {
+      const res = await fetch(`/api/rooms/${room.id}/end`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const j = await res.json().catch((parseErr) => {
+          console.error("[rooms/page] failed to parse end error response:", parseErr);
+          return null;
+        });
+        window.alert(j?.error ?? "結束遊戲失敗，請稍後再試。");
+        setEndingGame(false);
+        return;
+      }
+    } catch (err) {
+      console.error("[rooms/page] end game request failed:", err);
+      window.alert("網路錯誤，無法結束遊戲。");
+      setEndingGame(false);
+      return;
+    }
     await fetchAll();
     setEndingGame(false);
   }

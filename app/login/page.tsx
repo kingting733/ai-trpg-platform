@@ -36,27 +36,21 @@ function LoginForm() {
     // Ensure public.users profile row exists (covers edge cases like
     // accounts created before the DB trigger was added).
     if (data.user) {
-      const { data: profile } = await supabase
-        .from("users")
-        .select("id")
-        .eq("id", data.user.id)
-        .maybeSingle();
-
-      if (!profile) {
-        const fallbackUsername =
-          (data.user.email?.split("@")[0] ?? "adventurer").slice(0, 28) +
-          "_" + data.user.id.slice(0, 4);
-        await supabase.from("users").insert({
-          id: data.user.id,
-          email: data.user.email ?? "",
-          username: fallbackUsername,
-        });
+      try {
+        const res = await fetch("/api/account/bootstrap", { method: "POST" });
+        if (!res.ok) {
+          console.error("[login] account bootstrap failed with status:", res.status);
+        }
+      } catch (err) {
+        console.error("[login] account bootstrap request failed:", err);
       }
 
       // Free starter investigator, if this account has not been granted one.
       // Idempotent server-side, so calling it on every sign-in is harmless and
       // it also back-fills anyone the auth callback missed.
-      fetch("/api/characters/starter", { method: "POST" }).catch(() => {});
+      fetch("/api/characters/starter", { method: "POST" }).catch((err) => {
+        console.error("[login] starter fetch failed:", err);
+      });
     }
 
     router.push(next);
