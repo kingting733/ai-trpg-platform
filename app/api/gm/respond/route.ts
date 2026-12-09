@@ -2211,7 +2211,33 @@ export async function POST(request: Request) {
         const applied = applyVerdict(sharedObjectives, sharedProgress, verdict, actingName, room.current_round);
         if (applied.changed) {
           sharedProgress = applied.progress;
-          await supabase.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+          const { data: mergedProgress, error: mergeErr } = await admin.rpc("merge_objective_progress", {
+            p_room_id: roomId,
+            p_patch: applied.patch,
+          });
+          if (mergeErr) {
+            const msg = (mergeErr.message ?? "").toLowerCase();
+            const isMissingRpc =
+              mergeErr.code === "42883" ||
+              mergeErr.code === "PGRST202" ||
+              msg.includes("schema cache") ||
+              msg.includes("does not exist") ||
+              msg.includes("could not find the function");
+            console.error(
+              isMissingRpc
+                ? `[objectives:merge] merge_objective_progress RPC not found (run supabase/migrations/add_objective_progress_merge.sql manually) — falling back to whole-column update: ${mergeErr.message}`
+                : `[objectives:merge] merge_objective_progress RPC failed (code=${mergeErr.code ?? "unknown"}) — falling back to whole-column update: ${mergeErr.message}`
+            );
+            await supabase.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+          } else if (mergedProgress && typeof mergedProgress === "object" && !Array.isArray(mergedProgress)) {
+            sharedProgress = mergedProgress as ObjectiveProgress;
+          } else {
+            console.error(
+              `[objectives:merge] merge_objective_progress returned unexpected value for room=${roomId} — falling back to whole-column update:`,
+              mergedProgress
+            );
+            await supabase.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+          }
         }
         // No player-visible "✓ 目標達成" line: objective wording is GM-internal
         // (CLAUDE.md: never leak objective checklists to players). Completion

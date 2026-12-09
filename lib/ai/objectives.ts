@@ -62,10 +62,12 @@ export function incompleteObjectives(objectives: Objective[], progress: Objectiv
 
 /**
  * Apply the judge's verdict. Returns a NEW progress object (never mutates the
- * input) plus whether anything actually changed, so the caller can skip the DB
- * write on a no-op turn. Completion flags are permanent; a completed objective
- * drops its note. Notes only land on objectives that are NOT done, and a note
- * identical to the stored one is not a change.
+ * input), whether anything actually changed (so the caller can skip the DB
+ * write on a no-op turn), and a `patch` containing ONLY the entries added or
+ * changed by this verdict for atomic merge-on-write. Completion flags are
+ * permanent; a completed objective drops its note. Notes only land on
+ * objectives that are NOT done, and a note identical to the stored one is not
+ * a change.
  */
 export function applyVerdict(
   objectives: Objective[],
@@ -73,14 +75,17 @@ export function applyVerdict(
   verdict: ObjectiveVerdict,
   actorName: string,
   round: number
-): { progress: ObjectiveProgress; changed: boolean } {
+): { progress: ObjectiveProgress; changed: boolean; patch: ObjectiveProgress } {
   const known = new Set(objectives.map((o) => o.id));
   const next: ObjectiveProgress = { ...progress };
+  const patch: ObjectiveProgress = {};
   let changed = false;
 
   for (const id of verdict.completed) {
     if (!known.has(id) || next[id]?.done === true) continue;
-    next[id] = { done: true, round, character: actorName, note: null };
+    const entry: ObjectiveProgressEntry = { done: true, round, character: actorName, note: null };
+    next[id] = entry;
+    patch[id] = entry;
     changed = true;
   }
 
@@ -89,11 +94,30 @@ export function applyVerdict(
     const note = rawNote.trim().slice(0, OBJECTIVE_NOTE_MAX);
     if (!note || note === (next[id]?.note ?? null)) continue;
     const prev = next[id] ?? { done: false, round: null, character: null };
-    next[id] = { ...prev, note };
+    const entry: ObjectiveProgressEntry = { ...prev, note };
+    next[id] = entry;
+    patch[id] = entry;
     changed = true;
   }
 
-  return { progress: next, changed };
+  return { progress: next, changed, patch };
+}
+
+/**
+ * Pure-JS mirror of `public.merge_objective_progress(p_room_id, p_patch)`:
+ * applies only keys in `patch`, never overwriting an entry already marked
+ * `done: true`.
+ */
+export function mergeObjectiveProgress(
+  current: ObjectiveProgress,
+  patch: ObjectiveProgress
+): ObjectiveProgress {
+  const merged: ObjectiveProgress = { ...current };
+  for (const [id, entry] of Object.entries(patch)) {
+    if (merged[id]?.done === true) continue;
+    merged[id] = entry;
+  }
+  return merged;
 }
 
 const LANGUAGE_LABELS: Record<string, string> = {
