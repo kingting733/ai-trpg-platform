@@ -325,7 +325,7 @@ function buildGMContextBlock(ctx: ScenarioGMContext): string {
     );
   }
   if (ctx.failureConditions) parts.push(`Failure Conditions — steer outcomes honestly; do not contrive to avoid these:\n${ctx.failureConditions}`);
-  if (ctx.failureTurnLimit != null) parts.push(`Failure Turn Limit: game ends in defeat if round reaches ${ctx.failureTurnLimit}`);
+  if (ctx.failureTurnLimit != null) parts.push(`Failure Turn Limit: game ends in defeat if round ${ctx.failureTurnLimit} finishes without resolution`);
   if (ctx.endingConditions) parts.push(`Additional Ending Branches:\n${ctx.endingConditions}`);
 
   if (!parts.length) return "";

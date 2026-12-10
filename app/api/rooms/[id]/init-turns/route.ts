@@ -1,10 +1,20 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import {
+  coerceLocationGraph,
+  initLocationState,
+  applyDiscovers,
+  evaluateUnlocks,
+  locationShortName,
+} from "@/lib/game/locations";
 
 /**
- * Computes DEX-descending turn order server-side, initializes `room_players.turn_order`,
- * sets `rooms.current_turn_player_id` + `current_round: 1`, and logs the turn order.
+ * Computes DEX-descending turn order server-side, seeds deterministic
+ * `location_state` from the scenario graph (so Turn 1 always has a valid map
+ * even if `/api/gm/opening` later fails or is retried), initializes
+ * `room_players.turn_order`, sets `rooms.current_turn_player_id` +
+ * `current_round: 1`, and logs turn order / start-node media / initial unlocks.
  * Idempotent under concurrent calls via an atomic NULL-check on `current_turn_player_id`.
  */
 export async function POST(_req: Request, { params }: { params: { id: string } }) {
@@ -31,7 +41,7 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
 
     const { data: room, error: roomErr } = await supabase
       .from("rooms")
-      .select("id, status, current_turn_player_id")
+      .select("id, status, current_turn_player_id, location_state, scenarios(location_graph)")
       .eq("id", params.id)
       .maybeSingle();
 
@@ -54,7 +64,7 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     // Server computes turn order directly from persisted characters (ignore request body).
     const { data: characters, error: charsErr } = await supabase
       .from("characters")
-      .select("user_id, name, dex")
+      .select("id, user_id, name, dex")
       .eq("room_id", params.id);
 
     if (charsErr) {
@@ -68,11 +78,32 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     const sorted = [...characters].sort((a, b) => b.dex - a.dex);
     const firstPlayer = sorted[0];
 
+    // Seed deterministic location_state here so Turn 1 has a valid map immediately,
+    // independent of the LLM call in /api/gm/opening. Never overwrite an existing one.
+    const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
+    let locationState: ReturnType<typeof initLocationState> | null = null;
+    let startNode: NonNullable<typeof locationGraph>["nodes"][number] | undefined;
+    let unlockedNames: string[] = [];
+    if (locationGraph && room.location_state == null) {
+      locationState = initLocationState(locationGraph);
+      if (locationState.current) {
+        for (const c of sorted) locationState.positions[c.id] = locationState.current;
+        startNode = locationGraph.nodes.find((n) => n.id === locationState!.current);
+        applyDiscovers(locationGraph, locationState, locationState.current);
+        const unlocks = evaluateUnlocks(locationGraph, locationState, 1, {});
+        unlockedNames = unlocks.unlocked.map((n) => locationShortName(n.name));
+      }
+    }
+
     const admin = createAdminClient();
     // Atomic claim: only the first concurrent request flips current_turn_player_id from NULL.
     const { data: claimedRoom, error: claimErr } = await admin
       .from("rooms")
-      .update({ current_turn_player_id: firstPlayer.user_id, current_round: 1 })
+      .update({
+        current_turn_player_id: firstPlayer.user_id,
+        current_round: 1,
+        ...(locationState ? { location_state: locationState } : {}),
+      })
       .eq("id", params.id)
       .is("current_turn_player_id", null)
       .select("id")
@@ -110,6 +141,38 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     if (logErr) {
       console.error("[rooms/init-turns] failed to insert turn order log:", logErr);
       return NextResponse.json({ error: "寫入行動順序紀錄失敗。" }, { status: 500 });
+    }
+
+    // Starting scene media & initial unlocks fire exactly once under the atomic claim.
+    if (locationState?.current && startNode) {
+      const startImage = startNode.node_image?.trim();
+      const startText = startNode.node_text?.trim();
+      if (startImage || startText) {
+        const { error: mediaLogErr } = await admin.from("story_logs").insert({
+          room_id: params.id,
+          round_number: 1,
+          entry_type: "location_media",
+          content:
+            startText && startText.length > 0
+              ? startText
+              : `📍 你身處「${locationShortName(startNode.name)}」。`,
+          media_url: startImage || null,
+        });
+        if (mediaLogErr) {
+          console.error("[rooms/init-turns] failed to insert location_media story_log:", mediaLogErr);
+        }
+      }
+      if (unlockedNames.length > 0) {
+        const { error: unlockLogErr } = await admin.from("story_logs").insert({
+          room_id: params.id,
+          round_number: 1,
+          entry_type: "system",
+          content: `🗺 新地點解鎖：${unlockedNames.join("、")}`,
+        });
+        if (unlockLogErr) {
+          console.error("[rooms/init-turns] failed to insert unlock story_log:", unlockLogErr);
+        }
+      }
     }
 
     return NextResponse.json({ ok: true, alreadyInitialized: false });

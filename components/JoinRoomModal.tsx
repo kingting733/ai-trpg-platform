@@ -56,37 +56,54 @@ export function JoinRoomModal({ open, onClose }: { open: boolean; onClose: () =>
       return;
     }
 
-    // Already a member? Then capacity doesn't apply — just go back in.
+    // Already a member? Re-enter directly regardless of capacity or in_progress status.
     const { data: existing } = await supabase
       .from("room_players")
-      .select("id")
+      .select("user_id")
       .eq("room_id", room.id)
       .eq("user_id", user.id)
       .maybeSingle();
 
-    if (!existing) {
-      const { count } = await supabase
-        .from("room_players")
-        .select("*", { count: "exact", head: true })
-        .eq("room_id", room.id);
+    if (existing) {
+      router.push(room.status === "waiting" ? `/rooms/${room.id}/lobby` : `/rooms/${room.id}`);
+      return;
+    }
 
-      if ((count ?? 0) >= room.max_players) {
+    // New players may only join while the room is waiting (before adventure starts).
+    if (room.status !== "waiting") {
+      setError("此房間冒險已經開始，無法中途加入。");
+      setBusy(false);
+      return;
+    }
+
+    const { count } = await supabase
+      .from("room_players")
+      .select("*", { count: "exact", head: true })
+      .eq("room_id", room.id);
+
+    if ((count ?? 0) >= room.max_players) {
+      setError("此房間已滿。");
+      setBusy(false);
+      return;
+    }
+
+    const { error: insErr } = await supabase
+      .from("room_players")
+      .insert({ room_id: room.id, user_id: user.id });
+    if (insErr) {
+      // Never swallow this: a policy failure here looks exactly like "nothing
+      // happened" to the player, which is the worst possible feedback.
+      console.error("[join-room] insert failed", insErr);
+      const msg = insErr.message ?? "";
+      if (msg.includes("冒險已經開始") || msg.includes("無法中途加入")) {
+        setError("此房間冒險已經開始，無法中途加入。");
+      } else if (msg.includes("已滿")) {
         setError("此房間已滿。");
-        setBusy(false);
-        return;
-      }
-
-      const { error: insErr } = await supabase
-        .from("room_players")
-        .insert({ room_id: room.id, user_id: user.id });
-      if (insErr) {
-        // Never swallow this: a policy failure here looks exactly like "nothing
-        // happened" to the player, which is the worst possible feedback.
-        console.error("[join-room] insert failed", insErr);
+      } else {
         setError("加入失敗，請稍後再試。");
-        setBusy(false);
-        return;
       }
+      setBusy(false);
+      return;
     }
 
     router.push(`/rooms/${room.id}/lobby`);

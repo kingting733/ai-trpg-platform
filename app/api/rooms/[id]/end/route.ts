@@ -36,7 +36,12 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     const admin = createAdminClient();
     const { error: updateErr } = await admin
       .from("rooms")
-      .update({ status: "completed" })
+      .update({
+        status: "completed",
+        current_turn_player_id: null,
+        current_choices: [],
+        current_choices_for_player_id: null,
+      })
       .eq("id", params.id);
 
     if (updateErr) {

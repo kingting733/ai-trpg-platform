@@ -175,34 +175,51 @@ export async function POST(req: Request, { params }: { params: { id: string } })
   const gain = improved ? d(10) : 0;          // +1d10
   const newValue = Math.min(SKILL_CAP, oldValue + gain);
 
-  // Persist the new skill value onto the card (store FULL value). The scenario
-  // was already marked cleared in computeEligible. Service-role writes:
-  // character_cards / card_growth have no client write policy after hardening;
-  // ownership (card.user_id === user.id) was verified in computeEligible.
+  // Claim the once-per-scenario unique constraint FIRST so concurrent POSTs
+  // cannot overwrite character_cards.skills before hitting the unique check.
+  // Service-role writes: character_cards / card_growth have no client write
+  // policy after hardening; ownership (card.user_id === user.id) was verified
+  // in computeEligible.
   const admin = createAdminClient();
+  const { data: claimRow, error: insErr } = await admin
+    .from("card_growth")
+    .insert({
+      card_id: card.id,
+      room_id: params.id,
+      scenario_id: scenarioId,
+      user_id: user.id,
+      skill_key: skillKey,
+      d100_roll: roll,
+      old_value: oldValue,
+      gain,
+      new_value: newValue,
+    })
+    .select("id")
+    .single();
+  if (insErr || !claimRow) {
+    const isDup = insErr?.code === "23505" || /duplicate|unique/i.test(insErr?.message ?? "");
+    if (!isDup) console.error("[growth] card_growth insert failed:", insErr);
+    return NextResponse.json(
+      { error: isDup ? "此調查員已在此劇本中成長過。" : "成長紀錄寫入失敗，請稍後再試。" },
+      { status: isDup ? 409 : 500 },
+    );
+  }
+
+  // Persist the new skill value onto the card (store FULL value). The scenario
+  // was already marked cleared in computeEligible.
   const newSkills = { ...(skills ?? {}), [skillKey]: newValue };
   const { error: updErr } = await admin
     .from("character_cards")
     .update({ skills: newSkills })
     .eq("id", card.id)
     .eq("user_id", user.id);
-  if (updErr) return NextResponse.json({ error: updErr.message }, { status: 500 });
-
-  // Record the claim (also enforces the once-per-scenario unique constraint).
-  const { error: insErr } = await admin.from("card_growth").insert({
-    card_id: card.id,
-    room_id: params.id,
-    scenario_id: scenarioId,
-    user_id: user.id,
-    skill_key: skillKey,
-    d100_roll: roll,
-    old_value: oldValue,
-    gain,
-    new_value: newValue,
-  });
-  if (insErr) {
-    // Unique violation → a concurrent claim won the race. Surface gracefully.
-    return NextResponse.json({ error: "此調查員已在此劇本中成長過。" }, { status: 409 });
+  if (updErr) {
+    console.error("[growth] character_cards skill update failed; rolling back claim:", updErr);
+    const { error: rbErr } = await admin.from("card_growth").delete().eq("id", claimRow.id);
+    if (rbErr) {
+      console.error("[growth] failed to roll back card_growth claim:", rbErr);
+    }
+    return NextResponse.json({ error: "更新調查員技能失敗，請稍後再試。" }, { status: 500 });
   }
 
   return NextResponse.json({

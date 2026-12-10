@@ -16,6 +16,18 @@ const DEFAULT_STATS = {
   skills: {},
 } as const;
 
+function canAttachCharacterToRoom(room: {
+  status: string | null;
+  current_round: number | null;
+  current_turn_player_id: string | null;
+}): boolean {
+  return (
+    (room.status === "waiting" || room.status === "in_progress") &&
+    (room.current_round ?? 0) === 0 &&
+    room.current_turn_player_id === null
+  );
+}
+
 export async function POST(req: Request, { params }: { params: { id: string } }) {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -24,6 +36,21 @@ export async function POST(req: Request, { params }: { params: { id: string } })
   const { name, background } = (await req.json()) as { name?: string; background?: string };
   const charName = (name ?? "").trim().slice(0, 30);
   if (!charName) return NextResponse.json({ error: "請輸入角色名字。" }, { status: 400 });
+
+  // Room must still be pre-round-1 (waiting or just-started before turns init).
+  const { data: room, error: roomErr } = await supabase
+    .from("rooms")
+    .select("id, status, current_round, current_turn_player_id")
+    .eq("id", params.id)
+    .maybeSingle();
+  if (roomErr) {
+    console.error("[create-character] room lookup failed:", roomErr);
+    return NextResponse.json({ error: "讀取房間資料失敗。" }, { status: 500 });
+  }
+  if (!room) return NextResponse.json({ error: "找不到此房間。" }, { status: 404 });
+  if (!canAttachCharacterToRoom(room)) {
+    return NextResponse.json({ error: "冒險已經開始或已結束，無法再選擇調查員。" }, { status: 409 });
+  }
 
   const { data: rp } = await supabase
     .from("room_players")

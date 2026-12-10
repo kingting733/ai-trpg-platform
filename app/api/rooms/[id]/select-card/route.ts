@@ -11,6 +11,18 @@ import { createAdminClient } from "@/lib/supabase/admin";
  * After the phase-2 migration drops the client INSERT policy, this route is
  * the only way into `characters`.
  */
+function canAttachCharacterToRoom(room: {
+  status: string | null;
+  current_round: number | null;
+  current_turn_player_id: string | null;
+}): boolean {
+  return (
+    (room.status === "waiting" || room.status === "in_progress") &&
+    (room.current_round ?? 0) === 0 &&
+    room.current_turn_player_id === null
+  );
+}
+
 export async function POST(req: Request, { params }: { params: { id: string } }) {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -18,6 +30,21 @@ export async function POST(req: Request, { params }: { params: { id: string } })
 
   const { cardId } = (await req.json()) as { cardId?: string };
   if (!cardId) return NextResponse.json({ error: "缺少調查員卡。" }, { status: 400 });
+
+  // Room must still be pre-round-1 (waiting or just-started before turns init).
+  const { data: room, error: roomErr } = await supabase
+    .from("rooms")
+    .select("id, status, current_round, current_turn_player_id")
+    .eq("id", params.id)
+    .maybeSingle();
+  if (roomErr) {
+    console.error("[select-card] room lookup failed:", roomErr);
+    return NextResponse.json({ error: "讀取房間資料失敗。" }, { status: 500 });
+  }
+  if (!room) return NextResponse.json({ error: "找不到此房間。" }, { status: 404 });
+  if (!canAttachCharacterToRoom(room)) {
+    return NextResponse.json({ error: "冒險已經開始或已結束，無法再選擇調查員。" }, { status: 409 });
+  }
 
   // Must be a player in this room, without a character already.
   const { data: rp } = await supabase
@@ -48,7 +75,25 @@ export async function POST(req: Request, { params }: { params: { id: string } })
     .maybeSingle();
   if (busy) return NextResponse.json({ error: "此調查員正在執行幕間任務，無法進入故事。" }, { status: 409 });
 
+  // A card already active in another live room cannot enter a second room.
   const admin = createAdminClient();
+  const { data: activeChars, error: activeErr } = await admin
+    .from("characters")
+    .select("id, room_id, rooms!inner(status)")
+    .eq("source_card_id", card.id)
+    .neq("room_id", params.id)
+    .in("rooms.status", ["waiting", "in_progress"]);
+  if (activeErr) {
+    console.error("[select-card] active room check failed:", activeErr);
+    return NextResponse.json({ error: "驗證調查員狀態失敗，請稍後再試。" }, { status: 500 });
+  }
+  if (activeChars && activeChars.length > 0) {
+    return NextResponse.json(
+      { error: "此調查員正在另一場冒險中，無法同時進入多個房間。" },
+      { status: 409 },
+    );
+  }
+
   const { data: newChar, error: insertErr } = await admin
     .from("characters")
     .insert({
@@ -62,7 +107,13 @@ export async function POST(req: Request, { params }: { params: { id: string } })
     .select("id")
     .single();
   if (insertErr || !newChar) {
-    return NextResponse.json({ error: insertErr?.message ?? "選擇調查員失敗。" }, { status: 500 });
+    const msg = insertErr?.message ?? "";
+    const isBusyErr = msg.includes("幕間任務") || msg.includes("另一場冒險");
+    if (!isBusyErr) console.error("[select-card] characters insert failed:", insertErr);
+    return NextResponse.json(
+      { error: insertErr?.message ?? "選擇調查員失敗。" },
+      { status: isBusyErr ? 409 : 500 },
+    );
   }
 
   const { error: rpErr } = await admin

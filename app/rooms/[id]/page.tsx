@@ -562,10 +562,15 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
         setInitializing(false);
         return;
       }
-      // Another player's click already won the race and is generating the
-      // opening — don't request a second opening scene.
-      const ok = await res.json().catch(() => null);
-      if (ok?.alreadyInitialized) {
+      // Only short-circuit when the opening scene is already present; if turns
+      // were initialized earlier but /api/gm/opening failed or was interrupted,
+      // fall through so the host's retry generates the opening cleanly.
+      const ok = await res.json().catch((parseErr) => {
+        console.error("[rooms/page] failed to parse init-turns response:", parseErr);
+        return null;
+      });
+      const alreadyHasOpening = storyLog.some((e) => e.entry_type === "gm_response");
+      if (ok?.alreadyInitialized && alreadyHasOpening) {
         await fetchAll();
         setInitializing(false);
         return;
@@ -779,6 +784,13 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   const currentTurnChar = sortedByDex.find((c) => c.user_id === room.current_turn_player_id);
   const allHaveChars = roomPlayers.length > 0 && roomPlayers.every((p) => p.character_id);
   const needsInit = room.status === "in_progress" && room.current_round === 0 && allHaveChars;
+  const hasOpeningGm = storyLog.some((e) => e.entry_type === "gm_response");
+  const needsOpeningRetry =
+    room.status === "in_progress" &&
+    room.current_round === 1 &&
+    !hasOpeningGm &&
+    !storyLog.some((e) => e.entry_type === "action") &&
+    !gmThinking;
   const hasStarted = room.current_round > 0;
 
   // ─── Info panels, defined once and rendered in BOTH the desktop sidebar and
@@ -1150,7 +1162,11 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
           <div ref={logContainerRef} onScroll={onLogScroll} className="relative z-[1] flex-1 p-3 sm:p-5 overflow-y-auto min-h-0 flex flex-col gap-3">
           {storyLog.length === 0 && (
             <p className="text-zinc-600 text-sm italic text-center mt-8">
-              {needsInit ? "準備就緒 — 點擊下方「開始冒險」！" : "等待所有玩家選擇調查員..."}
+              {needsInit
+                ? "準備就緒 — 點擊下方「開始冒險」！"
+                : needsOpeningRetry
+                  ? "開場劇情尚未產生 — 請主持人點擊下方「重新產生開場劇情」！"
+                  : "等待所有玩家選擇調查員..."}
             </p>
           )}
           {storyLog.map((entry) => {
@@ -1374,14 +1390,16 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
         )}
 
         {/* Action input */}
-        {needsInit && room.host_id === currentUserId ? (
+        {(needsInit || needsOpeningRetry) && room.host_id === currentUserId ? (
           <button
             onClick={initializeTurns}
             disabled={initializing}
             className="w-full py-3 rounded-xl font-serif text-base shrink-0 transition-all disabled:opacity-50 hover:brightness-110"
             style={{ background: "linear-gradient(180deg,#c9a96e,#a8884f)", color: "#0c0a07", boxShadow: "0 0 18px rgba(201,169,110,0.2)" }}
           >
-            {initializing ? "開始中..." : "開始冒險"}
+            {initializing
+              ? (needsOpeningRetry ? "重新產生中..." : "開始中...")
+              : (needsOpeningRetry ? "重新產生開場劇情" : "開始冒險")}
           </button>
         ) : hasStarted && iAmDead ? (
           <div className="text-center text-sm py-3 shrink-0 border rounded-xl"

@@ -87,6 +87,56 @@ function isMissingPendingTurnsColumnError(e: { code?: string; message?: string }
   return m.includes("pending_objective_turns") && (m.includes("does not exist") || m.includes("schema cache"));
 }
 
+let loggedMissingTurnLockCol = false;
+
+function logMissingTurnLockColOnce(detail?: string): void {
+  if (loggedMissingTurnLockCol) return;
+  loggedMissingTurnLockCol = true;
+  console.warn(
+    `[turn:lock] rooms.turn_lock_until column is missing (run supabase/migrations/add_turn_lock.sql manually) — falling back to Version 2A behaviour.${detail ? ` (${detail})` : ""}`
+  );
+}
+
+function isMissingTurnLockColumnError(e: { code?: string; message?: string } | null | undefined): boolean {
+  if (!e) return false;
+  if (e.code === "42703" || e.code === "PGRST204") return true;
+  const m = (e.message ?? "").toLowerCase();
+  return m.includes("turn_lock_until") && (m.includes("does not exist") || m.includes("schema cache"));
+}
+
+async function raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[timeout] ${label} exceeded ${ms}ms — using fallback`);
+          resolve(fallback);
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function pickNextTurn(sortedChars: any[], fromIdx: number, curRound: number, fallbackUserId: string) {
+  const isDown = (c: any) => c.hp <= 0 || c.san <= 0;
+  let nextRound = curRound;
+  let nextActor = sortedChars[0];
+  for (let step = 1; step <= sortedChars.length; step++) {
+    const idx = fromIdx + step;
+    if (idx >= sortedChars.length && nextRound === curRound) nextRound = curRound + 1;
+    const candidate = sortedChars[idx % sortedChars.length];
+    if (!isDown(candidate) || step === sortedChars.length) {
+      nextActor = candidate;
+      break;
+    }
+  }
+  return { nextActor, nextPlayerId: nextActor?.user_id ?? fallbackUserId, nextRound };
+}
+
 export async function POST(request: Request) {
   const supabase = createClient();
   // Authoritative in-room state (character HP/SAN) is written server-side from
@@ -100,11 +150,9 @@ export async function POST(request: Request) {
   const body = await request.json() as {
     roomId: string;
     actionText: string;
-    actingUserId: string;
-    characterId: string;
     forcedSkill?: string | null;
   };
-  const { roomId, actionText, actingUserId, characterId, forcedSkill } = body;
+  const { roomId, actionText, forcedSkill } = body;
 
   // Verify caller is a room participant and it's actually their turn
   const { data: room } = await supabase
@@ -113,6 +161,9 @@ export async function POST(request: Request) {
     .eq("id", roomId)
     .single();
   if (!room) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+  if (room.status !== "in_progress") {
+    return NextResponse.json({ error: "本場冒險尚未開始或已結束。" }, { status: 409 });
+  }
   if (room.current_turn_player_id !== user.id) {
     return NextResponse.json({ error: "Not your turn" }, { status: 403 });
   }
@@ -133,8 +184,15 @@ export async function POST(request: Request) {
   const sortedByDex = [...characters].sort((a, b) => b.dex - a.dex);
   const currentIndex = sortedByDex.findIndex((c) => c.user_id === user.id);
 
-  // resolvedActor = the character who just submitted the action (narration is about them)
-  const resolvedActor = sortedByDex.find((c) => c.user_id === (actingUserId || user.id)) ?? null;
+  // resolvedActor = the character who just submitted the action (narration is about them).
+  // Always derived strictly from the authenticated user.id — never trust client-supplied ids.
+  const resolvedActor = sortedByDex.find((c) => c.user_id === user.id) ?? null;
+  if (!resolvedActor) {
+    return NextResponse.json({ error: "找不到你在本房間的調查員。" }, { status: 403 });
+  }
+  if (resolvedActor.hp <= 0 || resolvedActor.san <= 0) {
+    return NextResponse.json({ error: "你的調查員已倒下或精神崩潰，無法行動。" }, { status: 409 });
+  }
 
   // Pull the most recent GM narration so horror in the current scene can also
   // trigger a SAN check, not just the player's own action wording.
@@ -323,6 +381,41 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: `魔力不足——施展「${mythosSpell.zh}」需要 ${MYTHOS_MP_COST} 點魔力。` }, { status: 400 });
     }
     mythosCast = cast;
+  }
+
+  // === ATOMIC TURN LEASE LOCK (Finding 2, Version 2B) ===
+  // Acquired after all 400 validation refusals (e.g. Mythos cast errors) and
+  // before any dice/HP/story_logs mutations. Self-expires in 75s (just above
+  // Vercel's 60s maxDuration) so a hard-killed lambda cannot brick the room.
+  // If rooms.turn_lock_until has not been migrated yet, logs once and falls
+  // back to Version 2A behaviour.
+  let turnLockAcquired = false;
+  if (!Object.prototype.hasOwnProperty.call(room, "turn_lock_until")) {
+    logMissingTurnLockColOnce();
+  } else {
+    const nowIso = new Date().toISOString();
+    const leaseIso = new Date(Date.now() + 75_000).toISOString();
+    const { data: lockRow, error: lockErr } = await admin
+      .from("rooms")
+      .update({ turn_lock_until: leaseIso })
+      .eq("id", roomId)
+      .eq("status", "in_progress")
+      .eq("current_turn_player_id", user.id)
+      .or(`turn_lock_until.is.null,turn_lock_until.lt.${nowIso}`)
+      .select("id")
+      .maybeSingle();
+    if (lockErr) {
+      if (isMissingTurnLockColumnError(lockErr)) {
+        logMissingTurnLockColOnce(lockErr.message);
+      } else {
+        console.error(`[turn:lock] failed to acquire turn lock for room=${roomId}:`, lockErr);
+        return NextResponse.json({ error: "上一回合仍在結算中，請稍候。" }, { status: 409 });
+      }
+    } else if (!lockRow) {
+      return NextResponse.json({ error: "上一回合仍在結算中，請稍候。" }, { status: 409 });
+    } else {
+      turnLockAcquired = true;
+    }
   }
 
   // A blow aimed straight at a name (「打B」「用刀刺B」「給B一拳」) — see
@@ -678,7 +771,7 @@ export async function POST(request: Request) {
     round_number: room.current_round,
     entry_type: "action",
     player_id: user.id,
-    character_id: characterId,
+    character_id: resolvedActor.id,
     content: actionText,
     roll_result: roll,
   }).select("created_at").single();
@@ -1215,40 +1308,21 @@ export async function POST(request: Request) {
   }
 
   // Advance turn — skip characters who are dead (HP<=0 or SAN<=0). nextActor = now-active character.
-  const isDown = (c: any) => c.hp <= 0 || c.san <= 0;
-  let nextRound = room.current_round;
-  let nextPlayerId: string;
-  let nextActor = sortedByDex[0];
-  for (let step = 1; step <= sortedByDex.length; step++) {
-    const idx = currentIndex + step;
-    if (idx >= sortedByDex.length && nextRound === room.current_round) {
-      nextRound = room.current_round + 1;
-    }
-    const candidate = sortedByDex[idx % sortedByDex.length];
-    if (!isDown(candidate) || step === sortedByDex.length) {
-      nextActor = candidate;
-      break;
-    }
-  }
-  nextPlayerId = nextActor?.user_id ?? user.id;
+  let { nextActor, nextPlayerId, nextRound } = pickNextTurn(
+    sortedByDex,
+    currentIndex,
+    room.current_round,
+    user.id,
+  );
 
-  // Clear old choices immediately (and persist location state if active)
+  // Clear old choices immediately (and persist location state if active).
+  // Keep current_turn_player_id / current_round on the acting player until all
+  // post-narration mutations and ending checks finish (single final handoff).
   await admin.from("rooms").update({
-    current_turn_player_id: nextPlayerId,
-    current_round: nextRound,
     current_choices: [],
     current_choices_for_player_id: null,
     ...(locationGraph && locState ? { location_state: locState } : {}),
   }).eq("id", roomId);
-
-  if (nextRound !== room.current_round) {
-    await admin.from("story_logs").insert({
-      room_id: roomId,
-      round_number: nextRound,
-      entry_type: "system",
-      content: `── 第 ${nextRound} 回合 ──`,
-    });
-  }
 
   // Fetch enough entries to cover several full rounds of narration. We fetch
   // more than we need so that after filtering to narrative-only entries we
@@ -1866,17 +1940,6 @@ export async function POST(request: Request) {
       content: gmResponse.narration,
     });
 
-    // Persist the next player's choices IMMEDIATELY — before the (potentially
-    // slow) objective/ending/failure detection calls below. Otherwise, if any of
-    // those AI calls runs long or the function times out, the narration would be
-    // saved with no choices, leaving the next player stuck. If an ending IS later
-    // triggered, the early-return paths below overwrite room status to completed,
-    // and the UI hides choices for a finished game, so writing them now is safe.
-    await admin.from("rooms").update({
-      current_choices: gmResponse.choices,
-      current_choices_for_player_id: nextPlayerId,
-    }).eq("id", roomId);
-
     // === GM-DRIVEN MOVE (fallback) ===
     // The deterministic travel matcher handles clear phrasings before the GM
     // call; for everything else ("回去那裡", partials, typos) the GM — which
@@ -2058,6 +2121,35 @@ export async function POST(request: Request) {
       }
     }
 
+    // Re-advance if post-narration injury just downed the pre-selected nextActor
+    // while at least one investigator remains alive/sane (Finding 1).
+    const anyAlive = sortedByDex.some((c: any) => c.hp > 0 && c.san > 0);
+    if (anyAlive && nextActor && (nextActor.hp <= 0 || nextActor.san <= 0)) {
+      const prevNextNode = locationGraph && locState ? positionOf(locState, nextActor.id, locationGraph) : null;
+      ({ nextActor, nextPlayerId, nextRound } = pickNextTurn(sortedByDex, currentIndex, room.current_round, user.id));
+      console.info(`[turn:skip-downed] injury downed prior nextActor; advancing turn to ${nextActor?.name} (round ${nextRound})`);
+      // Re-bind choices to the new survivor's node (zero AI calls — deterministic fallback if in a different room)
+      const newNextNode = locationGraph && locState && nextActor ? positionOf(locState, nextActor.id, locationGraph) : null;
+      const newFallbacks = newNextNode && locationGraph && locState
+        ? composeSceneChoices(
+            locationGraph, locState, newNextNode, room.current_round, objProgress, npcRoster,
+            (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
+            6,
+          )
+        : [];
+      gmResponse.choices = (newNextNode !== prevNextNode && newFallbacks.length > 0)
+        ? newFallbacks.slice(0, CHOICE_COUNT)
+        : sanitizeChoicesWithMeta(
+            gmResponse.choices,
+            partyForAI.map((c) => c.name),
+            locationGraph,
+            locState,
+            newNextNode,
+            undefined,
+            newFallbacks,
+          ).choices;
+    }
+
     // === MEMORY UPDATE ===
     // Append AI-emitted memory items to the ledger (player-visible facts only).
     const aiMemoryEntries: LedgerEntry[] = (gmResponse.memory ?? [])
@@ -2122,12 +2214,20 @@ export async function POST(request: Request) {
     let finalSummary = storySummary;
     let ledgerToStore = finalLedger;
     if (nextRound !== room.current_round) {
-      finalSummary = await refreshStorySummary(
+      finalSummary = await raceWithTimeout<string | null>(
+        refreshStorySummary(
+          storySummary,
+          finalLedger,
+          storyLogSoFar,
+          scenario?.title ?? "the adventure",
+          scenario?.language ?? null,
+        ).catch((err) => {
+          console.error(`[summarize] refreshStorySummary failed for room=${roomId}:`, err);
+          return storySummary;
+        }),
+        10_000,
         storySummary,
-        finalLedger,
-        storyLogSoFar,
-        scenario?.title ?? "the adventure",
-        scenario?.language ?? null,
+        `refreshStorySummary(room=${roomId})`,
       );
       ledgerToStore = finalLedger.slice(-LEDGER_STORE_LIMIT);
     }
@@ -2140,35 +2240,6 @@ export async function POST(request: Request) {
     }
 
     // === ENDING DETECTION ===
-    // Check 0: failure turn limit reached → forced failure ending.
-    if (scenario?.failure_turn_limit && room.current_round >= scenario.failure_turn_limit) {
-      const isZhTL = scenario?.language === "zh-TW" || scenario?.language === "zh-CN";
-      const tplTitle = isZhTL ? "回合上限已達" : "Turn Limit Reached";
-      const tplSummary = isZhTL
-        ? `冒險已達回合上限（第 ${scenario.failure_turn_limit} 回合），以失敗告終。`
-        : `The adventure reached its turn limit (round ${scenario.failure_turn_limit}) and ends in defeat.`;
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `⚑ THE END — ${tplTitle}`,
-      });
-      await admin.from("rooms").update({
-        status: "completed",
-        ending_type: "failure",
-        ending_title: tplTitle,
-        ending_summary: tplSummary,
-      }).eq("id", roomId);
-      send({
-        type: "done",
-        response: gmResponse.narration,
-        gameEnded: true,
-        ending: { type: "failure", title: tplTitle, summary: tplSummary },
-      });
-      controller.close();
-      return;
-    }
-
     // Check 1: all party members dead → forced failure ending (pure code).
     const allDead = sortedByDex.every((c: any) => c.hp <= 0 || c.san <= 0);
 
@@ -2366,9 +2437,12 @@ export async function POST(request: Request) {
     // required objectives ("all key objectives done → victory") so the story can
     // still reach a satisfying close. Creator endings always win over it.
     if (!ending.triggered && !allDead) {
+      const hasCreatorVictory = scenarioEndings.some(
+        (e) => e.type === "victory" && e.condition.length > 0
+      );
       const requiredObjIds = sharedObjectives.filter((o) => o.required).map((o) => o.id);
       const defaultVictory: ScenarioEnding | null =
-        requiredObjIds.length > 0
+        !hasCreatorVictory && requiredObjIds.length > 0
           ? {
               id: "_default_victory",
               name: isZh ? "任務完成" : "Mission Complete",
@@ -2396,16 +2470,49 @@ export async function POST(request: Request) {
           npcRoster,
         );
         if (firedEnding) {
-          const narration = await generateEndingNarration(
-            firedEnding,
-            scenario?.title ?? "the adventure",
-            finalLedger,
-            storyLogSoFar,
-            scenario?.language ?? null,
+          const endingFallback = {
+            title: firedEnding.name,
+            summary: isZh
+              ? `${firedEnding.description || "冒險就此落幕。"}`
+              : `${firedEnding.description || "The adventure comes to a close."}`,
+          };
+          const narration = await raceWithTimeout(
+            generateEndingNarration(
+              firedEnding,
+              scenario?.title ?? "the adventure",
+              finalLedger,
+              storyLogSoFar,
+              scenario?.language ?? null,
+            ).catch((err) => {
+              console.error(`[ending] generateEndingNarration failed for room=${roomId}:`, err);
+              return endingFallback;
+            }),
+            10_000,
+            endingFallback,
+            `generateEndingNarration(room=${roomId})`,
           );
           ending = { triggered: true, type: firedEnding.type, title: narration.title, summary: narration.summary };
         }
       }
+    }
+
+    // Turn limit defeat — evaluated AFTER objectives and endings so a winning
+    // action on the final allowed round succeeds, and fires only when the final
+    // round finishes wrapping without an ending (Finding 6).
+    if (
+      !ending.triggered &&
+      scenario?.failure_turn_limit &&
+      nextRound > scenario.failure_turn_limit
+    ) {
+      const isZhTL = scenario?.language === "zh-TW" || scenario?.language === "zh-CN";
+      ending = {
+        triggered: true,
+        type: "failure",
+        title: isZhTL ? "回合上限已達" : "Turn Limit Reached",
+        summary: isZhTL
+          ? `冒險已達回合上限（第 ${scenario.failure_turn_limit} 回合結束仍未達成結局），以失敗告終。`
+          : `The adventure reached its turn limit (end of round ${scenario.failure_turn_limit}) and ends in defeat.`,
+      };
     }
 
     if (ending.triggered) {
@@ -2417,13 +2524,22 @@ export async function POST(request: Request) {
         content: `⚑ THE END — ${ending.title ?? "Adventure Complete"}`,
       });
 
-      // Mark room as completed with ending metadata
-      await admin.from("rooms").update({
+      // Mark room as completed with ending metadata and release turn ownership + lock
+      const { error: endUpdateErr } = await admin.from("rooms").update({
         status: "completed",
         ending_type: ending.type,
         ending_title: ending.title,
         ending_summary: ending.summary,
+        current_turn_player_id: null,
+        current_choices: [],
+        current_choices_for_player_id: null,
+        ...(turnLockAcquired ? { turn_lock_until: null } : {}),
       }).eq("id", roomId);
+      if (endUpdateErr) {
+        console.error(`[gm/respond] failed to persist completed ending for room=${roomId}:`, endUpdateErr);
+      } else {
+        turnLockAcquired = false;
+      }
 
       send({
         type: "done",
@@ -2439,11 +2555,29 @@ export async function POST(request: Request) {
       return;
     }
 
-    // No ending triggered — update choices for next player as normal
-    await admin.from("rooms").update({
+    // No ending triggered — log round transition (if wrapped) and perform one
+    // atomic turn handoff + lock release after all mutations have settled.
+    if (nextRound !== room.current_round) {
+      await admin.from("story_logs").insert({
+        room_id: roomId,
+        round_number: nextRound,
+        entry_type: "system",
+        content: `── 第 ${nextRound} 回合 ──`,
+      });
+    }
+
+    const { error: handoffErr } = await admin.from("rooms").update({
+      current_turn_player_id: nextPlayerId,
+      current_round: nextRound,
       current_choices: gmResponse.choices,
       current_choices_for_player_id: nextPlayerId,
+      ...(turnLockAcquired ? { turn_lock_until: null } : {}),
     }).eq("id", roomId);
+    if (handoffErr) {
+      console.error(`[gm/respond] failed to hand off turn for room=${roomId}:`, handoffErr);
+    } else {
+      turnLockAcquired = false;
+    }
 
     send({
       type: "done",
@@ -2454,7 +2588,23 @@ export async function POST(request: Request) {
     });
     controller.close();
   } catch (err: any) {
-    send({ type: "error", error: err.message });
+    console.error(`[gm/respond] turn stream failed for room=${roomId}:`, err);
+    if (turnLockAcquired) {
+      try {
+        const { error: unlockErr } = await admin
+          .from("rooms")
+          .update({ turn_lock_until: null })
+          .eq("id", roomId);
+        if (unlockErr) {
+          console.error(`[turn:lock] failed to release turn lock in catch for room=${roomId}:`, unlockErr);
+        } else {
+          turnLockAcquired = false;
+        }
+      } catch (unlockCatchErr) {
+        console.error(`[turn:lock] unexpected error releasing turn lock in catch for room=${roomId}:`, unlockCatchErr);
+      }
+    }
+    send({ type: "error", error: err?.message ?? "Unknown error" });
     controller.close();
   }
     },

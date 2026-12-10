@@ -1,11 +1,20 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { buildPartyRoster, buildLanguageInstruction, ROSTER_CONSTRAINT, ScenarioGMContext, NpcEntry } from "@/lib/ai/gm";
+import {
+  buildPartyRoster,
+  buildLanguageInstruction,
+  ROSTER_CONSTRAINT,
+  ScenarioGMContext,
+  NpcEntry,
+  sanitizeChoices,
+  CHOICE_COUNT,
+} from "@/lib/ai/gm";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import { thinkingFragment } from "@/lib/ai/settings";
 import {
   coerceLocationGraph,
+  coerceLocationState,
   initLocationState,
   applyDiscovers,
   evaluateUnlocks,
@@ -14,7 +23,7 @@ import {
 
 export interface OpeningScene {
   scene: string;
-  choices: [string, string, string];
+  choices: string[];
 }
 
 type PartyMember = {
@@ -43,8 +52,8 @@ function parseOpening(raw: string): OpeningScene | null {
     const choices = Array.isArray(parsed?.choices)
       ? parsed.choices.filter((c: unknown): c is string => typeof c === "string" && c.trim().length > 0).map((c: string) => c.trim())
       : [];
-    if (!scene || choices.length < 3) return null;
-    return { scene, choices: [choices[0], choices[1], choices[2]] };
+    if (!scene || choices.length < CHOICE_COUNT) return null;
+    return { scene, choices };
   } catch (err) {
     console.error("[gm/opening] parseOpening JSON.parse failed:", err instanceof Error ? err.message : err);
     return null;
@@ -87,7 +96,7 @@ function buildGMContextBlock(ctx: ScenarioGMContext): string {
   }
   if (ctx.objectives.length) parts.push(`Winning Targets — team-wide, any ONE character completing each satisfies it (never name or announce these to players):\n${ctx.objectives.map((o) => `  - ${o.text}`).join("\n")}`);
   if (ctx.failureConditions) parts.push(`Failure Conditions — narrative guidance only (the server does not enforce these; defeat comes from the ending system or the turn limit):\n${ctx.failureConditions}`);
-  if (ctx.failureTurnLimit != null) parts.push(`Failure Turn Limit: Game ends in defeat if round reaches ${ctx.failureTurnLimit}`);
+  if (ctx.failureTurnLimit != null) parts.push(`Failure Turn Limit: Game ends in defeat if round ${ctx.failureTurnLimit} finishes without a resolution`);
   if (ctx.endingConditions) parts.push(`Additional Ending Notes:\n${ctx.endingConditions}`);
   if (ctx.gmNotes) parts.push(`Additional GM Notes:\n${ctx.gmNotes}`);
   if (ctx.sourceDocument) {
@@ -223,6 +232,13 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
   }
 }
 
+function canGenerateOpening(room: {
+  status: string | null;
+  current_round: number | null;
+}): boolean {
+  return room.status === "in_progress" && (room.current_round ?? 0) <= 1;
+}
+
 export async function POST(request: Request) {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -262,6 +278,46 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "你不在此房間中。" }, { status: 403 });
   }
 
+  // Guard 1: opening can only run on an active room at round 0 or 1.
+  if (!canGenerateOpening(room)) {
+    return NextResponse.json(
+      { error: "冒險已在進行中或已結束，無法重設開場。" },
+      { status: 409 },
+    );
+  }
+
+  const admin = createAdminClient();
+
+  // Guard 2: idempotency — if an opening gm_response already exists, return it
+  // with zero LLM calls and zero DB writes. If players already took an action,
+  // refuse to rewrite the opening.
+  const { data: existingLogs, error: existingLogErr } = await admin
+    .from("story_logs")
+    .select("id, entry_type, content")
+    .eq("room_id", roomId)
+    .in("entry_type", ["gm_response", "action"])
+    .order("created_at", { ascending: true })
+    .limit(5);
+  if (existingLogErr) {
+    console.error("[gm/opening] existing story_logs check failed:", existingLogErr);
+    return NextResponse.json({ error: "檢查開場狀態失敗。" }, { status: 500 });
+  }
+  const existingGm = (existingLogs ?? []).find((l) => l.entry_type === "gm_response");
+  if (existingGm) {
+    return NextResponse.json({
+      scene: existingGm.content,
+      choices: Array.isArray(room.current_choices) ? room.current_choices : [],
+      choicesForPlayerId: room.current_choices_for_player_id ?? null,
+      alreadyGenerated: true,
+    });
+  }
+  if ((existingLogs ?? []).some((l) => l.entry_type === "action")) {
+    return NextResponse.json(
+      { error: "冒險已在進行中或已結束，無法重設開場。" },
+      { status: 409 },
+    );
+  }
+
   const { data: characters } = await supabase
     .from("characters")
     .select("*, users(username)")
@@ -275,7 +331,7 @@ export async function POST(request: Request) {
   }
 
   const sortedChars = [...characters].sort((a: any, b: any) => b.dex - a.dex);
-  const firstPlayerId = sortedChars[0]?.user_id ?? null;
+  const firstPlayerId = room.current_turn_player_id ?? sortedChars[0]?.user_id ?? null;
 
   const party: PartyMember[] = sortedChars.map((c: any) => ({
     name: c.name,
@@ -310,7 +366,88 @@ export async function POST(request: Request) {
     scenario?.language ?? null
   );
 
-  const admin = createAdminClient();
+  // Location state is now seeded deterministically by /init-turns. Never
+  // overwrite an existing non-null location_state; only build a fallback in
+  // memory if room.location_state is still null (legacy/direct calls).
+  const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
+  const existingLocState =
+    locationGraph && room.location_state != null
+      ? coerceLocationState(room.location_state, locationGraph)
+      : null;
+
+  let seededLocationState: ReturnType<typeof initLocationState> | null = null;
+  let startNode: NonNullable<typeof locationGraph>["nodes"][number] | undefined;
+  let unlockedNames: string[] = [];
+  if (locationGraph && room.location_state == null) {
+    seededLocationState = initLocationState(locationGraph);
+    if (seededLocationState.current) {
+      for (const c of sortedChars) seededLocationState.positions[c.id] = seededLocationState.current;
+      startNode = locationGraph.nodes.find((n) => n.id === seededLocationState!.current);
+      applyDiscovers(locationGraph, seededLocationState, seededLocationState.current);
+      const unlocks = evaluateUnlocks(locationGraph, seededLocationState, 1, {});
+      unlockedNames = unlocks.unlocked.map((n) => locationShortName(n.name));
+    }
+  }
+
+  const effectiveLocState = existingLocState ?? seededLocationState;
+  const sanitizedChoices = sanitizeChoices(
+    opening.choices,
+    party.map((p) => p.name),
+    locationGraph,
+    effectiveLocState,
+    effectiveLocState?.current ?? null,
+  );
+
+  // Guard 3: atomic claim on opening publication — only one concurrent request
+  // may transition current_choices_for_player_id from NULL while the room is
+  // still in_progress at round <= 1.
+  const { data: claimedRoom, error: roomUpdateErr } = await admin
+    .from("rooms")
+    .update({
+      current_choices: sanitizedChoices,
+      current_choices_for_player_id: firstPlayerId,
+    })
+    .eq("id", roomId)
+    .eq("status", "in_progress")
+    .lte("current_round", 1)
+    .is("current_choices_for_player_id", null)
+    .select("id")
+    .maybeSingle();
+
+  if (roomUpdateErr) {
+    console.error("[gm/opening] failed to claim opening on room:", roomUpdateErr);
+    return NextResponse.json({ error: "更新房間開場狀態失敗。" }, { status: 500 });
+  }
+
+  if (!claimedRoom) {
+    // Lost the race (or room moved past round 1). Return the winner's opening if
+    // it has already landed, without inserting a duplicate gm_response.
+    const { data: winnerGm } = await admin
+      .from("story_logs")
+      .select("content")
+      .eq("room_id", roomId)
+      .eq("entry_type", "gm_response")
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (winnerGm) {
+      const { data: freshRoom } = await admin
+        .from("rooms")
+        .select("current_choices, current_choices_for_player_id")
+        .eq("id", roomId)
+        .maybeSingle();
+      return NextResponse.json({
+        scene: winnerGm.content,
+        choices: Array.isArray(freshRoom?.current_choices) ? freshRoom.current_choices : [],
+        choicesForPlayerId: freshRoom?.current_choices_for_player_id ?? null,
+        alreadyGenerated: true,
+      });
+    }
+    return NextResponse.json(
+      { error: "冒險已在進行中或已結束，無法重設開場。" },
+      { status: 409 },
+    );
+  }
 
   const { error: openingLogErr } = await admin.from("story_logs").insert({
     room_id: roomId,
@@ -319,28 +456,32 @@ export async function POST(request: Request) {
     content: opening.scene,
   });
   if (openingLogErr) {
-    console.error("[gm/opening] failed to insert gm_response story_log:", openingLogErr);
+    console.error("[gm/opening] failed to insert gm_response story_log; releasing claim:", openingLogErr);
+    const { error: rollbackErr } = await admin
+      .from("rooms")
+      .update({ current_choices: [], current_choices_for_player_id: null })
+      .eq("id", roomId);
+    if (rollbackErr) {
+      console.error("[gm/opening] failed to release opening claim:", rollbackErr);
+    }
     return NextResponse.json({ error: "寫入開場劇情失敗。" }, { status: 500 });
   }
 
-  // === SEED THE LOCATION SYSTEM AT GAME START ===
-  // The location panel (current location + travelable exits) only renders once
-  // the room has a location_state. Initialise it here — when the opening scene
-  // is created — so players know where they are and where they can go BEFORE
-  // their first action, instead of the map appearing a turn late. Also reveal
-  // the start node's discovers[]/unlocks and its scene image/intro text.
-  const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
-  let locationState: ReturnType<typeof initLocationState> | null = null;
-  if (locationGraph) {
-    locationState = initLocationState(locationGraph);
-    if (locationState.current) {
-      // Split-party: every character starts at the entry node.
-      for (const c of sortedChars) locationState.positions[c.id] = locationState.current;
-      const startNode = locationGraph.nodes.find((n) => n.id === locationState!.current);
-      // Starting scene media (image/text) — the start node is never "arrived
-      // at", so reveal it here or it never shows.
-      const startImage = startNode?.node_image?.trim();
-      const startText = startNode?.node_text?.trim();
+  // Fallback-only location_state backfill: guarded by `.is("location_state", null)`
+  // in Postgres so a populated location_state can never be overwritten.
+  if (seededLocationState) {
+    const { data: seededRow, error: locErr } = await admin
+      .from("rooms")
+      .update({ location_state: seededLocationState })
+      .eq("id", roomId)
+      .is("location_state", null)
+      .select("id")
+      .maybeSingle();
+    if (locErr) {
+      console.error("[gm/opening] failed to backfill location_state:", locErr);
+    } else if (seededRow && seededLocationState.current && startNode) {
+      const startImage = startNode.node_image?.trim();
+      const startText = startNode.node_text?.trim();
       if (startImage || startText) {
         const { error: mediaLogErr } = await admin.from("story_logs").insert({
           room_id: roomId,
@@ -349,24 +490,19 @@ export async function POST(request: Request) {
           content:
             startText && startText.length > 0
               ? startText
-              : `📍 你身處「${locationShortName(startNode!.name)}」。`,
+              : `📍 你身處「${locationShortName(startNode.name)}」。`,
           media_url: startImage || null,
         });
         if (mediaLogErr) {
           console.error("[gm/opening] failed to insert location_media story_log:", mediaLogErr);
         }
       }
-      // Reveal neighbours the start node discovers, and unlock any node whose
-      // conditions are already met (e.g. visit:<start>). Only unlocks announce
-      // (one merged line); discovered-but-locked places just show 🔒 on the map.
-      applyDiscovers(locationGraph, locationState, locationState.current);
-      const unlocks = evaluateUnlocks(locationGraph, locationState, 1, {});
-      if (unlocks.unlocked.length) {
+      if (unlockedNames.length > 0) {
         const { error: unlockLogErr } = await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: 1,
           entry_type: "system",
-          content: `🗺 新地點解鎖：${unlocks.unlocked.map((n) => locationShortName(n.name)).join("、")}`,
+          content: `🗺 新地點解鎖：${unlockedNames.join("、")}`,
         });
         if (unlockLogErr) {
           console.error("[gm/opening] failed to insert unlock story_log:", unlockLogErr);
@@ -375,15 +511,9 @@ export async function POST(request: Request) {
     }
   }
 
-  const { error: roomUpdateErr } = await admin.from("rooms").update({
-    current_choices: opening.choices,
-    current_choices_for_player_id: firstPlayerId,
-    ...(locationState ? { location_state: locationState } : {}),
-  }).eq("id", roomId);
-  if (roomUpdateErr) {
-    console.error("[gm/opening] failed to update room choices/location_state:", roomUpdateErr);
-    return NextResponse.json({ error: "更新房間開場狀態失敗。" }, { status: 500 });
-  }
-
-  return NextResponse.json({ ...opening, choicesForPlayerId: firstPlayerId });
+  return NextResponse.json({
+    scene: opening.scene,
+    choices: sanitizedChoices,
+    choicesForPlayerId: firstPlayerId,
+  });
 }
