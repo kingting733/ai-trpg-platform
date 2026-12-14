@@ -1,3 +1,4 @@
+import { extractStructuredJson } from "./structured-json";
 // Server-side only. Checks whether a player action + GM narration satisfies
 // one of the scenario's ending conditions.
 
@@ -22,7 +23,10 @@ async function callAI(system: string, user: string): Promise<string> {
   // simple yes/no classification and doesn't need a reasoning model.
   const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
   const apiKey = process.env.AI_API_KEY;
-  if (!apiKey) return "{}";
+  if (!apiKey) {
+    console.warn("[detect-ending] missing AI_API_KEY");
+    return "{}";
+  }
 
   try {
     if (provider === "anthropic") {
@@ -40,9 +44,11 @@ async function callAI(system: string, user: string): Promise<string> {
           max_tokens: 900,
         }),
       });
-      if (!res.ok) return "{}";
+      if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
       const data = await res.json();
-      return data.content?.[0]?.text?.trim() ?? "{}";
+      const content = data.content?.[0]?.text?.trim();
+      if (!content) throw new Error("Empty provider content");
+      return content;
     }
 
     const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
@@ -61,10 +67,13 @@ async function callAI(system: string, user: string): Promise<string> {
         ...(await thinkingFragment("detect_ending", provider)),
       }),
     });
-    if (!res.ok) return "{}";
+    if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
     const data = await res.json();
-    return data.choices?.[0]?.message?.content?.trim() ?? "{}";
-  } catch {
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) throw new Error("Empty provider content");
+    return content;
+  } catch (err) {
+    console.warn("[detect-ending] using fallback", err);
     return "{}";
   }
 }
@@ -135,16 +144,10 @@ ${gmNarration}
 Have the ending conditions been cumulatively met?`;
 
   try {
-    let raw = await callAI(system, user);
-    raw = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-    if (!raw.startsWith("{")) {
-      const start = raw.indexOf("{");
-      const end = raw.lastIndexOf("}");
-      if (start !== -1 && end > start) raw = raw.slice(start, end + 1);
-    }
-    const parsed = JSON.parse(raw);
+    const raw = await callAI(system, user);
+    const parsed = extractStructuredJson(raw, "object", v => typeof v.triggered === "boolean");
     if (typeof parsed.triggered !== "boolean" || !parsed.triggered) return NULL_RESULT;
-    const type: EndingType = VALID_TYPES.includes(parsed.type) ? parsed.type : "normal";
+    const type: EndingType = VALID_TYPES.find(type => type === parsed.type) ?? "normal";
     return {
       triggered: true,
       type,
@@ -155,7 +158,8 @@ Have the ending conditions been cumulatively met?`;
         ? parsed.summary.trim().slice(0, 4000)
         : null,
     };
-  } catch {
+  } catch (err) {
+    console.warn("[detect-ending] using fallback", err);
     return NULL_RESULT;
   }
 }

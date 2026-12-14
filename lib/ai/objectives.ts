@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { extractStructuredJson } from "./structured-json";
 // Server-side only. Deterministic objective progress tracking.
 //
 // The party's progress toward the ending is stored as STRUCTURED FLAGS on the
@@ -318,82 +320,28 @@ export async function callAI(
   }
 }
 
-function sliceJsonBounds(input: string): string {
-  const starts = [input.indexOf("{"), input.indexOf("[")].filter((i) => i !== -1);
-  const start = starts.length ? Math.min(...starts) : -1;
-  const ends = [input.lastIndexOf("}"), input.lastIndexOf("]")];
-  const end = Math.max(...ends);
-  if (start !== -1 && end > start) return input.slice(start, end + 1);
-  return input;
-}
-
-/**
- * Strip `// ...` line comments and `/* ... *\/` block comments that appear
- * OUTSIDE double-quoted JSON string literals, preserving `//` or `/*` inside
- * strings (e.g. URLs or zh-TW progress notes) as well as escaped quotes `\"`.
- */
-function stripJsonComments(input: string): string {
-  let out = "";
-  let inString = false;
-  let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    if (inString) {
-      out += ch;
-      if (ch === "\\" && i + 1 < input.length) {
-        out += input[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === '"') {
-        inString = false;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === "/" && input[i + 1] === "/") {
-      i += 2;
-      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
-        i++;
-      }
-      continue;
-    }
-    if (ch === "/" && input[i + 1] === "*") {
-      i += 2;
-      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
-        i++;
-      }
-      if (i < input.length) i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out.trim();
-}
-
+/** Compatibility for callers that feed the extracted payload to JSON.parse. */
 export function extractJSON(raw: string): string {
-  const unfenced = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-  let s = unfenced;
-  if (!s.startsWith("{") && !s.startsWith("[")) {
-    // find the first { or [ and matching close
-    s = sliceJsonBounds(s);
-  }
-  try {
-    JSON.parse(s);
-    return s;
-  } catch {
-    // Second-attempt defense: only strip JS-style comments if `s` did not
-    // already parse as valid JSON, so valid responses are never altered.
-    return sliceJsonBounds(stripJsonComments(unfenced));
-  }
+  return JSON.stringify(extractStructuredJson(raw, "either", undefined, true));
 }
+
+const verdictFields = z.object({
+  completed: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1))]).optional(),
+  progress: z.record(z.string()).optional(),
+  notes: z.record(z.string()).optional(),
+}).refine(v => v.completed !== undefined || v.progress !== undefined || v.notes !== undefined, {
+  message: "Missing completed/progress/notes",
+});
+
+export const ObjectiveVerdictSchema = verdictFields.transform(v => {
+  if (v.progress && v.notes && JSON.stringify(v.progress) !== JSON.stringify(v.notes)) {
+    console.warn("[schema:warn] objectives.notes conflicts with progress; using progress");
+  }
+  return {
+    completed: typeof v.completed === "string" ? [v.completed] : v.completed ?? [],
+    progress: v.progress ?? v.notes ?? {},
+  };
+});
 
 /**
  * Decompose the creator's free-text ending conditions into a discrete checklist.
@@ -437,7 +385,8 @@ Return ONLY valid JSON, no markdown:
   const raw = await callAI(system, user, 600);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(extractJSON(raw));
+    const parsed = extractStructuredJson(raw, "object", v => Array.isArray(v.objectives)
+      && v.objectives.some(o => typeof o?.text === "string" && o.text.trim()), true);
     const list = Array.isArray(parsed?.objectives) ? parsed.objectives : [];
     return list
       .map((o: any, i: number): Objective | null => {
@@ -451,7 +400,8 @@ Return ONLY valid JSON, no markdown:
       })
       .filter((o: Objective | null): o is Objective => o !== null)
       .slice(0, 6);
-  } catch {
+  } catch (err) {
+    console.warn("[objectives:decompose] invalid response", err);
     return [];
   }
 }
@@ -584,10 +534,17 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     return unjudged;
   }
   try {
-    const parsed = JSON.parse(extractJSON(raw));
+    const payload = extractStructuredJson(raw, "object", v => {
+      const shape = verdictFields.safeParse(v);
+      if (!shape.success) {
+        for (const issue of shape.error.issues) console.warn("[schema:warn] objectives." + (issue.path.join(".") || "verdict"), issue.message);
+      }
+      return shape.success;
+    }, true);
+    const parsed = ObjectiveVerdictSchema.parse(payload);
     const validIds = new Set(incomplete.map((o) => o.id));
 
-    const ids = Array.isArray(parsed?.completed) ? parsed.completed : [];
+    const ids = Array.from(new Set(parsed.completed));
     const completed = ids.filter((id: unknown): id is string => typeof id === "string" && validIds.has(id));
     const rejected = ids.filter((id: unknown) => !(typeof id === "string" && validIds.has(id)));
     if (rejected.length > 0) {
@@ -595,7 +552,7 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     }
 
     const notes: Record<string, string> = {};
-    const rawNotes = parsed?.progress && typeof parsed.progress === "object" ? parsed.progress : {};
+    const rawNotes = parsed.progress;
     for (const [id, v] of Object.entries(rawNotes)) {
       if (!validIds.has(id) || completed.includes(id) || typeof v !== "string" || !v.trim()) continue;
       notes[id] = v.trim().slice(0, OBJECTIVE_NOTE_MAX);

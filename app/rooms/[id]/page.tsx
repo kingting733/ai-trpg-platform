@@ -6,7 +6,7 @@ import { currentSkillValue, SKILL_KEY_BY_ZH } from "@/lib/game/skills";
 import { endingAllowsGrowth } from "@/lib/game/endings";
 import { MYTHOS_SPELLS, MYTHOS_ZH_BY_KEY, MYTHOS_KEY_BY_ZH, MYTHOS_MP_COST, mythosSuccessRate } from "@/lib/game/mythos";
 import { CHOICE_COUNT } from "@/lib/ai/gm";
-import { coerceLocationGraph, coerceLocationState, computeExits, positionOf, type LocationGraph } from "@/lib/game/locations";
+import { coerceLocationGraph, coerceLocationState, computeExits, locationLabel, locationShortName, prepareLocationTurn, positionOf, type LocationGraph } from "@/lib/game/locations";
 import { ChatDrawer } from "@/components/ChatDrawer";
 import {
   MapPin, Lock, Package, CircleCheck, Circle, Search, ArrowDown, Dices, Sparkles,
@@ -273,6 +273,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(null);
   const [myCharacter, setMyCharacter] = useState<Character | null>(null);
   const [actionText, setActionText] = useState("");
+  const [draftMoveId, setDraftMoveId] = useState<string>();
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -444,7 +445,10 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   // Collapse the 移動 list whenever the turn advances: the exits it is showing
   // belong to the round it was opened in, and a stale open list invites a
   // click that no longer means what the player thinks it means.
-  useEffect(() => { setMoveOpen(false); }, [room?.current_round]);
+  useEffect(() => {
+    setMoveOpen(false);
+    setDraftMoveId(undefined);
+  }, [room?.id, room?.current_round, room?.current_turn_player_id]);
 
   useEffect(() => {
     if (!room?.scenario_id) return;
@@ -609,13 +613,14 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
     setInitializing(false);
   }
 
-  async function submitAction(text?: string, skill?: string | null) {
+  async function submitAction(text?: string, skill?: string | null, moveToNodeId = text === undefined ? draftMoveId : undefined) {
     const finalText = (text ?? actionText).trim();
     if (!finalText || !room || !myCharacter || !currentUserId) return;
     // An explicit per-call skill wins; otherwise use the manually-picked skill.
     const forcedSkill = skill !== undefined ? skill : selectedSkill;
     setSubmitting(true);
     streamingRef.current = true; // pause background polling for the duration
+    setDraftMoveId(undefined);
     setActionText("");
     setSelectedSkill(null);
     setSkillMenuOpen(false);
@@ -635,8 +640,8 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
         body: JSON.stringify({
           roomId: room.id,
           actionText: finalText,
-          actingUserId: currentUserId,
-          characterId: myCharacter.id,
+          moveToNodeId,
+          expectedRound: room.current_round,
           forcedSkill: forcedSkill ?? null,
         }),
       });
@@ -795,7 +800,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
 
   // ─── Info panels, defined once and rendered in BOTH the desktop sidebar and
   // the mobile per-button popups (地點 / 物品 / 隊伍), so the JSX never diverges.
-  const shortLoc = (n: string) => n.split(/[：:，,。．\.\n——–\-（(【\[]/)[0].trim().slice(0, 30);
+  const shortLoc = locationShortName;
 
   // Server-authoritative exits from MY character's own node (split-party: each
   // character stands somewhere; positionOf falls back to the legacy party
@@ -805,10 +810,11 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   // 移動 button in the suggested actions. Recomputing per surface would let
   // them disagree about where you can go, which is the worst possible bug in a
   // control that moves your character.
-  const travel = locGraph && room.location_state ? (() => {
-    const ls = coerceLocationState(room.location_state, locGraph);
+  const travel = locGraph ? (() => {
+    const { state: ls } = prepareLocationTurn(locGraph, room.location_state, characters, room.current_round, (room as any).objective_progress ?? {});
     const myNode = myCharacter ? positionOf(ls, myCharacter.id, locGraph) : ls.current;
-    return { ls, myNode, exits: computeExits(locGraph, ls, myNode) };
+    return { ls, myNode, exits: computeExits(locGraph, ls, myNode),
+      label: (node: LocationGraph["nodes"][number]) => locationLabel(node, locGraph, ls, myNode) };
   })() : null;
 
   // The 移動 button replaces the third suggestion only when there is somewhere
@@ -836,17 +842,20 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
               <span className="shrink-0 w-4 flex items-center justify-center"><MapPin size={12} strokeWidth={2} /></span>
               <span className="text-gold font-semibold">
                 {region && <span className="text-gold/60">{shortLoc(region.name)} › </span>}
-                {shortLoc(current.name)}
+                {travel.label(current)}
               </span>
             </div>
           )}
           {teammates.length > 0 && (
             <div className="text-[11px] text-zinc-600 mb-1">
-              {teammates.map((tm) => (
-                <span key={tm.name} className="mr-2">
-                  {tm.name} @ {shortLoc(locGraph.nodes.find((n) => n.id === tm.node)?.name ?? "")}
-                </span>
-              ))}
+              {teammates.map((tm) => {
+                const tmNode = locGraph.nodes.find((n) => n.id === tm.node);
+                return (
+                  <span key={tm.name} className="mr-2">
+                    {tm.name} @ {tmNode ? travel.label(tmNode) : ""}
+                  </span>
+                );
+              })}
             </div>
           )}
           {exits.open.length > 0 && (
@@ -856,7 +865,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                 const visited = ls.visited.includes(n.id);
                 const canGo = isMyTurn && !submitting;
                 const label = (
-                  <span className={visited ? "text-zinc-500" : "text-zinc-300"}>{shortLoc(n.name)}</span>
+                  <span className={visited ? "text-zinc-500" : "text-zinc-300"}>{travel.label(n)}</span>
                 );
                 return (
                   <div key={n.id} className="flex items-center gap-2 text-xs">
@@ -864,8 +873,8 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                     {canGo ? (
                       <button
                         type="button"
-                        onClick={() => { setActionText(shortLoc(n.name)); setActivePanel(null); }}
-                        title={shortLoc(n.name)}
+                        onClick={() => { setSelectedSkill(null); setDraftMoveId(n.id); setActionText(travel.label(n)); setActivePanel(null); }}
+                        title={n.name}
                         className="text-left hover:text-gold hover:underline decoration-dotted underline-offset-2 transition-colors"
                       >
                         {label}
@@ -882,7 +891,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
               {exits.locked.map((n) => (
                 <div key={n.id} className="flex items-center gap-2 text-xs">
                   <span className="shrink-0 w-4 flex items-center justify-center"><Lock size={11} strokeWidth={2} /></span>
-                  <span className="text-zinc-600">{shortLoc(n.name)}</span>
+                  <span className="text-zinc-600">{travel.label(n)}</span>
                 </div>
               ))}
             </>
@@ -1353,10 +1362,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                           <button
                             key={n.id}
                             type="button"
-                            // Submits the bare location name — the same string the
-                            // 地點 panel writes into the action box, so the server's
-                            // resolveTravelIntent sees input it already handles.
-                            onClick={() => { setMoveOpen(false); submitChoice(shortLoc(n.name)); }}
+                            onClick={() => { setMoveOpen(false); submitAction(travel!.label(n), null, n.id); }}
                             disabled={submitting}
                             title={n.name}
                             className="flex items-center gap-2 text-left text-sm rounded-md px-3 py-2 transition-colors disabled:opacity-40 hover:brightness-125"
@@ -1365,7 +1371,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                             <span className="shrink-0 w-4 flex items-center justify-center text-zinc-500">
                               {visited ? <CircleCheck size={12} strokeWidth={2} /> : <Circle size={10} strokeWidth={2} />}
                             </span>
-                            <span className={visited ? "text-zinc-500" : "text-zinc-200"}>{shortLoc(n.name)}</span>
+                            <span className={visited ? "text-zinc-500" : "text-zinc-200"}>{travel!.label(n)}</span>
                             {!visited && <span className="ml-auto text-[10px] text-gold/60 shrink-0">未探索</span>}
                           </button>
                         );
@@ -1377,7 +1383,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                       {travel!.exits.locked.map((n) => (
                         <div key={n.id} className="flex items-center gap-2 text-xs px-3 py-1.5 text-zinc-600">
                           <span className="shrink-0 w-4 flex items-center justify-center"><Lock size={11} strokeWidth={2} /></span>
-                          {shortLoc(n.name)}
+                          {travel!.label(n)}
                         </div>
                       ))}
                     </div>
@@ -1435,7 +1441,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                   style={{ background: "rgba(20,16,11,0.98)", border: "1px solid rgba(201,169,110,0.3)" }}>
                   <button
                     type="button"
-                    onClick={() => { setSelectedSkill(null); setSkillMenuOpen(false); }}
+                    onClick={() => { setDraftMoveId(undefined); setSelectedSkill(null); setSkillMenuOpen(false); }}
                     className="w-full text-left px-3 py-2 rounded-lg text-sm hover:brightness-125 transition-all"
                     style={{ background: selectedSkill === null ? "rgba(201,169,110,0.12)" : "transparent", color: "#cbb890" }}
                   >
@@ -1456,7 +1462,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                             type="button"
                             disabled={noMp}
                             title={noMp ? `魔力不足（需要 ${MYTHOS_MP_COST}）` : s.desc}
-                            onClick={() => { setSelectedSkill(s.key); setSkillMenuOpen(false); }}
+                            onClick={() => { setDraftMoveId(undefined); setSelectedSkill(s.key); setSkillMenuOpen(false); }}
                             className="w-full flex items-center justify-between px-3 py-1.5 rounded-lg text-sm hover:brightness-125 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
                             style={{ background: active ? "rgba(155,120,190,0.16)" : "transparent", color: active ? "#d9c8ec" : "#b3a1c6" }}
                           >
@@ -1479,7 +1485,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                           <button
                             key={key}
                             type="button"
-                            onClick={() => { setSelectedSkill(key); setSkillMenuOpen(false); }}
+                            onClick={() => { setDraftMoveId(undefined); setSelectedSkill(key); setSkillMenuOpen(false); }}
                             className="w-full flex items-center justify-between px-3 py-1.5 rounded-lg text-sm hover:brightness-125 transition-all"
                             style={{ background: active ? "rgba(201,169,110,0.16)" : "transparent", color: active ? "#e4d8be" : "#bdb29a" }}
                           >
@@ -1496,7 +1502,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
 
             <input
               value={actionText}
-              onChange={(e) => setActionText(e.target.value)}
+              onChange={(e) => { setDraftMoveId(undefined); setActionText(e.target.value); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && isMyTurn && !submitting) { e.preventDefault(); submitAction(); } }}
               placeholder={
                 isMyTurn

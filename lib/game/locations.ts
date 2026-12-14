@@ -177,6 +177,8 @@ export interface LocationState {
    *  their old node: gone again next turn, unattackable, and in split-party
    *  shown in two scenes at once. */
   npc_moves: Record<string, { at: string; row: number }>;
+  /** Scene-bound references to authored beats that became due after narration. */
+  pending_beats?: { node: string; beat: "entry" | number }[];
 }
 
 // ── Coercion / validation ─────────────────────────────────────────────────────
@@ -366,6 +368,16 @@ export function validateLocationGraph(
   objectiveIds?: Set<string>
 ): string[] {
   const warnings: string[] = [];
+  const shortLabels = new Map<string, Set<string>>();
+  for (const { name, node } of locationNames(graph)) {
+    const label = shortName(name).toLowerCase();
+    const ids = shortLabels.get(label) ?? new Set<string>();
+    ids.add(node.id);
+    shortLabels.set(label, ids);
+  }
+  for (const [label, ids] of Array.from(shortLabels)) {
+    if (ids.size > 1) warnings.push(`多個地點共用簡稱「${label}」，請使用可區分的全名。`);
+  }
 
   // Truncation-cap warnings: coercion silently slices anything beyond these
   // caps, so a graph SITTING AT a cap may have lost authored content with no
@@ -532,6 +544,8 @@ export function coerceLocationState(raw: any, graph: LocationGraph): LocationSta
     }
   }
   return {
+    pending_beats: Array.isArray(raw.pending_beats) ? raw.pending_beats.filter((p: any) =>
+      p && Object.prototype.hasOwnProperty.call(status, p.node) && (p.beat === "entry" || (Number.isInteger(p.beat) && graph.npc_encounters[p.beat]))) : [],
     current: typeof raw.current === "string" && status[raw.current] ? raw.current : base.current,
     positions,
     status,
@@ -880,6 +894,7 @@ export function applyActorMove(
   nodeId: string,
   currentRound: number,
 ): { firstVisit: boolean; discovered: LocationNode[] } {
+  state.stuck_counter = 0;
   if (!state.positions) state.positions = {};
   state.positions[characterId] = nodeId;
   state.current = nodeId; // legacy mirror
@@ -890,6 +905,37 @@ export function applyActorMove(
   return { firstVisit: true, discovered };
 }
 
+// Prepare one working copy before validating any action. Seed legacy positions
+// before moving the current mirror so teammates keep their own origins.
+export function prepareLocationTurn(graph: LocationGraph, raw: unknown, chars: readonly { id: string }[],
+  round: number, progress: ObjectiveProgressLike) {
+  const fresh = !raw || (typeof raw === "object" && !Object.keys(raw).length);
+  const state = fresh ? initLocationState(graph) : coerceLocationState(raw, graph);
+  for (const c of chars) {
+    const pos = positionOf(state, c.id, graph);
+    if (pos) state.positions[c.id] = pos;
+  }
+  const discovered = fresh && state.current ? applyDiscovers(graph, state, state.current) : [];
+  const { unlocked } = evaluateUnlocks(graph, state, round, progress);
+  return { state, fresh, discovered, unlocked };
+}
+
+export function refreshLocationProgress(graph: LocationGraph, state: LocationState, round: number,
+  progress: ObjectiveProgressLike, node: string | null, roster: NpcRef[], phase: "action" | "late" | "wrap") {
+  const { unlocked } = evaluateUnlocks(graph, state, round, progress);
+  const encounters = phase === "wrap" ? [] : evaluateEncounters(graph, state, round, progress, node, roster);
+  if (unlocked.length || encounters.length) state.stuck_counter = 0;
+  if (phase === "late" && node) {
+    for (const enc of encounters) (state.pending_beats ??= []).push({ node, beat: graph.npc_encounters.indexOf(enc) });
+  }
+  return { unlocked, encounters };
+}
+
+export function enterLocation(graph: LocationGraph, state: LocationState, actor: string, node: LocationNode, round: number, late: boolean) {
+  const arrival = applyActorMove(graph, state, actor, node.id, round);
+  if (late && arrival.firstVisit && node.on_enter) (state.pending_beats ??= []).push({ node: node.id, beat: "entry" });
+  return arrival;
+}
 /** Solo-combat rule: a hostile NPC attacks only characters located at ITS node
  *  (and still standing). Characters without a position entry fall back through
  *  positionOf, so legacy rooms behave as before (everyone at `current`). */
@@ -942,9 +988,7 @@ function buildAdjacency(graph: LocationGraph): Map<string, Set<string>> {
 }
 
 export interface ComputedExits {
-  /** Enterable this turn（可前往）. Edges mode: every node reachable from the
-   *  current one via a path of open (unlocked) nodes — BFS one-turn travel.
-   *  Free mode: every unlocked node (v1 behavior). */
+  /** One directed hop in edges mode, or every other unlocked node in free mode. */
   open: LocationNode[];
   /** Visible but not enterable（看得到但進不去）: discovered nodes, plus locked
    *  children of the current container when it shows locked children. */
@@ -964,32 +1008,9 @@ export function computeExits(graph: LocationGraph, state: LocationState, fromNod
     };
   }
   if (!origin) return { open: [], locked: [] };
-  const adj = buildAdjacency(graph);
-  // Walk only THROUGH unlocked nodes; locked ones end the walk (frontier).
-  const reached = new Set<string>([origin]);
-  const queue = [origin];
-  const frontierLocked = new Set<string>();
-  while (queue.length) {
-    const cur = queue.shift()!;
-    for (const nxt of Array.from(adj.get(cur) ?? [])) {
-      if (reached.has(nxt) || frontierLocked.has(nxt)) continue;
-      if (state.status[nxt] === "unlocked") {
-        reached.add(nxt);
-        queue.push(nxt);
-      } else {
-        frontierLocked.add(nxt);
-      }
-    }
-  }
-  const open = graph.nodes.filter((n) => n.id !== origin && reached.has(n.id));
-
-  const lockedIds = new Set<string>();
-  // Globally known-but-locked places (the system announced them).
-  for (const n of graph.nodes) if (state.status[n.id] === "discovered") lockedIds.add(n.id);
-  // Locked doors you can literally see from an open node you can stand in.
-  for (const id of Array.from(frontierLocked)) {
-    if (state.status[id] === "discovered") lockedIds.add(id);
-  }
+  const neighbors = buildAdjacency(graph).get(origin);
+  const open = graph.nodes.filter(n => n.id !== origin && neighbors?.has(n.id) && state.status[n.id] === "unlocked");
+  const lockedIds = new Set(graph.nodes.filter(n => state.status[n.id] === "discovered").map(n => n.id));
   // Standing inside a container that shows its locked children reveals them
   // (walking into the flat, you can see the bedroom door) — any status.
   const curNode = graph.nodes.find((n) => n.id === origin);
@@ -999,7 +1020,7 @@ export function computeExits(graph: LocationGraph, state: LocationState, fromNod
       if (n.container === curContainer.id && state.status[n.id] !== "unlocked") lockedIds.add(n.id);
     }
   }
-  const locked = graph.nodes.filter((n) => lockedIds.has(n.id) && !reached.has(n.id) && n.id !== origin);
+  const locked = graph.nodes.filter(n => lockedIds.has(n.id) && n.id !== origin);
   return { open, locked };
 }
 
@@ -1068,229 +1089,295 @@ function mentionScore(actionLower: string, name: string): number {
   return best;
 }
 
-/** A named travel candidate — a place node under its own name, or under its
- *  container's name (container mention resolves to the entry node). */
-interface TravelCandidate {
-  name: string;
-  node: LocationNode;
+interface LocationName { name: string; node: LocationNode; alias?: boolean }
+
+function locationNames(graph: LocationGraph): LocationName[] {
+  const names: LocationName[] = graph.nodes.map(node => ({ name: node.name, node }));
+  for (const c of graph.containers) {
+    const entry = entryNodeOf(graph, c.id);
+    if (entry) names.push({ name: c.name, node: entry, alias: true });
+  }
+  return names;
 }
 
-/** Find the candidate the action most plausibly refers to.
- *
- *  Scoring, strongest first: full short-name match, then a whole distinctive
- *  segment, then a PARTIAL match — a CJK chunk (≥2 chars) shared between the
- *  typed text and the name (both directions, so "神位" reaches "1404神位" and
- *  "神位" buried in "走近客廳角落嘅神位" still matches). DESTINATION-LAST
- *  tiebreak: in Chinese, "A角落嘅B" / "從A去B" put the true destination LAST, so
- *  the latest-mentioned location wins over raw score. Ambiguity guard: a weak
- *  winner tied at the same text position as a comparable runner-up → decline. */
-/**
- * How strongly `text` (already lower-cased) refers to `name`.
- *
- * SHARED by the travel resolver and the choice validator on purpose. They used
- * to match differently — the validator required the exact full short name while
- * the resolver accepted partial CJK — so an abbreviated choice like
- * 「行近門口…」 was INVISIBLE to validation (never rejected, never normalized)
- * yet still resolved at submit time, sometimes to a different node than the
- * text implied. One scorer means they can no longer disagree.
- */
-function scoreMention(
-  text: string,
-  name: string,
-  cjkRuns: string[]
-): { score: number; pos: number } {
-  let score = 0;
-  let pos = -1;
-  const nameLower = name.toLowerCase();
-  const sn = shortName(name).toLowerCase();
-  // Full short-name match (strong, ≥100).
-  const full = sn ? text.indexOf(sn) : -1;
-  if (full >= 0) {
-    score = sn.length + 100;
-    pos = full;
-  }
-  // Whole distinctive segment (weak).
-  if (score === 0) {
-    for (const seg of nameSegments(shortName(name))) {
-      const i = text.indexOf(seg.toLowerCase());
-      if (i >= 0 && seg.length > score) { score = seg.length; pos = i; }
+export function locationLabel(node: LocationNode, graph: LocationGraph, state: LocationState, origin?: string | null): string {
+  const short = shortName(node.name);
+  const visibleDoors = computeExits(graph, state, origin).locked;
+  const isVisible = (id: string) => state.status[id] !== "hidden" || visibleDoors.some(d => d.id === id);
+  const full = node.name.trim();
+  const fullCollision = graph.nodes.some(n => n.id !== node.id && isVisible(n.id) && n.name.trim().toLowerCase() === full.toLowerCase());
+  if (fullCollision && node.container) {
+    const reg = graph.containers.find(c => c.id === node.container);
+    const entry = reg ? entryNodeOf(graph, reg.id) : null;
+    if (reg && (!entry || isVisible(entry.id) || graph.nodes.some(n => n.container === reg.id && isVisible(n.id)))) {
+      return `${shortName(reg.name) || reg.name.trim()} › ${full}`;
     }
   }
-  // Partial CJK match (weak): the longest common substring (≥2 chars)
-  // between any CJK run of the NAME and the text. Subsumes both
-  // "typed chunk inside name" (神位 → 1404神位) and "name core buried in a
-  // longer typed run" (神位 in 走近客廳角落嘅神位), and also survives names
-  // whose CJK is split by digits — "14樓走廊" has run 樓走廊, whose substring
-  // 走廊 still matches "返回走廊".
-  if (score === 0 && cjkRuns.length) {
-    const nameRuns = (nameLower.match(/[㐀-鿿]+/g) ?? []).filter((r) => r.length >= 2);
-    for (const nr of nameRuns) {
-      for (let len = Math.min(nr.length, 30); len >= 2; len--) {
-        if (len <= score) break;
-        let found = false;
-        for (let i = 0; i + len <= nr.length; i++) {
-          const sub = nr.slice(i, i + len);
-          const j = text.indexOf(sub);
-          if (j >= 0) { score = len; pos = j; found = true; break; }
-        }
-        if (found) break;
+  const collision = locationNames(graph).some(n => n.node.id !== node.id && isVisible(n.node.id) &&
+    shortName(n.name).toLowerCase() === short.toLowerCase());
+  return collision || !short ? full : short;
+}
+
+const normalizePlace = (s: string) => s.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+type PlaceMatch = LocationNode | "ambiguous" | null;
+
+/** Rank whole identities before aliases. For embedded mentions, a containing
+ * name masks its own substrings but never masks a second separate destination. */
+function matchPlace(raw: string, graph: LocationGraph, exactOnly = false): PlaceMatch {
+  const text = normalizePlace(raw);
+  if (!text) return null;
+  const hits: { node: LocationNode; start: number; end: number; rank: number }[] = [];
+  for (const { name, node, alias } of locationNames(graph)) {
+    const full = normalizePlace(name);
+    const short = normalizePlace(shortName(name));
+    const numericAlias = full.match(/^\d+([\u3400-\u9fff]{2,})$/)?.[1];
+    const forms = new Set([full, short]);
+    if (numericAlias && numericAlias !== "房間" && numericAlias === text) forms.add(numericAlias);
+    if (!exactOnly) {
+      for (const segment of full.split(/[\s的之、與和及/:()[\]–—-]+/)) {
+        if (/^[\u3400-\u9fff]{3,}$|^[a-z]{4,}$/i.test(segment)) forms.add(segment);
+      }
+      // The entire destination object can abbreviate a longer authored name.
+      if (/^[\u3400-\u9fff]{3,}$|^[a-z]{4,}$/i.test(text) && full.includes(text)) forms.add(text);
+    }
+    for (const form of Array.from(forms)) {
+      if (!form) continue;
+      const whole = text === form;
+      if (exactOnly && !whole) continue;
+      for (let start = text.indexOf(form); start >= 0; start = text.indexOf(form, start + form.length)) {
+        const end = start + form.length;
+        if (!whole && /^[a-z0-9 ]+$/i.test(form) &&
+            (/[a-z0-9]/i.test(text[start - 1] ?? "") || /[a-z0-9]/i.test(text[end] ?? ""))) continue;
+        const rank = !whole ? 0 : form === full && !alias ? 3 : form === short || form === full || form === numericAlias ? 2 : 1;
+        hits.push({ node, start, end, rank });
       }
     }
   }
-  return { score, pos };
+  const rank = hits.reduce((best, hit) => Math.max(best, hit.rank), 0);
+  const winners = hits.filter(h => h.rank === rank && (rank > 0 || !hits.some(other =>
+    other.start <= h.start && h.end <= other.end && (other.start < h.start || h.end < other.end))));
+  const ids = new Map(winners.map(h => [h.node.id, h.node]));
+  return ids.size > 1 ? "ambiguous" : winners[0]?.node ?? null;
 }
 
-/** CJK runs of ≥2 chars in the text — precomputed once per match pass. */
-function cjkRunsOf(text: string): string[] {
-  return (text.match(/[㐀-鿿]+/g) ?? []).filter((r) => r.length >= 2);
-}
+export type Movement =
+  | { kind: "local"; search: boolean }
+  | { kind: "walk"; node: LocationNode; pure: boolean }
+  | { kind: "searchAt"; node: LocationNode }
+  | { kind: "unresolvedTravel" | "leaveMap" }
+  | { kind: "declined"; wall?: TravelDirective };
 
-function matchLocationName(actionText: string, candidates: TravelCandidate[]): LocationNode | null {
-  const a = actionText.toLowerCase();
-  const cjkRuns = cjkRunsOf(a);
-  const scored: { node: LocationNode; score: number; pos: number }[] = [];
-  for (const cand of candidates) {
-    const { score, pos } = scoreMention(a, cand.name, cjkRuns);
-    if (score > 0) scored.push({ node: cand.node, score, pos });
+const searchSkill = /^(?:spot_hidden|listen|library_use|track|navigate|natural_world|偵查|聆聽|圖書館使用|追蹤|導航|自然學)$/;
+const searchVerb = /搜|調查|檢查|查看|探索|翻找|偵查|察看|閱|讀|search|investigate|examin|inspect|look|explor|read/i;
+const motion = /^(?:前往|出發(?:前往|去|到)?|移動(?:到|去|往)?|趕往|返回|回去|回到|折返|繞到|步向|過去|進入|(?:搭|坐|乘)(?:車|電梯|升降機)(?:前往|去|到|往|回|返|上|落)|(?:搭|坐|乘)車|(?:返|落|上|出|入)(?:去|到)|(?:走|跑|逃|衝|趕|爬|行|奔|溜|潛|闖|踏|退)?(?:去|到|往|向|回|返|進|入|出|上|落|下)|搭|坐|乘|走近|行近|行埋|靠近|(?:travel (?:back(?: to)?|to)|head (?:back(?: to)?|to)|return to|move to|go(?: back)?(?: to)?|walk to|run to|approach|enter|take|ride)\b(?: the\b)?)\s*/;
+const movementSubject = /^(?:我們|我哋|大家|咱們|我|(?:i(?:'ll| will| want to)?|we(?:'ll| will)?|let's)\b)?\s*(?:想要|想|要|決定)?\s*/;
+const movementModifier = /^(?:先|快點|快啲|趕快|快|馬上|立刻|立即|一起|一齊|悄悄|小心|轉身|慢慢|(?:first|quickly|quietly)\b)\s*/;
+const casualTail = /^(?:看看|看一看|睇下|望望|一下|一趟|躲起來|匿埋|休息一下|去|來|嚟|look around)$/;
+const searchTail = /^(?:仔細)?(?:搜查|搜索|偵查|調查|檢查|查看|翻找|找找|搵搵|search\b|inspect\b)\s*(.*)$/;
+const searchObject = /^(?:一下|線索|鑰匙|證據|香爐|抽屜|四周|現場|這裡|此處|the room)$/;
+const caution = /^(?:小心|絕對)?(?:不要|別|唔好)(?:驚動[^再去返到回或]{1,8}|(?:去|進入)(.+))$/;
+const purposeLead = /^(?:並|再|後|順便|and )\s*/;
+
+const compactPlace = (value: string) => normalizePlace(value)
+  .replace(/([\d\u3400-\u9fff]) (?=[\u3400-\u9fff])|([\u3400-\u9fff]) (?=\d)/g, "$1$2");
+
+function typedPlaces(graph: LocationGraph, state: LocationState, origin: string | null, exits: ComputedExits) {
+  const visible = new Set([origin, ...exits.locked.map(node => node.id)]);
+  for (const node of graph.nodes) {
+    if (state.status[node.id] === "unlocked" || state.status[node.id] === "discovered") visible.add(node.id);
   }
-  if (scored.length === 0) return null;
-  scored.sort((x, y) => (y.pos - x.pos) || (y.score - x.score));
-  const [best, second] = scored;
-  if (
-    best.score < 100 &&
-    second &&
-    second.node.id !== best.node.id && // same node via two names is not ambiguity
-    best.pos === second.pos &&
-    best.score < second.score * 2
-  ) {
+  const names = locationNames(graph).map(({ node, name, alias }) => {
+    const full = compactPlace(name);
+    const numericAlias = full.match(/^\d+([\u3400-\u9fff]{2,})$/)?.[1];
+    return { node, alias, full, short: compactPlace(shortName(name)), numericAlias };
+  });
+  const known = names.filter(row => visible.has(row.node.id));
+  function unique(rows: typeof names): PlaceMatch {
+    return new Set(rows.map(row => row.node.id)).size > 1 ? "ambiguous" : rows[0]?.node ?? null;
+  }
+  function find(raw: string, travel = false): PlaceMatch {
+    const query = compactPlace(raw);
+    if (!query) return null;
+    const exact = unique(names.filter(row => !row.alias && query === row.full)) ??
+      unique(names.filter(row => query === row.short || query === row.full));
+    if (exact) return exact;
+    if (travel && query.startsWith("外面的"))
+      return unique(names.filter(row => !row.alias && row.full === query.slice(3)));
+    if (/^[\u3400-\u9fff]{2}$/.test(query)) {
+      const heads = known.filter(row => row.full.endsWith(query));
+      const supported = heads.filter(row => {
+        const prefix = row.full.slice(0, -2);
+        if (query === "房間") {
+          return travel && /^\d+$/.test(prefix) && known.some(other => !other.alias &&
+            other.node.id !== row.node.id && other.full.match(/^\d+/)?.[0] === prefix);
+        }
+        return /^\d+$/.test(prefix) || (travel && /^(?:[a-z0-9一二三四五六七八九十兩]+樓|地下|東|西|南|北)$/.test(prefix));
+      });
+      if ((travel || supported.length) && unique(heads) === "ambiguous") return "ambiguous";
+      if (!supported.length && query !== "房間" && names.some(row => !visible.has(row.node.id) && row.numericAlias === query))
+        return "ambiguous";
+      return unique(supported);
+    }
+    const numeric = unique(names.filter(row => row.numericAlias === query));
+    if (numeric || !travel) return numeric;
+    if (!/^[\u3400-\u9fff]{3,}$|^[a-z]{4,}$/.test(query)) return null;
+    return unique(known.filter(row => row.full.split(/[\s的之、與和及/:()[\]–—-]+/).includes(query) ||
+      (/^[\u3400-\u9fff]/.test(query) && row.full.endsWith(query))));
+  }
+  function similar(verb: string, query: string): PlaceMatch {
+    const latin = /^[a-z]{3,}$/.test(query);
+    const typo = verb === "前往" && /^[\u3400-\u9fff]{2,}$/.test(query) && !/[嗎呢呀吧]$/.test(query);
+    if (!latin && !typo) return null;
+    return unique(known.filter(({ alias, full }) => !alias && (latin
+      ? full.split(" ").some(word => word.startsWith(query))
+      : full.length === query.length && full[0] === query[0] &&
+        Array.from(query).filter((character, index) => full[index] !== character).length === 1)));
+  }
+  return { find, similar };
+}
+const outside = /^(?:go outside|leave (?:this|the) (?:room|map|building)|(?:走到|前往|去|走去|走出|離開)(?:外面|室外|街上|這裡|這裏|此地|地圖)|出去)$/i;
+const stripSpeech = (s: string) => s.replace(/「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|"[^"]*(?:"|$)/g, " ");
+
+export function classifyMovement(
+  raw: string, graph: LocationGraph | null, state: LocationState | null, origin: string | null,
+  skill?: string | null, moveToNodeId?: unknown, teammates: readonly { id: string; name: string }[] = [],
+): Movement {
+  const text = stripSpeech(raw).trim().replace(/[。.!！]+$/, "");
+  const search = searchSkill.test(skill ?? "") || searchVerb.test(text);
+  const local: Movement = { kind: "local", search };
+  const declined: Movement = { kind: "declined" };
+  if (!graph || !state) return moveToNodeId === undefined ? local : declined;
+  const exits = computeExits(graph, state, origin);
+  if (moveToNodeId !== undefined) {
+    const node = exits.open.find(n => n.id === moveToNodeId);
+    return node && !skill ? { kind: "walk", node, pure: true } : declined;
+  }
+  function enter(match: PlaceMatch, searching: boolean, pure: boolean): Movement {
+    if (!match || match === "ambiguous") return declined;
+    if (match.id === origin) return searching ? { kind: "local", search: true } : declined;
+    if (exits.open.some(n => n.id === match.id))
+      return searching ? { kind: "searchAt", node: match } : { kind: "walk", node: match, pure };
+    if (exits.locked.some(n => n.id === match.id))
+      return { kind: "declined", wall: { kind: "soft_wall", node: match } };
+    if (state!.status[match.id] === "unlocked")
+      return { kind: "declined", wall: { kind: "blocked_path", node: match, blocker: null } };
+    return declined;
+  }
+  if (skill && !searchSkill.test(skill)) return local;
+  if (/[?？「」『』“”"＂]/.test(raw)) return local;
+  const { find, similar } = typedPlaces(graph, state, origin, exits);
+  const bare = find(text);
+  if (bare) return enter(bare, !!skill, !skill);
+
+  const command = normalizePlace(text).replace(movementSubject, "").replace(movementModifier, "").replace(movementModifier, "");
+  const clauses = command.split(/[,;。!]|然後|接著/).map(clause => clause.trim());
+  let first = clauses[0];
+  if (!first) return local;
+  const more = clauses.slice(1).filter(Boolean);
+  const follow = first.match(/^(?:去找(.+?)會合|跟著(.+)|follow\s+(.+))$/i);
+  if (follow) {
+    if (more.length) return declined;
+    const name = (follow[1] ?? follow[2] ?? follow[3]).trim();
+    const allies = teammates.filter(c => normalizePlace(c.name) === normalizePlace(name));
+    if (allies.length !== 1) return declined;
+    const at = positionOf(state, allies[0].id, graph);
+    if (at === origin) return local;
+    const dest = exits.open.find(n => n.id === at);
+    return dest ? { kind: "walk", node: dest, pure: !skill } : declined;
+  }
+  function remoteSearch(clause: string): Movement | null {
+    const target = clause.match(/^(?:搜查|偵查|search\b)(\s*)(.+)$/);
+    if (!target) return null;
+    const named = find(target[2]);
+    if (named) return more.length ? declined : enter(named, true, false);
+    if (target[1] || /(?:室|廳|通道|走廊|樓|房|room)$/.test(target[2])) return declined;
     return null;
   }
-  return best.node;
-}
 
-/** What the player's travel-ish action resolves to, mode-aware. */
-export type TravelIntent =
-  | { kind: "go"; node: LocationNode }
-  /** Known but not enterable（soft wall）. */
-  | { kind: "locked"; node: LocationNode }
-  /** Edges mode: destination is open but every path crosses a locked node
-   *  (blocker) — or no physical path exists at all (blocker null). */
-  | { kind: "blocked"; node: LocationNode; blocker: LocationNode | null }
-  /** Free mode only: the player named a place they should not know exists. */
-  | { kind: "unknown"; node: LocationNode };
-
-/**
- * Resolve which location an action refers to and whether the party can go.
- *
- * Free mode (v1): matches ANY node; unlocked → go, discovered → locked,
- * hidden → unknown. Edges mode: hidden nodes are NEVER matchable (naming one
- * falls through to off_graph — the system won't confirm it exists); travel is
- * one-turn BFS over open nodes; unlocked-but-cut-off destinations report the
- * blocking node. Container names always resolve to their entry node.
- */
-export function resolveTravelIntent(
-  actionText: string,
-  graph: LocationGraph,
-  state: LocationState,
-  actorNode?: string | null
-): TravelIntent | null {
-  // Split-party: everything is relative to the ACTING character's node.
-  const origin = actorNode ?? state.current;
-  const edgesMode = graph.travel_mode === "edges";
-  const exits = edgesMode ? computeExits(graph, state, origin) : null;
-
-  const candidates: TravelCandidate[] = [];
-  if (edgesMode) {
-    const visible = new Set([...exits!.open, ...exits!.locked].map((n) => n.id));
-    for (const n of graph.nodes) {
-      if (n.id === origin) continue;
-      // Known places: current exits + anything unlocked/discovered before
-      // (announced to the players when it opened, even if now cut off).
-      if (visible.has(n.id) || state.status[n.id] === "unlocked" || state.status[n.id] === "discovered") {
-        candidates.push({ name: n.name, node: n });
+  const source = first.match(/^(?:從|由)(.+?)(?=前往|走到|去)/);
+  if (source) {
+    const start = find(source[1]);
+    if (!start || start === "ambiguous" || start.id !== origin) return local;
+    first = first.slice(source[0].length);
+  }
+  first = first.replace(/^推開(?:木|大|房)?門(?=進)/, "");
+  const toward = first.match(/^(?:往|向|朝)(.+?)(?:走|跑|行|衝)去$/);
+  if (toward) first = "往" + toward[1];
+  if (/^(?:回想|回答|回頭|到處|到底|進行|去年)/.test(first)) return local;
+  const verb = motion.exec(first)?.[0].trim();
+  if (!verb) {
+    if (outside.test(first)) return more.length ? declined : { kind: "leaveMap" };
+    const direct = remoteSearch(first);
+    if (direct) return direct;
+    return skill && /^[^\s]{1,20}(?:室|廳|通道|走廊|樓|房)$/.test(first) ? declined : local;
+  }
+  const object = first.slice(verb.length).trim();
+  if (!object) return outside.test(first) && !more.length ? { kind: "leaveMap" } : local;
+  const approach = /^(?:走近|行近|行埋|靠近|approach)(?: the)?$/.test(verb);
+  let match = find(object, !approach);
+  if (!match && !approach && /(?:去|往|到|to)$/.test(verb)) {
+    const subSearch = remoteSearch(object);
+    if (subSearch) return subSearch;
+  }
+  const tails = more.filter(clause => {
+    const warning = caution.exec(clause);
+    return !warning || (!!warning[1] && !find(warning[1], true));
+  });
+  if (tails.length > 1) return declined;
+  let tail = tails[0]?.replace(purposeLead, "") ?? "";
+  if (tails.length && !tail) return declined;
+  if (!match && !tails.length) {
+    for (let split = Math.min(object.length - 1, 80); split > 0; split--) {
+      if (/[a-z0-9]/.test(object[split - 1]) && /[a-z0-9]/.test(object[split])) continue;
+      const rest = object.slice(split).trim().replace(purposeLead, "");
+      if (!casualTail.test(rest) && !searchTail.test(rest)) continue;
+      const place = find(object.slice(0, split), !approach);
+      if (place) {
+        match = place;
+        tail = rest;
+        break;
       }
     }
-  } else {
-    for (const n of graph.nodes) {
-      if (n.id !== origin) candidates.push({ name: n.name, node: n });
+  }
+  if (match) {
+    const action = searchTail.exec(tail);
+    if (action?.[1]) {
+      const there = find(action[1], true);
+      if (there ? there === "ambiguous" || match === "ambiguous" || there.id !== match.id : !searchObject.test(action[1]))
+        return declined;
     }
+    if (tail && !action && !casualTail.test(tail)) return declined;
+    return enter(match, !!action || !!skill, !skill && !action);
   }
-  // Containers are addressable by name; the character lands on the entry node.
-  for (const c of graph.containers) {
-    const entry = entryNodeOf(graph, c.id);
-    if (!entry || entry.id === origin) continue;
-    if (edgesMode && state.status[entry.id] === "hidden") continue; // unknown region
-    candidates.push({ name: c.name, node: entry });
-  }
-
-  const node = matchLocationName(actionText, candidates);
-  if (!node) return null;
-  const status = state.status[node.id] ?? "hidden";
-
-  if (!edgesMode) {
-    if (status === "unlocked") return { kind: "go", node };
-    if (status === "discovered") return { kind: "locked", node };
-    return { kind: "unknown", node };
-  }
-  if (status !== "unlocked") return { kind: "locked", node };
-  if (exits!.open.some((n) => n.id === node.id)) return { kind: "go", node };
-  const { hasPath, blocker } = findPathBlocker(graph, state, node.id, origin);
-  return { kind: "blocked", node, blocker: hasPath ? blocker : null };
+  if (approach) return local;
+  if (outside.test(first)) return tail ? declined : { kind: "leaveMap" };
+  if (/^(?:問|搜查|搜尋|搜索|偵查|調查|檢查|查看|翻找|探索|觀察)/.test(object)) return local;
+  if (tails.length || /或|定係|以及|再去|\bor\b/.test(object)) return declined;
+  if (/^(?:回|返|到|進|入|出|上|落|下|搭|坐|乘|take|ride)$/.test(verb)) return local;
+  if (skill || searchVerb.test(object)) return declined;
+  if (/^(?:那裡|那裏|那邊|there)$/.test(object)) return { kind: "unresolvedTravel" };
+  if (!/^(?:去|前往|go to|head to)$/.test(verb)) return local;
+  const near = object.match(/^[\u3400-\u9fff]{1,6}旁的([\u3400-\u9fff]{2,})$/);
+  const candidate = near ? find(near[1]) : similar(verb, object);
+  if (candidate === "ambiguous" || (candidate && !exits.open.some(node => node.id === candidate.id))) return declined;
+  return candidate || /^(?:房間|樓層|[東南西北]角)$/.test(object) ? { kind: "unresolvedTravel" } : local;
 }
 
-/**
- * Validate a GM-declared move_to against the authoritative state. Accepts ONLY
- * unlocked, non-current nodes — the GM can express the player's intent, but it
- * can never move the party somewhere the server hasn't opened. Name matching is
- * tolerant (exact > substring > segment/partial) since the GM may echo a short
- * form of the node name.
- */
-export function resolveMoveTarget(
-  name: string,
-  graph: LocationGraph,
-  state: LocationState,
-  actorNode?: string | null
-): LocationNode | null {
-  const q = name.trim().toLowerCase();
-  if (!q) return null;
-  // The pool is the server-computed OPEN exits from the ACTOR's node — in edges
-  // mode that already means "reachable via a path of open nodes", so the GM can
-  // never move a character across a locked door or to a disconnected place.
-  const pool: TravelCandidate[] = computeExits(graph, state, actorNode ?? state.current).open.map((n) => ({ name: n.name, node: n }));
-  for (const c of graph.containers) {
-    const entry = entryNodeOf(graph, c.id);
-    if (entry && pool.some((p) => p.node.id === entry.id)) pool.push({ name: c.name, node: entry });
-  }
-  let best: LocationNode | null = null;
-  let bestScore = 0;
-  for (const cand of pool) {
-    const full = cand.name.trim().toLowerCase();
-    const sn = shortName(cand.name).toLowerCase();
-    let score = 0;
-    if (q === full || q === sn) score = 1000;
-    else if (full.includes(q) || q.includes(sn)) score = 100 + Math.min(q.length, full.length);
-    else score = mentionScore(q, cand.name);
-    if (score > bestScore) {
-      best = cand.node;
-      bestScore = score;
-    }
-  }
-  return bestScore > 0 ? best : null;
+export function resolveMoveTarget(name: string, graph: LocationGraph, state: LocationState, origin?: string | null): LocationNode | null {
+  const q = normalizePlace(name);
+  if (/^(?:none|null|no|n\/a|undefined|無|否|原地|不移動|-)$/i.test(q) ||
+      !(/[\u3400-\u9fff].*[\u3400-\u9fff]/.test(q) || (/^[\x20-\x7e]+$/.test(q) && q.replace(/[^a-z0-9]/gi, "").length >= 4))) return null;
+  const match = matchPlace(q, graph, true);
+  return match && match !== "ambiguous" && computeExits(graph, state, origin).open.some(n => n.id === match.id) ? match : null;
 }
 
-/** Does the action look like the party is trying to GO somewhere (vs just
- *  mentioning a place)? Includes the common verbs 去 / go — a false trigger
- *  here is harmless because travel only actually happens when the text ALSO
- *  names a real, unlocked location (detectTravelTarget + the status gate). "go"
- *  uses a word boundary so it does not match good/gold/going; 去 needs none. */
-// Approach verbs are included too: a Cantonese/zh-TW player naturally writes
-// 行近/走近/靠近/行埋 rather than 前往, and previously those only worked by
-// accident through the bare-name path — which broke the moment the sentence had
-// more than ~4 characters beyond the place name. Safe to include because travel
-// ALSO requires a real node name to match, so 「走近供桌」 (an object) never moves.
-const TRAVEL_RE = /前往|出發|移動|趕往|回到|返回|走向|走到|走近|行近|行埋|行去|行到|靠近|步向|過去|折返|繞到|退到|進入|走進|踏入|踏進|潛入|闖入|搭車|坐車|乘車|去|go to|travel to|head to|return to|move to|head back|travel back|approach\b|enter\b|\bgo\b/i;
-export function looksLikeTravel(actionText: string): boolean {
-  return TRAVEL_RE.test(actionText);
+export function proposedDestination(movement: Movement, proposal: string | null | undefined, graph: LocationGraph | null,
+  state: LocationState | null, origin: string | null): LocationNode | null {
+  return movement.kind === "unresolvedTravel" && proposal && graph && state ? resolveMoveTarget(proposal, graph, state, origin) : null;
+}
+
+export function permitsEvidence(movement: Movement, passed: boolean, arrived: string | null): boolean {
+  return passed && (movement.kind === "local" || (movement.kind === "searchAt" && movement.node.id === arrived));
 }
 
 // ── Choice ↔ scene binding ────────────────────────────────────────────────────
@@ -1326,63 +1413,13 @@ export function classifyChoiceLocation(
   forNode: string | null | undefined,
 ): ChoiceLocationVerdict {
   const origin = forNode ?? state.current;
-  const exits = computeExits(graph, state, origin);
-  const reachable = new Set(exits.open.map((n) => n.id));
-
-  // Which places does this choice name? Scored with the SAME matcher the travel
-  // resolver uses, so an abbreviation («門口» for «1404門口») can no longer slip
-  // past validation only to be resolved — possibly to a different node — when
-  // the player clicks it.
-  const text = body.toLowerCase();
-  const runs = cjkRunsOf(text);
-  const best = new Map<string, { node: LocationNode; score: number; matched: string }>();
-  const consider = (node: LocationNode, name: string) => {
-    const { score } = scoreMention(text, name, runs);
-    if (score <= 0) return;
-    const prev = best.get(node.id);
-    if (!prev || score > prev.score) best.set(node.id, { node, score, matched: name });
-  };
-  for (const n of graph.nodes) consider(n, n.name);
-  // A container name resolves to its entry node (「1404室」 → 1404門口).
-  for (const c of graph.containers) {
-    const entry = entryNodeOf(graph, c.id);
-    if (entry) consider(entry, c.name);
-  }
-
-  // Only places that are NOT the actor's own node constrain the choice.
-  const foreign = Array.from(best.values()).filter((x) => x.node.id !== origin);
-  if (foreign.length === 0) return { kind: "ok" };
-
-  // MORE THAN ONE other place ⇒ unusable. The travel resolver deliberately
-  // picks the LAST-mentioned place (Chinese puts the destination last), so a
-  // two-place choice like 「行近門口，望走廊外面」 reads as one destination but
-  // moves the player to the other. There is no safe way to normalize it —
-  // decline instead of guessing.
-  if (foreign.length > 1) {
-    const worst = foreign.sort((a, b) => b.score - a.score)[0];
-    return { kind: "reject", node: worst.node };
-  }
-
-  const only = foreign[0];
-  const target = only.node;
-
-  // Unknown/hidden places must never appear, in any form.
-  const status = state.status[target.id] ?? "hidden";
-  if (status === "hidden") return { kind: "reject", node: target };
-
-  // Is this a movement? Either an explicit movement verb, or the choice is
-  // essentially nothing but the place name (the click-to-fill / bare-name form).
-  // Strip whichever alias actually matched, so an abbreviation is measured the
-  // same way the full name would be.
-  const stripped = text
-    .split(shortName(only.matched).toLowerCase()).join("")
-    .replace(/[\s，,。．.!！?？、:：;；「」『』()（）]/g, "");
-  const isMovement = TRAVEL_RE.test(body) || stripped.length <= 4;
-
-  if (!isMovement) return { kind: "reject", node: target };
-  // Movement is only offerable if the actor can actually get there this turn.
-  if (!reachable.has(target.id)) return { kind: "reject", node: target };
-  return { kind: "move", node: target };
+  const mentioned = matchPlace(body, graph);
+  if (mentioned === "ambiguous") return { kind: "reject", node: null };
+  const movement = classifyMovement(body, graph, state, origin);
+  if (movement.kind === "walk" && (!mentioned || mentioned.id === movement.node.id))
+    return { kind: "move", node: movement.node };
+  if (movement.kind !== "local" || (mentioned && mentioned.id !== origin)) return { kind: "reject", node: mentioned };
+  return { kind: "ok" };
 }
 
 /** The canonical, always-resolvable movement phrasing for a node. Every movement
@@ -1390,13 +1427,13 @@ export function classifyChoiceLocation(
  *  character — independent of which verb the GM happened to use, and immune to
  *  the bare-name residue guard that silently swallowed 「行近X，仔細觀察」. */
 export function canonicalMoveChoice(node: LocationNode): string {
-  return `前往${shortName(node.name)}`;
+  return `前往${node.name.trim()}`;
 }
 
 // Does a clue's 取得方式 (how) describe a plain SEARCH (so a generic search of
 // the room reveals it), vs a specific action like breaking/prying something? An
 // empty how means "just search here".
-const HOW_SEARCH_RE = /搜|查|翻|找|閱|讀|看|探|search|investigat|examin|inspect|look|explor|read/i;
+const HOW_SEARCH_RE = /^(?:搜查|搜索|調查|檢查|偵查|翻找|探索|search|investigate|inspect)(?:現場|房間|此處|這裡| the room)?$/i;
 function howIsGenericSearch(how?: string): boolean {
   const h = (how ?? "").trim();
   return h === "" || HOW_SEARCH_RE.test(h);
@@ -1423,24 +1460,11 @@ export function matchEvidence(
   if (!node) return [];
   const unfound = node.evidence.filter((e) => !state.evidence_found.includes(e.id));
   if (unfound.length === 0) return [];
-  const a = actionText.toLowerCase();
-
-  const out: EvidenceDef[] = [];
-  const taken = new Set<string>();
-  // 1. The action names the clue, or performs its 取得方式 (method match).
-  for (const e of unfound) {
-    if (mentionScore(a, e.name) > 0 || (e.how ? mentionScore(a, e.how) > 0 : false)) {
-      out.push(e);
-      taken.add(e.id);
-    }
-  }
-  // 2. A generic search additionally reveals every search-obtainable clue here.
-  if (isSearch) {
-    for (const e of unfound) {
-      if (!taken.has(e.id) && howIsGenericSearch(e.how)) out.push(e);
-    }
-  }
-  return out;
+  const a = stripSpeech(actionText).toLowerCase().split(/[，,；;。]/)
+    .filter(c => !/[?？]|(?:不要|不會|沒有|別|如果|問.*是否|問.*有沒有)/.test(c)).join(" ");
+  const specific = unfound.filter(e => mentionScore(a, e.name) > 0 ||
+    (!!e.how && !howIsGenericSearch(e.how) && a.includes(e.how.trim().toLowerCase())));
+  return specific.length ? specific : isSearch ? unfound.filter(e => howIsGenericSearch(e.how)).slice(0, 1) : [];
 }
 
 // ── Server-composed choices (split-party) ─────────────────────────────────────
@@ -1539,7 +1563,7 @@ export type TravelDirective =
   /** Edges mode: destination is open, but the way there crosses a locked node
    *  (blocker) — or no physical route exists at all (blocker null). */
   | { kind: "blocked_path"; node: LocationNode; blocker: LocationNode | null }
-  | { kind: "unknown_place"; node: LocationNode }
+  | { kind: "refused" }
   | { kind: "off_graph" };
 
 /** Split-party scene context: who acts this turn and where everyone stands.
@@ -1574,12 +1598,14 @@ export function buildLocationBlock(
   objectiveProgress: ObjectiveProgressLike = {},
   npcRoster: NpcRef[] = [],
   scene?: SceneContext | null,
+  allowProposal = false,
 ): string {
   const sceneNode = scene?.actorNode ?? state.current;
   const current = graph.nodes.find((n) => n.id === sceneNode);
   const nodeName = (id: string | null | undefined): string => {
     if (!id) return "（未知）";
-    return shortName(graph.nodes.find((n) => n.id === id)?.name ?? id);
+    const node = graph.nodes.find(n => n.id === id);
+    return node ? locationLabel(node, graph, state, sceneNode) : "（未知）";
   };
   const lines: string[] = ["LOCATION SYSTEM (server-authoritative — you MUST follow this; you cannot reveal hidden places yourself, and a character's position only changes via the move_to field below or a TRAVEL notice from the system):"];
 
@@ -1638,23 +1664,23 @@ export function buildLocationBlock(
   // Split 可前往 by novelty so the GM can see, without inferring it from the
   // history, which way is actually new — and prefer that when suggesting moves.
   const { fresh: freshExits, seen: seenExits } = partitionExitsByNovelty(unlockedOthers, state);
-  if (freshExits.length) exitsParts.push(`可前往（未探索）：${freshExits.map((n) => shortName(n.name)).join("、")}`);
-  if (seenExits.length) exitsParts.push(`可前往（已去過）：${seenExits.map((n) => shortName(n.name)).join("、")}`);
-  if (discoveredLocked.length) exitsParts.push(`已知但尚未能進入：${discoveredLocked.map((n) => shortName(n.name)).join("、")}`);
+  if (freshExits.length) exitsParts.push(`可前往（未探索）：${freshExits.map((n) => nodeName(n.id)).join("、")}`);
+  if (seenExits.length) exitsParts.push(`可前往（已去過）：${seenExits.map((n) => nodeName(n.id)).join("、")}`);
+  if (discoveredLocked.length) exitsParts.push(`已知但尚未能進入：${discoveredLocked.map((n) => nodeName(n.id)).join("、")}`);
   if (exitsParts.length) lines.push(`KNOWN LOCATIONS — ${exitsParts.join(" | ")}`);
   if (freshExits.length) {
     lines.push(
-      `EXPLORATION BIAS: when one of your 3 choices is a move, prefer a 未探索 exit (${freshExits
-        .map((n) => shortName(n.name))
+      `EXPLORATION BIAS: when one of your 2 choices is a move, prefer a 未探索 exit (${freshExits
+        .map((n) => nodeName(n.id))
         .join("、")}) over a 已去過 one — new ground advances the story, backtracking does not. ` +
         `Write it as 「前往<地點全名>」 with NO skill tag: walking to a known open exit is not a skill check.`
     );
   }
   lines.push("Locations not listed above are UNKNOWN to the players — never name, confirm, or hint at their existence until the system announces them.");
   const mover = scene ? scene.actorName : "the party";
-  lines.push(
-    `MOVING: if the acting player's action means going to one of the 可前往 locations (however they phrase it — partial name, "回去那裡", a typo), narrate ${mover} moving there and set "move_to" in your JSON to that location's EXACT name from the list. If they try somewhere locked or unknown, ${mover} STAYS at the scene's location — narrate why entry fails and set move_to to null. If the system already announced "TRAVEL THIS TURN" below, the move is done: set move_to to null. Never narrate ${mover} being anywhere except this scene's location or a move_to/TRAVEL destination.${scene ? ` move_to moves ONLY ${scene.actorName} — other characters stay where they are.` : ""}`
-  );
+  lines.push(allowProposal && !travel
+    ? `MOVING: resolve the indirect destination only if clear. Set move_to to its exact open exit name and narrate only ${mover} moving. Otherwise stay here and set move_to to null.`
+    : "Set move_to to null. Narrate only the server-confirmed position and travel outcome.");
 
   if (travel) {
     if (travel.kind === "arrived") {
@@ -1670,16 +1696,10 @@ export function buildLocationBlock(
         }. You may hint at what might open the way, but do NOT let them in. ${mover} stays where they are.`
       );
     } else if (travel.kind === "blocked_path") {
+      lines.push(`TRAVEL BLOCKED: no direct route to ${travel.node.name} from here. Keep ${mover} here. Do not name an intermediate stop.`);
+    } else if (travel.kind === "refused") {
       lines.push(
-        travel.blocker
-          ? `TRAVEL BLOCKED EN ROUTE: ${mover} tried to reach ${travel.node.name}, but the way there passes through ${travel.blocker.name}, which is not yet passable${
-              travel.blocker.locked_narration ? `（建議：${travel.blocker.locked_narration}）` : ""
-            }. Narrate that the route is cut off at ${travel.blocker.name} — do NOT teleport them past it. ${mover} stays where they are; set move_to to null.`
-          : `TRAVEL IMPOSSIBLE: ${mover} tried to reach ${travel.node.name}, but no route leads there from their position. Narrate in-world that there is simply no way through from here. ${mover} stays where they are; set move_to to null.`
-      );
-    } else if (travel.kind === "unknown_place") {
-      lines.push(
-        `UNKNOWN PLACE: the actor referred to a place the party has not learned about. Treat it as in-character speculation — the world gives no confirmation it exists.`
+        `The destination is unclear or unavailable. Stay here. Do not confirm any unseen location or award any item.`
       );
     } else if (travel.kind === "off_graph") {
       lines.push(
@@ -1701,7 +1721,7 @@ export function buildLocationBlock(
   if (scene && scene.nextNode) {
     if (scene.nextNode === scene.actorNode) {
       lines.push(
-        `NEXT TURN'S SCENE (for the 3 suggested choices ONLY): ${scene.nextName} acts next, HERE at this same location. ` +
+        `NEXT TURN'S SCENE (for the 2 suggested choices ONLY): ${scene.nextName} acts next, HERE at this same location. ` +
         `The choices MUST be actions ${scene.nextName} can take at this location or moving to one of its 可前往 exits. ` +
         `Do NOT reference other characters, their discoveries, or what is happening in their scenes — ${scene.nextName} may not even know about those.`
       );
@@ -1720,6 +1740,11 @@ export function buildLocationBlock(
     }
   }
 
+  for (const pending of state.pending_beats ?? []) {
+    if (pending.node !== sceneNode) continue;
+    const beat = pending.beat === "entry" ? current?.on_enter : graph.npc_encounters[pending.beat]?.beat;
+    if (beat) lines.push(`PREVIOUS ARRIVAL HERE — narrate this outstanding beat once: ${beat}`);
+  }
   // Triggered NPC encounters this turn.
   for (const enc of firedEncounters) {
     lines.push(

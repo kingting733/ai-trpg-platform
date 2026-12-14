@@ -5,10 +5,9 @@ import { buildSceneReactionDirective } from "@/lib/ai/scene-reaction";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
-  resolveAction, rollInjuryDamage, rollFirstAidHeal, InjurySeverity,
+  resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
   resolveAttack, dodgeValueOf, NPC_DEFAULT_DODGE, AttackResult,
-  detectAttackTypeForTargets, detectNamedStrike, resolveFuzzyNpcTarget, findNamedNonCandidate, isBareNameLike, resolveSanCheck,
-  matchInjuredNpc,
+  parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
@@ -29,32 +28,24 @@ import {
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import {
   coerceLocationGraph,
-  coerceLocationState,
-  resolveTravelIntent,
-  looksLikeTravel,
-  matchEvidence,
-  applyDiscovers,
+  prepareLocationTurn, classifyMovement, proposedDestination, permitsEvidence,
+  matchEvidence, enterLocation, refreshLocationProgress, locationLabel, type LocationNode,
   positionOf,
-  applyActorMove,
   composeSceneChoices,
   partitionExitsByNovelty,
   computeExits,
   eligibleCombatTargets,
   type SceneContext,
-  evaluateUnlocks,
-  evaluateEncounters,
   evaluateNpcPlacements,
-  npcPlacementNode,
   evalUnlockConditions,
   buildLocationBlock,
-  locationShortName,
-  resolveMoveTarget,
   type TravelDirective,
   type NpcEncounter,
 } from "@/lib/game/locations";
 import { type NpcRef, resolveNpc, npcStateKey, npcStateEntry, npcDisplayName } from "@/lib/game/npc";
 import { mythosSpellByKey, resolveMythosCast, rollShrivellingDamage, detectMythosCastIntent, MYTHOS_MP_COST } from "@/lib/game/mythos";
-import { npcAsAttacker, npcAttackType, coerceDisposition, isNpcHostile, fightsBack } from "@/lib/game/npc-combat";
+import { npcAsAttacker, npcAttackType, coerceDisposition, isNpcHostile, fightsBack,
+  resolveSocialAddressee, applyInfluenceImmunity, canCalm, corroboratesCalm, validateInjuryProposal, type InjuryPermit } from "@/lib/game/npc-combat";
 import {
   coerceInventory,
   applyItemEvents,
@@ -138,6 +129,17 @@ function pickNextTurn(sortedChars: any[], fromIdx: number, curRound: number, fal
 }
 
 export async function POST(request: Request) {
+  let release: (() => Promise<void>) | undefined;
+  try {
+    return await respond(request, cleanup => { release = cleanup; });
+  } catch (err) {
+    console.error("[gm/respond] pre-stream resolution failed", err);
+    if (release) await release();
+    return NextResponse.json({ error: "回合結算失敗，請重新整理房間。" }, { status: 500 });
+  }
+}
+
+async function respond(request: Request, onLease: (cleanup: () => Promise<void>) => void) {
   const supabase = createClient();
   // Authoritative in-room state (character HP/SAN) is written server-side from
   // resolved dice results. After hardening, `characters` has no client UPDATE
@@ -145,14 +147,18 @@ export async function POST(request: Request) {
   // computed here from server-owned rolls; the client never supplies them.
   const admin = createAdminClient();
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "請先登入。" }, { status: 401 });
 
   const body = await request.json() as {
     roomId: string;
     actionText: string;
     forcedSkill?: string | null;
+    moveToNodeId?: unknown;
+    expectedRound?: number;
   };
-  const { roomId, actionText, forcedSkill } = body;
+  const { roomId, forcedSkill, moveToNodeId } = body;
+  let actionText = body.actionText;
+  const refuse = (error: string, status = 400) => NextResponse.json({ error }, { status });
 
   // Verify caller is a room participant and it's actually their turn
   const { data: room } = await supabase
@@ -160,12 +166,15 @@ export async function POST(request: Request) {
     .select("*, scenarios(title, background, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph, endings)")
     .eq("id", roomId)
     .single();
-  if (!room) return NextResponse.json({ error: "Room not found" }, { status: 404 });
+  if (!room) return NextResponse.json({ error: "找不到房間。" }, { status: 404 });
   if (room.status !== "in_progress") {
     return NextResponse.json({ error: "本場冒險尚未開始或已結束。" }, { status: 409 });
   }
   if (room.current_turn_player_id !== user.id) {
-    return NextResponse.json({ error: "Not your turn" }, { status: 403 });
+    return refuse("尚未輪到你行動。", 403);
+  }
+  if (body.expectedRound !== undefined && body.expectedRound !== room.current_round) {
+    return refuse("回合已更新，請重新選擇行動。", 409);
   }
 
   // Fetch the real party from the database — characters + their player usernames
@@ -176,7 +185,7 @@ export async function POST(request: Request) {
 
   if (!characters || characters.length === 0) {
     return NextResponse.json(
-      { error: "No characters found in this room — cannot generate GM response." },
+      { error: "房間內沒有可行動的調查員。" },
       { status: 400 }
     );
   }
@@ -235,7 +244,9 @@ export async function POST(request: Request) {
   // spell, NPC strike — hit or miss). A GM-flagged injury on one of them is a
   // second charge for the same blow (playtest: 打陳婆婆 −5 by the NPC strike,
   // then −2 more from the GM's narration of it), so it is dropped.
-  const combatSettled = new Set<string>();
+  const combatSettled = new Set<TargetKey>();
+  let authorizedCalm: TargetKey | null = null;
+  let injuryPermit: InjuryPermit | null = null; // No authored hazard issues a permit in this batch.
   let actorDied = false;
   let actorBroke = false;
 
@@ -243,61 +254,71 @@ export async function POST(request: Request) {
   let attackSystemLog: string | null = null;
   const attackLedgerEntries: LedgerEntry[] = [];
 
-  // === COMBAT SCENE SNAPSHOT (split-party) ===
-  // Player-initiated combat/casting must be as location-aware as the NPC
-  // aggression pass: you can only target what is present at YOUR node — no
-  // sniping an NPC (or teammate) standing in another room. Read-only snapshot
-  // taken BEFORE this turn's travel; the location system below re-coerces and
-  // mutates its own copy.
-  const combatObjProgress: Record<string, { done?: boolean }> =
-    room.objective_progress && typeof room.objective_progress === "object" ? room.objective_progress : {};
-  const combatGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
-  const combatLocState = combatGraph ? coerceLocationState(room.location_state, combatGraph) : null;
-  const combatActorNode = combatGraph && combatLocState && resolvedActor
-    ? positionOf(combatLocState, resolvedActor.id, combatGraph)
-    : null;
-  const combatPlacedKeys = new Set(
-    combatGraph && combatLocState && combatActorNode
-      ? evaluateNpcPlacements(combatGraph, combatLocState, room.current_round, combatObjProgress, combatActorNode, npcRoster)
-          .map((r) => npcStateKey(r, npcRoster))
-      : []
-  );
-  const npcHasPlacement = (key: string): boolean =>
-    !!combatGraph?.npc_placements.some((p) => npcStateKey(p.npc, npcRoster) === key);
-  // Same presence rule as the aggression pass: placed HERE, or unplaced
-  // (legacy follow-the-action NPCs). No location system → everyone is present.
-  const npcPresentInScene = (ref: string): boolean => {
-    if (!combatGraph || !combatLocState || !combatActorNode) return true;
-    const key = npcStateKey(ref, npcRoster);
-    return combatPlacedKeys.has(key) || !npcHasPlacement(key);
-  };
-  const charPresentInScene = (c: { id: string }): boolean => {
-    if (!combatGraph || !combatLocState || !combatActorNode) return true;
-    return positionOf(combatLocState, c.id, combatGraph) === combatActorNode;
-  };
-
-  // === MYTHOS CAST (禁咒) — docs/design/mythos-skills-v1.md ===
-  // A mythos key in forcedSkill takes over the whole resolution: 1d4 SAN + 3 MP
-  // paid even on failure, d100 vs 30+克蘇魯知識, server-applied effects. All
-  // refusals happen BEFORE any cost or write, returning a plain 400 the client
-  // shows to the player (the turn is not consumed).
-  // Picker key wins; otherwise detect a typed cast (「對屍鬼施展萎縮術」/
-  // bare name / [tag]) among the spells this actor actually owns — without
-  // this, free-text casts would fall through to costless pure narration.
-  // Every name the engine knows in this room: roster NPCs, NPCs tracked in
-  // state (GM-invented ones included), and player characters. Used to strip
-  // names before attack-verb detection, and by the target fallbacks below to
-  // notice when the player named someone who is NOT a valid target here.
-  const combatantNames = [
-    ...scenarioNpcs.map((n) => n.name),
-    ...Object.keys(npcStateNow).map((k) => npcDisplayName(k, npcRoster)),
-    ...sortedByDex.map((c: any) => c.name),
-  ];
-  const namesOtherThanActor = combatantNames.filter((n) => n !== resolvedActor?.name);
-
-  const mythosSpell =
-    (forcedSkill ? mythosSpellByKey(forcedSkill) : null) ??
-    mythosSpellByKey(detectMythosCastIntent(actionText, resolvedActor?.mythos_skills));
+  const objProgress: ObjectiveProgress = room.objective_progress ?? {};
+  const locationGraph = coerceLocationGraph(room.scenarios?.location_graph);
+  const prepared = locationGraph ? prepareLocationTurn(locationGraph, room.location_state, sortedByDex, room.current_round, objProgress) : null;
+  const locState = prepared?.state ?? null;
+  const origin = locationGraph && locState ? positionOf(locState, resolvedActor.id, locationGraph) : null;
+  let actorNode = origin;
+  const movement = classifyMovement(typeof actionText === "string" ? actionText : "", locationGraph, locState, origin,
+    forcedSkill, moveToNodeId, sortedByDex.filter(c => c.id !== resolvedActor.id));
+  const label = (node: LocationNode) => locationLabel(node, locationGraph!, locState!, actorNode);
+  if (moveToNodeId !== undefined) {
+    if (forcedSkill != null || movement.kind !== "walk") {
+      console.info(`[move:refuse] room=${roomId} actor=${resolvedActor.name} node=${origin ?? "-"} moveToNodeId=${String(moveToNodeId)} skill=${forcedSkill ?? "-"}`);
+      return refuse("目前無法前往該地點，請重新選擇。");
+    }
+    actionText = `前往${label(movement.node)}`;
+  }
+  if (typeof actionText !== "string" || !actionText.trim()) return refuse("請輸入行動。");
+  const selectedSpell = forcedSkill ? mythosSpellByKey(forcedSkill) : null;
+  if (forcedSkill != null && !selectedSpell && !PLAYER_SKILL_LIST.some(s => s.key === forcedSkill))
+    return refuse("無法使用此技能，請重新選擇。");
+  const pureWalk = movement.kind === "walk" && movement.pure;
+  const mythosSpell = selectedSpell ?? (!forcedSkill && movement.kind === "local"
+    ? mythosSpellByKey(detectMythosCastIntent(actionText, resolvedActor.mythos_skills)) : null);
+  function placementsHere() {
+    return new Set(locationGraph && locState
+      ? evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster)
+        .map(ref => npcStateKey(ref, npcRoster)) : []);
+  }
+  const combatPlacedKeys = placementsHere();
+  function sceneIdentities(includeSelf = false): TargetIdentity[] {
+    const pcs: TargetIdentity[] = sortedByDex.map(c => ({
+      key: `PC:${c.id}`, name: c.name,
+      eligible: (includeSelf || c.id !== resolvedActor.id) && c.hp > 0 && c.san > 0 &&
+        (!locationGraph || !locState || positionOf(locState, c.id, locationGraph) === actorNode),
+    }));
+    const here = placementsHere();
+    const keys = new Set([...npcRoster.map(n => n.id ?? n.name), ...Object.keys(npcStateNow).map(ref => npcStateKey(ref, npcRoster))]);
+    for (const key of Array.from(keys)) {
+      const decl = resolveNpc(key, scenarioNpcs) as NpcEntry | undefined;
+      const st = npcStateEntry(key, npcRoster, npcStateNow);
+      const placed = locationGraph?.npc_placements.some(p => npcStateKey(p.npc, npcRoster) === key);
+      const display = decl?.name ?? key;
+      pcs.push({ key: `NPC:${key}`, name: display, aliases: display !== key ? [key] : undefined,
+        eligible: (!placed || here.has(key)) && st?.alive !== false && (st?.hp ?? decl?.hp ?? 1) > 0,
+        hostile: isNpcHostile(st, coerceDisposition(decl?.disposition)), social_immune: decl?.social_immune });
+    }
+    return pcs;
+  }
+  const known = sceneIdentities();
+  const social = resolveSocialAddressee(actionText, known);
+  const addressed = social.result.kind === "exact" || social.result.kind === "uniqueHostileFallback" ? social.result.target : null;
+  let immuneName: string | null = null;
+  const attackIntent = !mythosSpell && movement.kind === "local"
+    ? parseAttackIntent(actionText, known.map(t => t.name), forcedSkill) : null;
+  const attackTarget = attackIntent ? resolveActionTarget(attackIntent, known) : null;
+  if (attackTarget?.kind === "ambiguous" || attackTarget?.kind === "decline") {
+    console.info(`[target:refuse] room=${roomId} kind=attack result=${attackTarget.kind} named=${attackTarget.kind === "decline" ? (attackTarget.target?.key ?? "-") : "-"} actor=${resolvedActor.name} node=${actorNode ?? "-"}`);
+    return refuse("無法確認攻擊對象，請指明在場的目標。");
+  }
+  const target = attackTarget?.kind === "exact" || attackTarget?.kind === "uniqueHostileFallback" ? attackTarget.target : null;
+  const attackType = attackIntent?.type;
+  const targetChar = target?.key.startsWith("PC:") ? sortedByDex.find(c => c.id === target.key.slice(3)) : null;
+  const targetNpcKey = target?.key.startsWith("NPC:") ? target.key.slice(4) : null;
+  const targetNpcName = targetNpcKey ? target!.name : null;
+  let mythosKey: string | null = null;
   let mythosCast: Extract<ReturnType<typeof resolveMythosCast>, { ok: true }> | null = null;
   let mythosTargetName: string | null = null;
   let mythosDirective: string | null = null;
@@ -307,80 +328,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: `${resolvedActor.name} 未曾銘刻「${mythosSpell.zh}」。` }, { status: 400 });
     }
     if (mythosSpell.needsTarget) {
-      // Same conservative chain as attacks: exact name → fuzzy → sole candidate.
-      // 遠古印記 only ever targets a hostile; 萎縮術 targets any living NPC.
-      const trackedNames = Object.keys(npcStateNow)
-        .filter((k) => npcStateNow[k]?.alive !== false)
-        .filter((k) => npcPresentInScene(k)) // spells reach only the actor's scene
-        .filter((k) =>
-          mythosSpell.effect !== "calm" ||
-          isNpcHostile(npcStateNow[k], coerceDisposition((resolveNpc(npcDisplayName(k, npcRoster), scenarioNpcs) as any)?.disposition)))
-        .map((k) => npcDisplayName(k, npcRoster));
-      // Roster NPCs count too — including UNTRACKED disposition-hostiles for
-      // 遠古印記: the aggression pass attacks from disposition alone (no state
-      // entry needed), so the sign must be able to repel the same creatures
-      // BEFORE their first strike, not only after they're tracked.
-      const rosterNames = scenarioNpcs
-        .map((n) => n.name)
-        .filter((name) => npcPresentInScene(name)) // spells reach only the actor's scene
-        .filter((name) => {
-          const st = npcStateEntry(name, npcRoster, npcStateNow);
-          if (st?.alive === false) return false;
-          if (mythosSpell.effect !== "calm") return true;
-          const decl: any = resolveNpc(name, scenarioNpcs);
-          return isNpcHostile(st, coerceDisposition(decl?.disposition));
-        });
-      const candidates = Array.from(new Set([...trackedNames, ...rosterNames]));
-      mythosTargetName =
-        candidates.find((name) => actionText.includes(name)) ??
-        resolveFuzzyNpcTarget(actionText, candidates) ??
-        null;
-      if (!mythosTargetName) {
-        // The player named someone who is not a valid target here (elsewhere
-        // on the map, a player character, dead). Say so — never redirect the
-        // spell onto whoever happens to be the only creature in the scene.
-        const absent = findNamedNonCandidate(actionText, candidates, namesOtherThanActor);
-        if (absent) {
-          // Tell the player where the server has that NPC, when the place is
-          // one they already know of (never reveal a hidden node). Logged too:
-          // "sometimes I can't target X" is undiagnosable without this.
-          const absentNode = combatGraph && combatLocState
-            ? npcPlacementNode(combatGraph, combatLocState, room.current_round, combatObjProgress, absent, npcRoster)
-            : null;
-          const hereName = combatGraph?.nodes.find((n) => n.id === combatActorNode)?.name;
-          const thereName = combatGraph?.nodes.find((n) => n.id === absentNode)?.name;
-          const canSayWhere = absentNode && thereName && hereName && combatLocState?.status[absentNode] !== "hidden";
-          console.info(
-            `[target:resolve] spell=${mythosSpell.key} actor=${resolvedActor.name} node=${combatActorNode ?? "-"} ` +
-            `named=${absent} placedAt=${absentNode ?? (npcHasPlacement(npcStateKey(absent, npcRoster)) ? "elsewhere" : "unplaced/not-roster")} ` +
-            `candidates=${JSON.stringify(candidates)}`
-          );
-          return NextResponse.json({
-            error: canSayWhere
-              ? `「${absent}」此刻在「${locationShortName(thereName)}」，不在你所在的「${locationShortName(hereName)}」——「${mythosSpell.zh}」只能觸及眼前的對象。`
-              : `「${absent}」無法作為「${mythosSpell.zh}」的目標——不在此處，或不是可施術的對象。`,
-          }, { status: 400 });
-        }
-        // Sole-candidate fallback is for unnamed casts (a bare cast, 「對她」);
-        // a bare name that matched nobody is a miss, not a wildcard.
-        if (candidates.length === 1 && !isBareNameLike(actionText)) mythosTargetName = candidates[0];
+      const eligible = known.map(t => ({ ...t, eligible: t.eligible && t.key.startsWith("NPC:") &&
+        (mythosSpell.effect !== "calm" || !!t.hostile) }));
+      const result = resolveActionTarget(spellTargetObject(actionText, mythosSpell.zh), eligible, "spell");
+      if (result.kind !== "exact" && result.kind !== "uniqueHostileFallback") {
+        console.info(`[target:refuse] room=${roomId} kind=spell spell=${mythosSpell.key} result=${result.kind} named=${result.kind === "decline" ? (result.target?.key ?? "-") : "-"} actor=${resolvedActor.name} node=${actorNode ?? "-"}`);
+        return refuse(`「${mythosSpell.zh}」需要指明一個可施術的在場目標。`);
       }
-      if (!mythosTargetName) {
-        return NextResponse.json({
-          error: mythosSpell.effect === "calm"
-            ? `「${mythosSpell.zh}」需要一個敵對的目標——此刻無物可退。`
-            : `「${mythosSpell.zh}」需要指明一個目標（在行動中寫出對象名字）。`,
-        }, { status: 400 });
-      }
+      mythosTargetName = result.target.name;
+      mythosKey = result.target.key.slice(4);
     }
     if ((resolvedActor.mp ?? 0) < MYTHOS_MP_COST) {
       return NextResponse.json({ error: `魔力不足——施展「${mythosSpell.zh}」需要 ${MYTHOS_MP_COST} 點魔力。` }, { status: 400 });
     }
-    const cast = resolveMythosCast(mythosSpell, resolvedActor);
-    if (!cast.ok) {
-      return NextResponse.json({ error: `魔力不足——施展「${mythosSpell.zh}」需要 ${MYTHOS_MP_COST} 點魔力。` }, { status: 400 });
-    }
-    mythosCast = cast;
   }
 
   // === ATOMIC TURN LEASE LOCK (Finding 2, Version 2B) ===
@@ -390,17 +350,18 @@ export async function POST(request: Request) {
   // If rooms.turn_lock_until has not been migrated yet, logs once and falls
   // back to Version 2A behaviour.
   let turnLockAcquired = false;
+  const leaseIso = new Date(Date.now() + 75_000).toISOString();
   if (!Object.prototype.hasOwnProperty.call(room, "turn_lock_until")) {
     logMissingTurnLockColOnce();
   } else {
     const nowIso = new Date().toISOString();
-    const leaseIso = new Date(Date.now() + 75_000).toISOString();
     const { data: lockRow, error: lockErr } = await admin
       .from("rooms")
       .update({ turn_lock_until: leaseIso })
       .eq("id", roomId)
       .eq("status", "in_progress")
       .eq("current_turn_player_id", user.id)
+      .eq("current_round", room.current_round)
       .or(`turn_lock_until.is.null,turn_lock_until.lt.${nowIso}`)
       .select("id")
       .maybeSingle();
@@ -418,95 +379,26 @@ export async function POST(request: Request) {
     }
   }
 
-  // A blow aimed straight at a name (「打B」「用刀刺B」「給B一拳」) — see
-  // detectNamedStrike. It also names its exact target, so 「看著A，打B」 hits B.
-  const namedStrike = resolvedActor && !mythosCast
-    ? detectNamedStrike(actionText, combatantNames, resolvedActor.name)
-    : null;
-  const keywordAttackType = resolvedActor && !mythosCast
-    ? detectAttackTypeForTargets(actionText, combatantNames)
-    : null;
-  const attackType = keywordAttackType ?? namedStrike?.type ?? null;
-  const aimedAt = namedStrike?.target ?? null;
-  if (namedStrike && !keywordAttackType) {
-    console.info(`[attack:detect] actor=${resolvedActor?.name} named strike → ${namedStrike.type} at ${namedStrike.target}`);
+  async function releaseLease() {
+    if (!turnLockAcquired) return;
+    try {
+      const { error } = await admin.from("rooms").update({ turn_lock_until: null }).eq("id", roomId)
+        .eq("turn_lock_until", leaseIso).eq("current_turn_player_id", user!.id).eq("current_round", room!.current_round);
+      if (error) console.error("[turn:lock] release failed", error);
+      else turnLockAcquired = false;
+    } catch (err) {
+      console.error("[turn:lock] unexpected error releasing lease", err);
+    }
   }
 
-  // Find an attack target named in the action: a living roster character (not self)
-  // first, otherwise a known living NPC.
-  let targetChar: any = null;
-  let targetNpcName: string | null = null;
-  if (attackType && resolvedActor) {
-    // Split-party: you can only strike someone standing in YOUR scene.
-    targetChar = sortedByDex.find(
-      (c: any) => c.id !== resolvedActor.id && c.hp > 0 && c.san > 0 &&
-        (aimedAt ? c.name === aimedAt : actionText.includes(c.name)) && charPresentInScene(c)
-    ) ?? null;
-    if (!targetChar) {
-      // Match against roster display names; also any NPC already tracked in
-      // state (covers GM-invented NPCs not in the roster). Split-party: only
-      // NPCs present at the actor's node are attackable (same presence rule
-      // as the aggression pass).
-      const trackedNames = Object.keys(npcStateNow)
-        .filter((k) => npcPresentInScene(k))
-        .map((k) => npcDisplayName(k, npcRoster));
-      const knownNpcNames = Array.from(new Set([
-        ...trackedNames,
-        ...scenarioNpcs.map((n) => n.name).filter((name) => npcPresentInScene(name)),
-      ]));
-      const livingKnown = knownNpcNames.filter(
-        (name) => npcStateEntry(name, npcRoster, npcStateNow)?.alive !== false
-      );
-      if (aimedAt) {
-        // The blow names its target; if that one can't be struck here, never
-        // redirect it onto another name in the sentence (the guard below
-        // reports it as named-but-absent instead).
-        targetNpcName = livingKnown.includes(aimedAt) ? aimedAt : null;
-      } else {
-        targetNpcName = livingKnown.find((name) => actionText.includes(name)) ?? null;
-        // Conservative fuzzy fallback — tolerate single-char typos / distinctive
-        // partial mentions ("阿哲" for 阿澤, "reys" for Reyes). Never guesses
-        // between close candidates. Runs only when the exact match above missed.
-        if (!targetNpcName) {
-          targetNpcName = resolveFuzzyNpcTarget(actionText, livingKnown);
-        }
-      }
+  onLease(releaseLease);
+  if (mythosSpell) {
+    const cast = resolveMythosCast(mythosSpell, resolvedActor);
+    if (!cast.ok) {
+      await releaseLease();
+      return refuse("魔力不足，無法施術。");
     }
-
-    // Unnamed-target fallback ("attack her", "kill it", or a bare "attack"):
-    // no character/NPC name was found in the text. Resolve it to the SOLE
-    // unambiguous living NPC, if there is exactly one. Conservative on purpose —
-    // we never guess between multiple candidates, so it can't start a fight
-    // against the wrong target. Prefer NPCs already engaged in the scene
-    // (tracked in state); only if none are engaged do we fall back to the
-    // scenario roster, and even then only when it names a single living NPC.
-    if (!targetChar && !targetNpcName) {
-      const livingTracked = Object.keys(npcStateNow)
-        .filter((k) => npcStateNow[k]?.alive !== false)
-        .filter((k) => npcPresentInScene(k)) // never auto-target an unseen remote NPC
-        .map((k) => npcDisplayName(k, npcRoster));
-      let candidates = Array.from(new Set(livingTracked));
-      if (candidates.length === 0) {
-        candidates = Array.from(new Set(
-          scenarioNpcs
-            .map((n) => n.name)
-            .filter((name) => npcPresentInScene(name))
-            .filter((name) => npcStateEntry(name, npcRoster, npcStateNow)?.alive !== false)
-        ));
-      }
-      // Same guard as spells: 「攻擊郭一山」 with 郭一山 elsewhere must not swing
-      // at the one NPC who happens to be here. With no target the turn falls
-      // through to an ordinary check and the GM narrates the miss/confusion.
-      const namedElsewhere = findNamedNonCandidate(actionText, candidates, namesOtherThanActor);
-      if (candidates.length === 1 && !namedElsewhere && !isBareNameLike(actionText)) {
-        targetNpcName = candidates[0];
-      } else if (namedElsewhere) {
-        console.info(
-          `[target:resolve] attack=${attackType} actor=${resolvedActor.name} node=${combatActorNode ?? "-"} ` +
-          `named=${namedElsewhere} candidates=${JSON.stringify(candidates)} → no target (named character not present)`
-        );
-      }
-    }
+    mythosCast = cast;
   }
 
   if (attackType && resolvedActor && (targetChar || targetNpcName)) {
@@ -521,22 +413,22 @@ export async function POST(request: Request) {
     if (!isNpc) {
       dodgeVal = dodgeValueOf(targetChar);
     } else {
-      const declaredNpc = resolveNpc(targetName, scenarioNpcs as any);
+      const declaredNpc = resolveNpc(targetNpcKey!, scenarioNpcs as any);
       const npcDex = declaredNpc && typeof (declaredNpc as any).dex === "number" ? (declaredNpc as any).dex : null;
       dodgeVal = npcDex != null && npcDex > 0 ? Math.floor(npcDex / 2) : NPC_DEFAULT_DODGE;
     }
     attack = resolveAttack(resolvedActor, dodgeVal, attackType, targetName, isNpc);
     violence = { victim: targetName, victimIsNpc: isNpc, hurt: attack.damage > 0 };
-    combatSettled.add(isNpc ? npcStateKey(targetName, npcRoster) : targetName);
-    if (attack.fumble) combatSettled.add(resolvedActor.name);
+    combatSettled.add(target!.key);
+    if (attack.fumble) combatSettled.add(`PC:${resolvedActor.id}`);
 
     if (attack.damage > 0) {
       if (isNpc) {
         const npcStates = { ...npcStateNow };
-        const stateKey = npcStateKey(targetName, npcRoster);
-        let npc = npcStateEntry(targetName, npcRoster, npcStates);
+        const stateKey = targetNpcKey!;
+        let npc = npcStateEntry(stateKey, npcRoster, npcStates);
         if (!npc) {
-          const declared = resolveNpc(targetName, scenarioNpcs);
+          const declared = resolveNpc(stateKey, scenarioNpcs);
           const maxHp = declared && typeof declared.hp === "number"
             ? declared.hp : 10;
           npc = { hp: maxHp, max_hp: maxHp, alive: true };
@@ -544,7 +436,7 @@ export async function POST(request: Request) {
         npc = { ...npc, hp: Math.max(0, npc.hp - attack.damage) };
         if (npc.hp <= 0) npc.alive = false;
         npcStates[stateKey] = npc;
-        await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+        await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
         npcStateNow = npcStates; // keep in-memory state current for endings eval
         attack.target_hp_after = npc.hp;
         attack.target_died = !npc.alive;
@@ -559,7 +451,7 @@ export async function POST(request: Request) {
         });
       } else {
         const newHp = Math.max(0, targetChar.hp - attack.damage);
-        await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id);
+        await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id).throwOnError();
         targetChar.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
         attack.target_hp_after = newHp;
         attack.target_died = newHp <= 0;
@@ -581,7 +473,7 @@ export async function POST(request: Request) {
       const curHp = attackerRow ? attackerRow.hp : null;
       if (attackerRow && curHp != null && curHp > 0) {
         const newHp = Math.max(0, curHp - selfDmg);
-        await admin.from("characters").update({ hp: newHp }).eq("id", attackerRow.id);
+        await admin.from("characters").update({ hp: newHp }).eq("id", attackerRow.id).throwOnError();
         attackerRow.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
         if (newHp <= 0) actorDied = true;
         attackSystemLog = newHp > 0
@@ -605,19 +497,21 @@ export async function POST(request: Request) {
     // fights back via the NPC-aggression pass below. A friendly NPC never
     // does (「友善（從不攻擊）」) — the SCENE REACTION directive has the GM
     // show it cowering or pleading instead.
-    if (isNpc && fightsBack(coerceDisposition((resolveNpc(targetName, scenarioNpcs) as any)?.disposition))) {
+    if (isNpc && fightsBack(coerceDisposition((resolveNpc(targetNpcKey!, scenarioNpcs) as any)?.disposition))) {
       const states = { ...npcStateNow };
-      const key = npcStateKey(targetName, npcRoster);
-      const existing: any = states[key] ?? npcStateEntry(targetName, npcRoster, states);
-      if (existing) {
-        states[key] = { ...existing, stance: "hostile" };
-      } else {
-        const declared = resolveNpc(targetName, scenarioNpcs);
-        const maxHp = declared && typeof declared.hp === "number" ? declared.hp : 10;
-        states[key] = { hp: maxHp, max_hp: maxHp, alive: true, stance: "hostile" };
+      const key = targetNpcKey!;
+      const existing: any = states[key] ?? npcStateEntry(key, npcRoster, states);
+      if (!existing || existing.alive !== false) {
+        if (existing) {
+          states[key] = { ...existing, stance: "hostile" };
+        } else {
+          const declared = resolveNpc(targetNpcKey!, scenarioNpcs);
+          const maxHp = declared && typeof declared.hp === "number" ? declared.hp : 10;
+          states[key] = { hp: maxHp, max_hp: maxHp, alive: true, stance: "hostile" };
+        }
+        npcStateNow = states;
+        await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
       }
-      npcStateNow = states;
-      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
     }
 
     // The horror SAN check stacks on top of the attack, exactly like every
@@ -627,7 +521,7 @@ export async function POST(request: Request) {
     if (attackSanCheck && attackSanCheck.san_loss > 0) {
       const newSan = Math.max(0, resolvedActor.san - attackSanCheck.san_loss);
       actorBroke = newSan <= 0;
-      await admin.from("characters").update({ san: newSan }).eq("id", resolvedActor.id);
+      await admin.from("characters").update({ san: newSan }).eq("id", resolvedActor.id).throwOnError();
       resolvedActor.san = newSan;
     }
 
@@ -662,21 +556,22 @@ export async function POST(request: Request) {
     const newMp = Math.max(0, (resolvedActor.mp ?? 0) - mythosCast.mpCost);
     const newSan = Math.max(0, resolvedActor.san - totalSanLoss);
     actorBroke = newSan <= 0;
-    await admin.from("characters").update({ mp: newMp, san: newSan }).eq("id", resolvedActor.id);
+    await admin.from("characters").update({ mp: newMp, san: newSan }).eq("id", resolvedActor.id).throwOnError();
     resolvedActor.mp = newMp;
     resolvedActor.san = newSan;
 
     const succeeded = mythosCast.outcome === "success" || mythosCast.outcome === "critical_success";
     const costNote = `理智 −${mythosCast.sanLoss}，魔力 −${mythosCast.mpCost}`;
 
+    if (mythosSpell.effect === "damage" && mythosKey) combatSettled.add(`NPC:${mythosKey}`);
     if (succeeded && mythosSpell.effect === "damage" && mythosTargetName) {
       // Shrivelling damage — same NPC-hp authority path as attacks, no dodge.
       const damage = rollShrivellingDamage(mythosCast.outcome);
       const npcStates = { ...npcStateNow };
-      const stateKey = npcStateKey(mythosTargetName, npcRoster);
-      let npc = npcStateEntry(mythosTargetName, npcRoster, npcStates);
+      const stateKey = mythosKey!;
+      let npc = npcStateEntry(stateKey, npcRoster, npcStates);
       if (!npc) {
-        const declared = resolveNpc(mythosTargetName, scenarioNpcs);
+        const declared = resolveNpc(stateKey, scenarioNpcs);
         const maxHp = declared && typeof declared.hp === "number" ? declared.hp : 10;
         npc = { hp: maxHp, max_hp: maxHp, alive: true };
       }
@@ -684,14 +579,14 @@ export async function POST(request: Request) {
       if (npc.hp <= 0) npc.alive = false;
       // Surviving victims of forbidden magic turn hostile (same as being
       // attacked) — unless friendly, who never fight back.
-      if (npc.alive && fightsBack(coerceDisposition((resolveNpc(mythosTargetName, scenarioNpcs) as any)?.disposition))) {
+      if (npc.alive && fightsBack(coerceDisposition((resolveNpc(stateKey, scenarioNpcs) as any)?.disposition))) {
         (npc as any).stance = "hostile";
       }
       npcStates[stateKey] = npc;
-      await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
       npcStateNow = npcStates;
       violence = { victim: mythosTargetName, victimIsNpc: true, hurt: true };
-      combatSettled.add(npcStateKey(mythosTargetName, npcRoster));
+
       attackSystemLog = npc.alive
         ? `🜏 ${mythosTargetName} 被 ${resolvedActor.name} 的「${mythosSpell.zh}」灼傷（−${damage} HP，${npcWound(npc.hp, npc.max_hp)}）`
         : `☠ ${mythosTargetName} 在「${mythosSpell.zh}」下凋萎而亡。`;
@@ -704,10 +599,12 @@ export async function POST(request: Request) {
       mythosDirective = `MYTHOS SPELL (authoritative): ${resolvedActor.name} 成功施展禁咒「${mythosSpell.zh}」，${mythosTargetName} 受到 ${damage} 點傷害${npc.alive ? "" : "並已死亡"}. Narrate unnatural, withering harm — flesh desiccating, warmth draining. The mechanical outcome above is final.`;
     } else if (succeeded && mythosSpell.effect === "calm" && mythosTargetName) {
       // Elder Sign — repels even the social_immune; stance → neutral.
-      const key = npcStateKey(mythosTargetName, npcRoster);
-      const cur: any = npcStateNow[key] ?? npcStateEntry(mythosTargetName, npcRoster, npcStateNow) ?? { hp: 10, max_hp: 10, alive: true };
+      const key = mythosKey!;
+      const maxHp = resolveNpc(key, scenarioNpcs)?.hp ?? 10;
+      const cur = npcStateEntry(key, npcRoster, npcStateNow) ?? { hp: maxHp, max_hp: maxHp, alive: true };
+      authorizedCalm = `NPC:${key}`;
       npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
-      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
+      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
       attackSystemLog = `🜏 ${resolvedActor.name} 舉起「${mythosSpell.zh}」，${mythosTargetName} 退避了，不再敵對。`;
       attackLedgerEntries.push({
         turn: room.current_round, type: "event", character: mythosTargetName,
@@ -742,8 +639,10 @@ export async function POST(request: Request) {
       san_check: mythosSanCheck, // separate dice box, same as normal actions
     };
   } else {
-    // ── Normal solo action check ──
-    roll = resolvedActor ? resolveAction(actionText, resolvedActor, sceneContext, forcedSkill) : null;
+    const rawRoll = resolveAction(pureWalk ? "" : actionText, resolvedActor, sceneContext,
+      forcedSkill ?? (movement.kind === "searchAt" ? "spot_hidden" : null));
+    roll = applyInfluenceImmunity(rawRoll, addressed);
+    if (roll !== rawRoll) immuneName = addressed!.name;
 
     // Total SAN change = action's own SAN change + horror SAN-check loss (separate roll).
     const sanCheckLoss = roll?.san_check?.san_loss ?? 0;
@@ -755,7 +654,7 @@ export async function POST(request: Request) {
       actorBroke = newSan <= 0;
       await admin.from("characters")
         .update({ hp: newHp, san: newSan })
-        .eq("id", resolvedActor.id);
+        .eq("id", resolvedActor.id).throwOnError();
       resolvedActor.hp = newHp;
       resolvedActor.san = newSan;
     }
@@ -774,7 +673,7 @@ export async function POST(request: Request) {
     character_id: resolvedActor.id,
     content: actionText,
     roll_result: roll,
-  }).select("created_at").single();
+  }).select("created_at").single().throwOnError();
   const turnStartedAt: string | null = actionRow?.created_at ?? null;
 
   // Contested-attack damage feedback (written after the action so it reads in order).
@@ -784,7 +683,7 @@ export async function POST(request: Request) {
       round_number: room.current_round,
       entry_type: "system",
       content: attackSystemLog,
-    });
+    }).throwOnError();
   }
 
   // NOTE: the legacy free-text "key location" search-reveal mechanic was retired
@@ -792,227 +691,66 @@ export async function POST(request: Request) {
   // nodes (node_image/node_text) and evidence (reveal_image/reveal_text); the
   // graph's evidence/entry handling below surfaces them to players on a search.
 
-  // Computed early so location unlock conditions can reference objective:<id>.
-  const objProgress: ObjectiveProgress =
-    room.objective_progress && typeof room.objective_progress === "object" ? room.objective_progress : {};
-
-  // === LOCATION SYSTEM (server-authoritative) ===
-  // Optional per scenario. The server owns travel, evidence, and unlock state;
-  // the AI GM is only given the resulting facts plus narration directives.
-  const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
-  let locState = locationGraph ? coerceLocationState(room.location_state, locationGraph) : null;
   let travelDirective: TravelDirective | null = null;
-  let locationProgress = false;
   const locationLedgerEntries: LedgerEntry[] = [];
   let locationFiredEncounters: NpcEncounter[] = [];
-
-  // SEED — on the room's very first turn there is no saved location_state, so
-  // initLocationState places the party at the starting node but never runs the
-  // start node's `discovers`, and its `visit:`-gated neighbours are only picked
-  // up later. Apply the starting node's discoveries and evaluate unlocks NOW,
-  // before the player's action, so B/C/D reveal on turn 1 even if the player's
-  // first move leaves the starting node. (arrival-based discovers only fire for
-  // nodes you travel INTO, never the one you start in.)
-  const freshLocationState =
-    !room.location_state ||
-    (typeof room.location_state === "object" && Object.keys(room.location_state).length === 0);
-
-  // SELF-HEAL positions[] — every in-room character must have an explicit entry.
-  // positionOf() falls back to the legacy `current` mirror, which tracks the LAST
-  // MOVER: so in a room whose state predates split-party seeding, the moment one
-  // character walks away EVERY other character silently "follows" them. That made
-  // the engine believe the party was together (nextActorNode === actorNode), so
-  // the next player's choices were bound to the wrong scene entirely.
-  // Idempotent: only fills gaps, never overwrites a real position. NOTE this
-  // cannot RECOVER a legacy character's true position — that was never recorded.
-  // It snapshots the same fallback positionOf() already returns, which stops the
-  // ongoing drift (matching the spec's "everyone stands where the party was").
-  // Persisted with the rest of locState in the room update below.
-  if (locationGraph && locState) {
-    let backfilled = 0;
-    for (const c of sortedByDex) {
-      if (!locState.positions[c.id]) {
-        const resolved = positionOf(locState, c.id, locationGraph);
-        if (resolved) { locState.positions[c.id] = resolved; backfilled++; }
-      }
-    }
-    if (backfilled > 0 && !freshLocationState) {
-      console.warn(`[locations] backfilled positions for ${backfilled} character(s) in room ${roomId} — legacy state without per-character positions.`);
-    }
+  let locationProgress = !!prepared?.discovered.length;
+  const mapRows: { room_id: string; round_number: number; entry_type: string; content: string; media_url?: string }[] = [];
+  function mapEvent(content: string, round = room!.current_round) {
+    mapRows.push({ room_id: roomId, round_number: round, entry_type: "system", content });
   }
-  if (locationGraph && locState && freshLocationState && locState.current) {
-    // Split-party: everyone spawns at the entry node (splitting is opt-in by
-    // walking away). positionOf falls back to `current` anyway, but explicit
-    // seeding keeps the player panel's teammates list accurate from turn 1.
-    for (const c of sortedByDex) locState.positions[c.id] = locState.current;
-    // Reveal the starting scene's own media (image/text) — like arrival media,
-    // but the start node is never "arrived at", so it must fire here or never.
-    const startNode = locationGraph.nodes.find((n) => n.id === locState!.current);
-    const startImage = startNode?.node_image?.trim();
-    const startText = startNode?.node_text?.trim();
-    if (startImage || startText) {
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "location_media",
-        content:
-          startText && startText.length > 0
-            ? startText
-            : `📍 你身處「${locationShortName(startNode!.name)}」。`,
-        media_url: startImage || null,
-      });
-    }
-    const seededDiscovers = applyDiscovers(locationGraph, locState, locState.current);
-    const seededUnlocks = evaluateUnlocks(locationGraph, locState, room.current_round, objProgress);
-    // Only UNLOCKS announce (one merged line); discovered-but-locked places
-    // just appear on the map panel as 🔒.
-    if (seededDiscovers.length) locationProgress = true;
-    if (seededUnlocks.unlocked.length) {
+  function mapMedia(image: string | undefined, text: string | undefined, fallback: string) {
+    if (image?.trim() || text?.trim()) mapRows.push({ room_id: roomId, round_number: room!.current_round,
+      entry_type: "location_media", content: text?.trim() || fallback, ...(image?.trim() ? { media_url: image.trim() } : {}) });
+  }
+  async function publishMapRows() {
+    if (mapRows.length) await admin.from("story_logs").insert(mapRows.splice(0)).throwOnError();
+  }
+  function recordUnlocks(nodes: LocationNode[], round: number) {
+    if (!nodes.length) return;
+    locationProgress = true;
+    mapEvent(`🗺 新地點解鎖：${nodes.map(label).join("、")}`, round);
+    for (const node of nodes) locationLedgerEntries.push({
+      turn: round, type: "event", character: resolvedActor.name, fact: `解鎖新地點「${label(node)}」`,
+    });
+  }
+  function refreshMap(round: number, progress: ObjectiveProgress, phase: "action" | "late" | "wrap") {
+    if (!locationGraph || !locState) return;
+    const { unlocked, encounters } = refreshLocationProgress(locationGraph, locState, round, progress, actorNode, npcRoster, phase);
+    recordUnlocks(unlocked, round);
+    if (phase === "action") locationFiredEncounters = encounters;
+    for (const enc of encounters) {
       locationProgress = true;
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `🗺 新地點解鎖：${seededUnlocks.unlocked.map((n) => locationShortName(n.name)).join("、")}`,
-      });
+      const name = npcDisplayName(enc.npc, npcRoster);
+      mapEvent(`⚡ NPC 事件觸發：${name}`, round);
+      locationLedgerEntries.push({ turn: round, type: "event", character: name, fact: "發生了一次接觸。", node: actorNode ?? undefined });
     }
   }
+  function enterActor(node: LocationNode, late: boolean) {
+    const { firstVisit } = enterLocation(locationGraph!, locState!, resolvedActor.id, node, room!.current_round, late);
+    actorNode = node.id;
+    locationProgress = true;
+    mapEvent(`📍 ${resolvedActor.name} 前往：${label(node)}`);
+    locationLedgerEntries.push({ turn: room!.current_round, type: "event", character: resolvedActor.name,
+      fact: `抵達「${label(node)}」`, node: node.id });
+    if (firstVisit) mapMedia(node.node_image, node.node_text, `📍 你抵達了「${label(node)}」。`);
+    return { kind: "arrived" as const, node, firstVisit };
+  }
+  if (prepared?.fresh && locationGraph) {
+    const start = locationGraph.nodes.find(n => n.id === origin);
+    if (start) mapMedia(start.node_image, start.node_text, `📍 你身處「${label(start)}」。`);
+  }
+  recordUnlocks(prepared?.unlocked ?? [], room.current_round);
 
   // Party-wide soft inventory (context for the GM; never gates progression).
-  // 證物 awarded THIS turn are bridged into the bag after narration.
+  // Commit awards and their evidence IDs together before publishing pickup rows.
   let inventory: InventoryItem[] = coerceInventory((room as any).inventory);
   const evidenceAwardedThisTurn: { name: string; id: string }[] = [];
 
-  const SEARCH_RE = /搜|調查|檢查|查看|探索|翻找|偵查|察看|閱|讀|search|investigate|examin|inspect|look|explor|read/i;
-  // Search-type skills. When the player picks one of these from the skill box,
-  // the action counts as a generic search for evidence purposes even if the
-  // typed text is just a bare location name (no search keyword) — otherwise the
-  // check passes but no 證物 is awarded (see 取得方式=搜查 clues).
-  const SEARCH_SKILLS = new Set([
-    "偵查", "聆聽", "圖書館使用", "追蹤", "導航", "自然學",
-    "spot_hidden", "listen", "library_use", "track", "navigate", "natural_world",
-  ]);
-
-  // The action counts as a search if the typed text has a search verb OR the
-  // player explicitly picked a search-type skill from the skill box.
-  const isSearchAction =
-    SEARCH_RE.test(actionText) || SEARCH_SKILLS.has(roll?.stat_used ?? "");
-
-  // Split-party: everything below is relative to the ACTING character's node.
-  let actorNode: string | null = null;
   if (locationGraph && locState) {
-    actorNode = resolvedActor ? positionOf(locState, resolvedActor.id, locationGraph) : locState.current;
-    // A search that NAMES another location should relocate the ACTOR there
-    // first, then search it — players expect "偵查 B" (while in A) to search B,
-    // not A. Reuses the travel machinery below; if the named place is locked,
-    // the normal soft-wall/unknown directives fire and nobody moves.
-    const searchElsewhere =
-      !looksLikeTravel(actionText) &&
-      isSearchAction &&
-      resolveTravelIntent(actionText, locationGraph, locState, actorNode) != null;
-
-    // BARE-NAME TRAVEL: typing just a location's name ("1404門口" — what the
-    // click-to-fill panel produces) has no travel verb, so it used to depend on
-    // the GM's probabilistic move_to (sometimes narrated a move the server
-    // never made). If the action is essentially NOTHING BUT a matched location
-    // name, treat it as deterministic travel. Guard: after stripping the
-    // matched node's name (and any container name resolving to it) plus
-    // punctuation, at most 4 chars may remain — mentioning a place mid-sentence
-    // still never teleports.
-    let bareNameTravel = false;
-    if (!looksLikeTravel(actionText) && !searchElsewhere) {
-      const probe = resolveTravelIntent(actionText, locationGraph, locState, actorNode);
-      if (probe) {
-        let residue = actionText;
-        // Strip the matched node's name, and any container name that resolves
-        // to it (typing "1404室" matches the entry node 1404門口 — both names
-        // count as "just the location").
-        const stripNames = [
-          locationShortName(probe.node.name),
-          ...locationGraph.containers
-            .filter((c) => probe.node.container === c.id)
-            .map((c) => locationShortName(c.name)),
-        ];
-        for (const nm of stripNames) {
-          if (nm) residue = residue.split(nm).join("");
-        }
-        residue = residue.replace(/[\s，,。．.!！?？、:：;；「」『』()（）]/g, "");
-        bareNameTravel = residue.length <= 4;
-      }
-    }
-
-    // 1. TRAVEL — on an explicit movement verb, a search that names another
-    //    location, OR a bare location name. Merely mentioning a place in
-    //    passing does not teleport, because resolveTravelIntent only matches a
-    //    real location name/segment (and bare-name mode requires the text to
-    //    be almost nothing but the name). In map (edges) mode it also enforces
-    //    adjacency: "go" only comes back for destinations reachable via open
-    //    paths, container names resolve to their entry node, and hidden places
-    //    never match at all.
-    if (looksLikeTravel(actionText) || searchElsewhere || bareNameTravel) {
-      const intent = resolveTravelIntent(actionText, locationGraph, locState, actorNode);
-      if (intent) {
-        if (intent.kind === "go") {
-          const targetNode = intent.node;
-          // Moves ONLY the actor; first visit BY ANYONE fires discovers and
-          // first-visit media (shared party knowledge).
-          const moved = resolvedActor
-            ? applyActorMove(locationGraph, locState, resolvedActor.id, targetNode.id, room.current_round)
-            : (() => { // no resolvable actor (legacy edge) — old party behavior
-                const fv = !locState.visited.includes(targetNode.id);
-                locState.current = targetNode.id;
-                if (fv) {
-                  locState.visited.push(targetNode.id);
-                  locState.entered_round[targetNode.id] = room.current_round;
-                  return { firstVisit: true, discovered: applyDiscovers(locationGraph, locState, targetNode.id) };
-                }
-                return { firstVisit: false, discovered: [] };
-              })();
-          actorNode = targetNode.id;
-          const firstVisit = moved.firstVisit;
-          // Discovered-but-locked places surface on the map panel (🔒) without
-          // a log message; only real unlocks announce (see the UNLOCKS pass —
-          // a discover whose conditions already hold unlocks there this turn).
-          travelDirective = { kind: "arrived", node: targetNode, firstVisit };
-          locationProgress = true;
-          await admin.from("story_logs").insert({
-            room_id: roomId,
-            round_number: room.current_round,
-            entry_type: "system",
-            content: `📍 ${resolvedActor?.name ?? "隊伍"} 前往：${locationShortName(targetNode.name)}`,
-          });
-          // First-visit node media: reveal the creator's image/text on arrival.
-          if (firstVisit) {
-            const nodeImage = targetNode.node_image?.trim();
-            const nodeText = targetNode.node_text?.trim();
-            if (nodeImage || nodeText) {
-              await admin.from("story_logs").insert({
-                room_id: roomId,
-                round_number: room.current_round,
-                entry_type: "location_media",
-                content:
-                  nodeText && nodeText.length > 0
-                    ? nodeText
-                    : `📍 你抵達了「${locationShortName(targetNode.name)}」。`,
-                media_url: nodeImage || null,
-              });
-            }
-          }
-        } else if (intent.kind === "locked") {
-          travelDirective = { kind: "soft_wall", node: intent.node };
-        } else if (intent.kind === "blocked") {
-          // Map mode: destination is open but the route crosses a locked node.
-          travelDirective = { kind: "blocked_path", node: intent.node, blocker: intent.blocker };
-        } else {
-          travelDirective = { kind: "unknown_place", node: intent.node };
-        }
-      } else {
-        // Player seems to be moving but no graph node matched — place is not
-        // part of this scenario's location list at all (or, in map mode, is
-        // still hidden — the system won't confirm it exists).
-        travelDirective = { kind: "off_graph" };
-      }
-    }
+    if (movement.kind === "walk" || movement.kind === "searchAt") travelDirective = enterActor(movement.node, false);
+    else if (movement.kind === "declined") travelDirective = movement.wall ?? { kind: "refused" };
+    else if (movement.kind === "leaveMap") travelDirective = { kind: "off_graph" };
 
     // 2. EVIDENCE — a passed check can award clues at the current location. A
     //    generic search reveals search-obtainable clues; a specific action
@@ -1020,36 +758,16 @@ export async function POST(request: Request) {
     const passedCheck =
       !!roll?.requires_check &&
       (roll.outcome === "success" || roll.outcome === "critical_success");
-    if (passedCheck) {
-      // Evidence lives where the ACTOR now stands (after any travel this turn).
-      const found = matchEvidence(actionText, locationGraph, locState, isSearchAction, actorNode);
+    if (!attackIntent && !mythosCast && permitsEvidence(movement, passedCheck, travelDirective?.kind === "arrived" ? actorNode : null)) {
+      const isSearch = movement.kind === "searchAt" || (movement.kind === "local" && movement.search);
+      const found = matchEvidence(actionText, locationGraph, locState, isSearch, actorNode);
       for (const ev of found) {
         locState.evidence_found.push(ev.id);
         locationProgress = true;
         evidenceAwardedThisTurn.push({ name: ev.name, id: ev.id });
-        await admin.from("story_logs").insert({
-          room_id: roomId,
-          round_number: room.current_round,
-          entry_type: "system",
-          // Neutral wording (same as ordinary items) so the log doesn't reveal
-          // which pickups are plot-critical 證物. The evidence system still
-          // tracks it as evidence internally for unlock/ending conditions.
-          content: `📦 取得物品：${ev.name}`,
-        });
-        // If the creator attached media to this evidence, reveal it to the
-        // players immediately (the server's own award is the trigger — no fuzzy
-        // name matching needed, unlike the legacy 關鍵地點 reveal above).
-        const evImage = ev.reveal_image?.trim();
-        const evText = ev.reveal_text?.trim();
-        if (evImage || evText) {
-          await admin.from("story_logs").insert({
-            room_id: roomId,
-            round_number: room.current_round,
-            entry_type: "location_media",
-            content: evText && evText.length > 0 ? evText : `🔍 你取得了「${ev.name}」。`,
-            media_url: evImage || null,
-          });
-        }
+        inventory = addEvidenceItem(inventory, ev.name, ev.id, room.current_round);
+        mapEvent(`📦 取得物品：${ev.name}`);
+        mapMedia(ev.reveal_image, ev.reveal_text, `🔍 你取得了「${ev.name}」。`);
         locationLedgerEntries.push({
           turn: room.current_round,
           type: "clue",
@@ -1060,58 +778,12 @@ export async function POST(request: Request) {
       }
     }
 
-    // 3. UNLOCKS — pure-code re-evaluation of every gated node. One merged
-    //    player-visible line; the GM ledger keeps per-node facts.
-    const changes = evaluateUnlocks(locationGraph, locState, room.current_round, objProgress);
-    if (changes.unlocked.length) {
-      locationProgress = true;
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `🗺 新地點解鎖：${changes.unlocked.map((n) => locationShortName(n.name)).join("、")}`,
-      });
-      for (const n of changes.unlocked) {
-        locationLedgerEntries.push({
-          turn: room.current_round,
-          type: "event",
-          character: resolvedActor?.name ?? "Unknown",
-          fact: `解鎖新地點「${locationShortName(n.name)}」`,
-        });
-      }
-    }
-
-    // 4. NPC ENCOUNTERS — one-shot triggers that fire when conditions are met.
-    //    Relative to the ACTING character; a placed NPC is moved to them.
-    const movesBefore = { ...locState.npc_moves };
-    locationFiredEncounters = evaluateEncounters(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster);
-    for (const enc of locationFiredEncounters) {
-      locationProgress = true;
-      const encNpcName = npcDisplayName(enc.npc, npcRoster);
-      const move = locState.npc_moves[npcStateKey(enc.npc, npcRoster)];
-      console.info(
-        `[npc:encounter] fired for ${encNpcName} on ${resolvedActor?.name ?? "party"}'s turn @ ${actorNode ?? "-"}` +
-        (move && move !== movesBefore[npcStateKey(enc.npc, npcRoster)]
-          ? ` — placed NPC moved to ${locationShortName(locationGraph.nodes.find((n) => n.id === move.at)?.name ?? move.at)}`
-          : " — no position change (already here, or unplaced follow-the-action NPC)")
-      );
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `⚡ NPC 事件觸發：${encNpcName}`,
-      });
-      locationLedgerEntries.push({
-        turn: room.current_round,
-        type: "event",
-        character: encNpcName,
-        fact: `觸發 NPC 事件（${enc.beat.slice(0, 60)}）`,
-      });
-    }
-
-    // 5. STUCK VALVE — count turns without progress; surface the location's
-    //    hint via the GM directive after 3 stalled turns.
+    refreshMap(room.current_round, objProgress, "action");
     locState.stuck_counter = locationProgress ? 0 : locState.stuck_counter + 1;
+    await admin.from("rooms").update({ location_state: locState,
+      ...(evidenceAwardedThisTurn.length ? { inventory } : {}),
+    }).eq("id", roomId).throwOnError();
+    await publishMapRows();
   }
 
   // === FIRST AID — heals a TARGET (any roster member, including self) ===
@@ -1134,12 +806,12 @@ export async function POST(request: Request) {
         const healAmount = rollFirstAidHeal(roll.outcome);
         const maxHp = Math.floor((targetChar.con + targetChar.siz) / 10);
         const newHp = Math.min(maxHp, targetChar.hp + healAmount);
-        await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id);
+        await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id).throwOnError();
         targetChar.hp = newHp;
 
         await admin.from("rooms").update({
           first_aid_log: { round: room.current_round, healed: [...healedThisScene, targetChar.name] },
-        }).eq("id", roomId);
+        }).eq("id", roomId).throwOnError();
 
         firstAidNote = `🩹 ${actingName2} 為 ${targetChar.name} 進行急救，恢復 ${healAmount} HP（${newHp}/${maxHp}）。`;
       }
@@ -1149,56 +821,20 @@ export async function POST(request: Request) {
         round_number: room.current_round,
         entry_type: "system",
         content: firstAidNote,
-      });
+      }).throwOnError();
     }
   }
 
-  // === SOCIAL DE-ESCALATION (pacify) ===
-  // A passed 說服 / 魅惑 / 心理學 against a currently-hostile, non-immune NPC calms
-  // it (stance → neutral) so it stops attacking. Resolved BEFORE the aggression
-  // pass so a talked-down NPC does not also swing this same turn.
-  const PACIFY_SKILLS = ["說服", "魅惑", "心理學"];
-  if (
-    resolvedActor &&
-    roll?.requires_check &&
-    (roll.outcome === "success" || roll.outcome === "critical_success") &&
-    PACIFY_SKILLS.includes(roll.stat_used ?? "")
-  ) {
-    // Candidates: tracked hostiles PLUS untracked roster NPCs whose effective
-    // stance is hostile — a disposition-hostile NPC that hasn't struck yet (no
-    // state entry) must still be talk-down-able, or a PASSED 說服 silently does
-    // nothing while the GM narrates success (state/narration divergence).
-    // Scene-filtered: you can only talk down what is present at your node.
-    const hostileRefSet = new Map<string, string>(); // canonical key → ref
-    for (const ref of [...Object.keys(npcStateNow), ...scenarioNpcs.map((n) => n.name)]) {
-      const key = npcStateKey(ref, npcRoster);
-      if (!hostileRefSet.has(key)) hostileRefSet.set(key, ref);
-    }
-    const hostileRefs = Array.from(hostileRefSet.values()).filter((k) => {
-      if (!npcPresentInScene(k)) return false;
-      const decl: any = resolveNpc(k, scenarioNpcs);
-      if (decl?.social_immune) return false; // mindless/immune: cannot be talked down
-      const st = npcStateEntry(k, npcRoster, npcStateNow);
-      return isNpcHostile(st, coerceDisposition(decl?.disposition)) && st?.alive !== false;
-    });
-    // Calm a hostile NPC named in the action (exact/fuzzy), else the sole one.
-    let calmRef: string | null =
-      hostileRefs.find((k) => actionText.includes(npcDisplayName(k, npcRoster))) ?? null;
-    if (!calmRef) {
-      const fuzzy = resolveFuzzyNpcTarget(actionText, hostileRefs.map((k) => npcDisplayName(k, npcRoster)));
-      if (fuzzy) calmRef = hostileRefs.find((k) => npcDisplayName(k, npcRoster) === fuzzy) ?? null;
-    }
-    if (!calmRef && hostileRefs.length === 1) calmRef = hostileRefs[0];
-    if (calmRef) {
-      const key = npcStateKey(calmRef, npcRoster);
-      const cur: any = npcStateNow[key] ?? npcStateEntry(calmRef, npcRoster, npcStateNow) ?? { hp: 10, max_hp: 10, alive: true };
-      npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
-      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
-      await admin.from("story_logs").insert({
-        room_id: roomId, round_number: room.current_round, entry_type: "system",
-        content: `🕊 ${npcDisplayName(calmRef, npcRoster)} 被安撫下來，不再敵對。`,
-      });
-    }
+  if (roll && addressed && canCalm(roll, social)) {
+    const key = addressed.key.slice(4);
+    const maxHp = resolveNpc(key, scenarioNpcs)?.hp ?? 10;
+    const cur = npcStateEntry(key, npcRoster, npcStateNow) ?? { hp: maxHp, max_hp: maxHp, alive: true };
+    npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
+    await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
+    authorizedCalm = addressed.key;
+    const fact = `${addressed.name} 被安撫下來，不再敵對。`;
+    await admin.from("story_logs").insert({ room_id: roomId, round_number: room.current_round, entry_type: "system", content: `🕊 ${fact}` }).throwOnError();
+    attackLedgerEntries.push({ turn: room.current_round, type: "event", character: addressed.name, fact });
   }
 
   // === NPC AGGRESSION (server-authoritative) ===
@@ -1207,7 +843,8 @@ export async function POST(request: Request) {
   // bonus, crit, fumble). The GM only narrates the outcomes computed here.
   const npcActionLines: string[] = [];
   const npcStruckThisTurn = new Set<string>(); // state keys — a victim's counter-attack shows here
-  if (resolvedActor) {
+  let attacksDone = 0;
+  async function resolveSceneAggression() {
     // Split-party: the narrated scene is the ACTOR's node. Placed NPCs count as
     // present only if placed THERE; tracked-but-unplaced NPCs keep the legacy
     // behavior (they follow the action). Placed hostiles elsewhere hold still —
@@ -1221,12 +858,10 @@ export async function POST(request: Request) {
     const trackedRefs = Object.keys(npcStateNow).filter(
       (k) => placedKeys.has(k) || !hasPlacementFor(k)
     );
-    const sceneRefs = Array.from(new Set([...placedNames, ...trackedRefs]));
+    const sceneRefs = Array.from(new Set([...placedNames, ...trackedRefs].map(ref => npcStateKey(ref, npcRoster))));
 
     const states: Record<string, any> = { ...npcStateNow };
-    let statesChanged = false;
-    const MAX_NPC_ATTACKS = 3; // bound a big mob scene in a single turn
-    let attacksDone = 0;
+    const MAX_NPC_ATTACKS = 3;
 
     for (const ref of sceneRefs) {
       if (attacksDone >= MAX_NPC_ATTACKS) break;
@@ -1265,7 +900,7 @@ export async function POST(request: Request) {
       let logLine: string;
       if (result.damage > 0) {
         const newHp = Math.max(0, target.hp - result.damage);
-        await admin.from("characters").update({ hp: newHp }).eq("id", target.id);
+        await admin.from("characters").update({ hp: newHp }).eq("id", target.id).throwOnError();
         target.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
         logLine = newHp > 0
           ? `💢 ${target.name} 被 ${npcName} 的${result.skill_label}攻擊命中（−${result.damage} HP，剩餘 ${newHp}）`
@@ -1292,20 +927,20 @@ export async function POST(request: Request) {
         states[key] = { ...curNpc, stance: "hostile", last_attack_round: room.current_round };
       }
 
-      statesChanged = true;
+
       attacksDone++;
       npcStruckThisTurn.add(key);
-      combatSettled.add(target.name);
+      combatSettled.add(`PC:${target.id}`);
+      if (result.fumble) combatSettled.add(`NPC:${key}`);
+      await admin.from("rooms").update({ npc_states: states }).eq("id", roomId).throwOnError();
       await admin.from("story_logs").insert({
         room_id: roomId, round_number: room.current_round, entry_type: "system", content: logLine,
-      });
+      }).throwOnError();
     }
 
-    if (statesChanged) {
-      npcStateNow = states;
-      await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
-    }
+    npcStateNow = states;
   }
+  await resolveSceneAggression();
 
   // Advance turn — skip characters who are dead (HP<=0 or SAN<=0). nextActor = now-active character.
   let { nextActor, nextPlayerId, nextRound } = pickNextTurn(
@@ -1321,8 +956,7 @@ export async function POST(request: Request) {
   await admin.from("rooms").update({
     current_choices: [],
     current_choices_for_player_id: null,
-    ...(locationGraph && locState ? { location_state: locState } : {}),
-  }).eq("id", roomId);
+  }).eq("id", roomId).throwOnError();
 
   // Fetch enough entries to cover several full rounds of narration. We fetch
   // more than we need so that after filtering to narrative-only entries we
@@ -1388,28 +1022,6 @@ export async function POST(request: Request) {
   const structuredNpcs: NpcEntry[] = Array.isArray(scenario?.npcs)
     ? scenario.npcs.filter((n: any) => n && typeof n === "object" && typeof n.name === "string" && typeof n.hp === "number") as NpcEntry[]
     : [];
-  // Social immunity check — runs after structuredNpcs is available.
-  // Detect if the resolved action was a social skill aimed at a social-immune NPC,
-  // and if so void any mechanical rewards + mark it for the GM directive.
-  {
-    const SOCIAL_SKILLS = new Set(["魅惑", "說服", "話術", "恐嚇", "心理學",
-      "charm", "persuade", "fast_talk", "intimidate", "psychology"]);
-    if (roll?.requires_check && roll.stat_used && SOCIAL_SKILLS.has(roll.stat_used)) {
-      const immuneNpc = structuredNpcs.find(
-        (n) => n.social_immune && n.name.trim().length > 0 && actionText.includes(n.name.trim())
-      );
-      if (immuneNpc) {
-        roll = {
-          ...roll,
-          hp_change: 0,
-          san_change: 0,
-          outcome: "failure",
-          consequence_summary: `${immuneNpc.name} 對社交技能免疫，此行動無效。`,
-          _socialImmuneTarget: immuneNpc.name,
-        } as typeof roll & { _socialImmuneTarget?: string };
-      }
-    }
-  }
 
   const gmContext: ScenarioGMContext | null = scenario ? {
     openingScene: scenario.opening_scene ?? null,
@@ -1457,6 +1069,8 @@ export async function POST(request: Request) {
     }
   }
   const updatedLedger = [...storyLedger, ...newLedgerEntries, ...attackLedgerEntries, ...locationLedgerEntries];
+  const earlyLocationCount = locationLedgerEntries.length;
+  const earlyCombatCount = attackLedgerEntries.length;
 
   // === OBJECTIVE STATUS (GM-only) ===
   // Tell the GM which objectives are already satisfied as of the start of this
@@ -1537,6 +1151,7 @@ export async function POST(request: Request) {
           objProgress,
           npcRoster,
           sceneCtx,
+          movement.kind === "unresolvedTravel",
         )
       : null;
 
@@ -1605,9 +1220,9 @@ export async function POST(request: Request) {
   let sceneReactionDirective: string | null = null;
   if (violence && resolvedActor) {
     const v = violence;
-    const victimKey = v.victimIsNpc ? npcStateKey(v.victim, npcRoster) : null;
+    const victimKey = v.victimIsNpc ? (targetNpcKey ?? mythosKey) : null;
     const victimFightsBack = v.victimIsNpc &&
-      fightsBack(coerceDisposition((resolveNpc(v.victim, scenarioNpcs) as any)?.disposition));
+      fightsBack(coerceDisposition((resolveNpc(victimKey!, scenarioNpcs) as any)?.disposition));
     const victimStruckBack = victimKey != null && npcStruckThisTurn.has(victimKey);
     const witnesses = Array.from(combatPlacedKeys)
       .filter((key) => key !== victimKey)
@@ -1623,8 +1238,8 @@ export async function POST(request: Request) {
       victimIsNpc: v.victimIsNpc,
       victimHurt: v.hurt,
       victimDown: v.victimIsNpc
-        ? npcStateEntry(v.victim, npcRoster, npcStateNow)?.alive === false
-        : (sortedByDex.find((c: any) => c.name === v.victim)?.hp ?? 1) <= 0,
+        ? npcStateEntry(victimKey!, npcRoster, npcStateNow)?.alive === false
+        : (targetChar?.hp ?? 1) <= 0,
       victimFightsBack,
       victimStruckBack,
       witnesses,
@@ -1650,9 +1265,12 @@ export async function POST(request: Request) {
     objectiveDirective,
     locationDirective,
     inventoryDirective: buildInventoryBlock(inventory),
-    npcActionDirective: npcActionLines.length
-      ? `NPC ACTIONS THIS TURN — MANDATORY NARRATION BEATS. The system already rolled these hostile-NPC attacks and ALREADY APPLIED THE HP LOSS; the players have seen the damage lines on screen. You MUST narrate every one of them as it happened. Omitting one produces a scene where a player silently loses HP for no reason they can read. Do NOT invent different outcomes, extra attacks, or attacks that were not listed:\n${npcActionLines.map((l) => `- ${l}`).join("\n")}`
-      : null,
+    npcActionDirective: [
+      ...(authorizedCalm ? [`SERVER CONFIRMED CALM: ${npcDisplayName(authorizedCalm.slice(4), npcRoster)} has ceased hostility. Narrate this outcome.`] : []),
+      ...(npcActionLines.length
+        ? [`NPC ACTIONS THIS TURN — MANDATORY NARRATION BEATS. The system already rolled these hostile-NPC attacks and ALREADY APPLIED THE HP LOSS; the players have seen the damage lines on screen. You MUST narrate every one of them as it happened. Omitting one produces a scene where a player silently loses HP for no reason they can read. Do NOT invent different outcomes, extra attacks, or attacks that were not listed:\n${npcActionLines.map((l) => `- ${l}`).join("\n")}`]
+        : []),
+    ].join("\n\n") || null,
     sceneReactionDirective,
     npcKnowledgeDirective,
     actorLastScene,
@@ -1704,9 +1322,7 @@ export async function POST(request: Request) {
                 targetDied: attack.target_died ?? false,
               }
             : null,
-          socialImmune: (roll as any)?._socialImmuneTarget
-            ? { targetName: (roll as any)._socialImmuneTarget as string }
-            : null,
+          socialImmune: immuneName ? { targetName: immuneName } : null,
         }
       : null,
   };
@@ -1730,10 +1346,10 @@ export async function POST(request: Request) {
     const npcsHere = evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, nextActorNode, npcRoster)
       .filter((ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false)
       .map((ref) => npcDisplayName(ref, npcRoster));
+    const nextLabel = (n: LocationNode) => locationLabel(n, locationGraph, locState, nextActorNode);
     const openExits = computeExits(locationGraph, locState, nextActorNode).open;
-    const exitsOpen = openExits.map((n) => locationShortName(n.name));
-    const exitsUnvisited = partitionExitsByNovelty(openExits, locState).fresh
-      .map((n) => locationShortName(n.name));
+    const exitsOpen = openExits.map(nextLabel);
+    const exitsUnvisited = partitionExitsByNovelty(openExits, locState).fresh.map(nextLabel);
     const nextFacts = updatedLedger
       .filter((e) => e.node === nextActorNode)
       .slice(-4)
@@ -1755,7 +1371,7 @@ export async function POST(request: Request) {
     }
     sceneChoicesPromise = generateSceneChoices({
       characterName: nextActor.name,
-      nodeName: locationShortName(nextNodeDef?.name ?? nextActorNode),
+      nodeName: nextNodeDef ? nextLabel(nextNodeDef) : nextActorNode,
       regionName: nextRegion?.name ?? null,
       nodeDesc: nextNodeDef?.desc ?? null,
       npcsHere,
@@ -1810,6 +1426,10 @@ export async function POST(request: Request) {
       send({ type: "delta", text: deltaText });
     });
 
+    // Consume only markers included in this successful scene narration.
+    if (locState?.pending_beats) locState.pending_beats = locState.pending_beats.filter(p => p.node !== actorNode);
+    const approvedDestination = proposedDestination(movement, gmResponse.move_to, locationGraph, locState, actorNode);
+
     // Enforce the suggested-action rules in CODE (strip character names, clamp
     // length, drop choices naming locked/hidden/unreachable places, backfill
     // zh-TW defaults). Choices are for the NEXT turn's position — if the GM
@@ -1821,10 +1441,7 @@ export async function POST(request: Request) {
       // scene when the next actor IS the actor (single-player rooms).
       let choicesNode: string | null = nextActorNode ?? actorNode;
       const nextIsActor = !nextActor || !resolvedActor || nextActor.id === resolvedActor.id;
-      if (nextIsActor && locationGraph && locState && typeof gmResponse.move_to === "string" && gmResponse.move_to.trim()) {
-        const dest = resolveMoveTarget(gmResponse.move_to, locationGraph, locState, actorNode);
-        if (dest) choicesNode = dest.id;
-      }
+      if (nextIsActor && approvedDestination) choicesNode = approvedDestination.id;
       // SPLIT-PARTY CHOICES — scene isolation. When the next actor stands in a
       // DIFFERENT location, their 3 choices come from the parallel micro-call
       // that ONLY ever saw their scene (sceneChoicesPromise) — the narrating GM
@@ -1938,151 +1555,40 @@ export async function POST(request: Request) {
       round_number: room.current_round,
       entry_type: "gm_response",
       content: gmResponse.narration,
-    });
+    }).throwOnError();
 
-    // === GM-DRIVEN MOVE (fallback) ===
-    // The deterministic travel matcher handles clear phrasings before the GM
-    // call; for everything else ("回去那裡", partials, typos) the GM — which
-    // actually understands the sentence — declares move_to and the SERVER
-    // validates it: only unlocked, non-current nodes are ever accepted, so the
-    // GM can express intent but can never open a locked/hidden place.
-    if (
-      locationGraph && locState &&
-      travelDirective?.kind !== "arrived" &&
-      typeof gmResponse.move_to === "string" && gmResponse.move_to.trim()
-    ) {
-      const dest = resolveMoveTarget(gmResponse.move_to, locationGraph, locState, actorNode);
-      if (dest) {
-        // Moves ONLY the acting character (mirrors legacy current inside).
-        const moved = resolvedActor
-          ? applyActorMove(locationGraph, locState, resolvedActor.id, dest.id, room.current_round)
-          : (() => {
-              const fv = !locState!.visited.includes(dest.id);
-              locState!.current = dest.id;
-              if (fv) {
-                locState!.visited.push(dest.id);
-                locState!.entered_round[dest.id] = room.current_round;
-                return { firstVisit: true, discovered: applyDiscovers(locationGraph!, locState!, dest.id) };
-              }
-              return { firstVisit: false, discovered: [] };
-            })();
-        actorNode = dest.id;
-        const firstVisit = moved.firstVisit;
-        if (firstVisit) {
-          // Discovered-but-locked places surface silently on the map panel.
-          const nodeImage = dest.node_image?.trim();
-          const nodeText = dest.node_text?.trim();
-          if (nodeImage || nodeText) {
-            await admin.from("story_logs").insert({
-              room_id: roomId,
-              round_number: room.current_round,
-              entry_type: "location_media",
-              content: nodeText && nodeText.length > 0
-                ? nodeText
-                : `📍 你抵達了「${locationShortName(dest.name)}」。`,
-              media_url: nodeImage || null,
-            });
-          }
-        }
-        await admin.from("story_logs").insert({
-          room_id: roomId,
-          round_number: room.current_round,
-          entry_type: "system",
-          content: `📍 ${resolvedActor?.name ?? "隊伍"} 前往：${locationShortName(dest.name)}`,
-        });
-        await admin.from("rooms").update({ location_state: locState }).eq("id", roomId);
-      }
+    if (approvedDestination && locState) {
+      enterActor(approvedDestination, true);
+      refreshMap(room.current_round, objProgress, "late");
+      await admin.from("rooms").update({ location_state: locState }).eq("id", roomId).throwOnError();
+      await publishMapRows();
+      await resolveSceneAggression();
     }
-
-    // === GM-DRIVEN PACIFY ===
-    // When the GM's narration genuinely reconciled with a hostile NPC, it names
-    // that NPC in npc_calmed; the server clears its hostility (stance → neutral)
-    // so it stops attacking from next round. Validated: only known, currently-
-    // hostile NPCs are calmed — the GM cannot flip a peaceful NPC or invent one.
-    const calmedRaw = gmResponse.npc_calmed;
-    const calmedNames = Array.isArray(calmedRaw) ? calmedRaw : (typeof calmedRaw === "string" ? [calmedRaw] : []);
-    if (calmedNames.length) {
-      let calmStates = { ...npcStateNow };
-      let calmChanged = false;
-      for (const raw of calmedNames) {
-        const name = typeof raw === "string" ? raw.trim() : "";
-        if (!name) continue;
-        const ref = npcRoster.find((n) => name.includes(n.name) || n.name.includes(name))?.name
-          ?? Object.keys(calmStates).find((k) => name.includes(npcDisplayName(k, npcRoster)));
-        if (!ref) continue;
-        const key = npcStateKey(ref, npcRoster);
-        const decl: any = resolveNpc(ref, scenarioNpcs);
-        // Untracked disposition-hostile NPCs (no state entry yet) must be
-        // calmable too — seed a state row from the declared sheet.
-        const cur: any = calmStates[key] ?? npcStateEntry(ref, npcRoster, calmStates) ?? (() => {
-          const maxHp = decl && typeof decl.hp === "number" ? decl.hp : 10;
-          return { hp: maxHp, max_hp: maxHp, alive: true };
-        })();
-        if (cur && isNpcHostile(cur, coerceDisposition(decl?.disposition))) {
-          calmStates[key] = { ...cur, stance: "neutral" };
-          calmChanged = true;
-          await admin.from("story_logs").insert({
-            room_id: roomId, round_number: room.current_round, entry_type: "system",
-            content: `🕊 ${npcDisplayName(ref, npcRoster)} 與隊伍化解了敵意，不再攻擊。`,
-          });
-        }
-      }
-      if (calmChanged) {
-        npcStateNow = calmStates;
-        await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId);
-      }
-    }
-
-    // === GM-FLAGGED INJURY — server rolls & applies the actual damage ===
-    // The GM only classifies WHO got hurt and HOW BADLY; the dice math and HP
-    // writes are entirely server-side, preserving tamper-resistance.
+    const finalKnown = sceneIdentities(true);
+    if (gmResponse.npc_calmed && !corroboratesCalm(gmResponse.npc_calmed, authorizedCalm, finalKnown))
+      console.info("[npc:calm] ignored unconfirmed proposal");
     const injuryLedgerEntries: LedgerEntry[] = [];
-    let injury = gmResponse.injury;
-    // One NPC, one HP pool: map the GM's name for an injured NPC onto the NPC
-    // the room already knows (「婆婆」 → 陳婆婆) BEFORE anything keys state by
-    // it — state is keyed by exact name, so a variant opened a second pool.
-    if (injury?.target && injury.is_npc) {
-      const knownNpcNames = Array.from(new Set([
-        ...npcRoster.map((n) => n.name),
-        ...Object.keys(npcStateNow).map((k) => npcDisplayName(k, npcRoster)),
-      ]));
-      const match = matchInjuredNpc(injury.target, knownNpcNames);
-      if (match.kind === "known" && match.name !== injury.target) {
-        console.info(`[injury] room=${roomId} round=${room.current_round} mapped GM NPC name "${injury.target}" → ${match.name}`);
-        injury = { ...injury, target: match.name };
-      } else if (match.kind === "ambiguous") {
-        console.warn(
-          `[injury] room=${roomId} round=${room.current_round} dropped GM-flagged injury on "${injury.target}" (${injury.severity}): ` +
-          `resembles a known NPC but matches none uniquely (known: ${JSON.stringify(knownNpcNames)}) — not opening a second HP pool`
-        );
-        injury = undefined;
-      } else if (match.kind === "new") {
-        console.info(`[injury] room=${roomId} round=${room.current_round} "${injury.target}" matches no known NPC — tracking it as a new GM-introduced NPC`);
-      }
-    }
-    if (injury?.target && combatSettled.has(injury.is_npc ? npcStateKey(injury.target, npcRoster) : injury.target)) {
-      console.info(`[injury] room=${roomId} round=${room.current_round} dropped GM-flagged injury on ${injury.target} (${injury.severity}): combat already settled their HP this turn`);
-      injury = undefined;
-    }
-    if (injury && injury.target && injury.severity) {
-      const validSeverities: InjurySeverity[] = ["minor", "moderate", "serious", "severe"];
-      const severity = validSeverities.includes(injury.severity) ? injury.severity : "minor";
+    const permitted = validateInjuryProposal(gmResponse.injury, injuryPermit, actorNode, finalKnown, combatSettled);
+    if (permitted && gmResponse.injury) {
+      injuryPermit = permitted.permit;
+      combatSettled.add(permitted.target);
+      const injury = gmResponse.injury;
+      const severity = permitted.severity;
       const dmg = rollInjuryDamage(severity);
 
-      if (injury.is_npc) {
+      if (permitted.target.startsWith("NPC:")) {
         const npcStates = { ...npcStateNow };
-        const stateKey = npcStateKey(injury.target, npcRoster);
-        let npc = npcStateEntry(injury.target, npcRoster, npcStates);
+        const stateKey = permitted.target.slice(4);
+        let npc = npcStateEntry(stateKey, npcRoster, npcStates);
         if (!npc) {
-          const declaredNpc = resolveNpc(injury.target, structuredNpcs);
-          const maxHp = declaredNpc ? declaredNpc.hp : Math.max(1, Math.min(30, Math.floor(injury.npc_max_hp ?? 10)));
+          const maxHp = resolveNpc(stateKey, scenarioNpcs)?.hp ?? 10;
           npc = { hp: maxHp, max_hp: maxHp, alive: true };
         }
         if (npc.alive) {
           npc = { ...npc, hp: Math.max(0, npc.hp - dmg.amount) };
           if (npc.hp <= 0) npc.alive = false;
           npcStates[stateKey] = npc;
-          await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId);
+          await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
           npcStateNow = npcStates; // keep in-memory state current for endings eval
 
           await admin.from("story_logs").insert({
@@ -2092,17 +1598,17 @@ export async function POST(request: Request) {
             content: npc.alive
               ? `💢 ${injury.target} 受到${dmg.label}傷害（−${dmg.amount} HP，${npcWound(npc.hp, npc.max_hp)}）`
               : `☠ ${injury.target} 傷重不治，已死亡。`,
-          });
+          }).throwOnError();
           injuryLedgerEntries.push({
             turn: turnLabel, type: npc.alive ? "event" : "death", character: injury.target,
             fact: npc.alive ? `受到攻擊（${dmg.label}，${injury.reason ?? ""}）` : `傷重死亡（${injury.reason ?? ""}）`,
           });
         }
       } else {
-        const targetChar = sortedByDex.find((c: any) => c.name === injury.target);
+        const targetChar = sortedByDex.find(c => c.id === permitted.target.slice(3));
         if (targetChar && targetChar.hp > 0) {
           const newHp = Math.max(0, targetChar.hp - dmg.amount);
-          await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id);
+          await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id).throwOnError();
           targetChar.hp = newHp; // keep in sync for the all-dead check below
 
           await admin.from("story_logs").insert({
@@ -2112,7 +1618,7 @@ export async function POST(request: Request) {
             content: newHp > 0
               ? `💢 ${injury.target} 受到${dmg.label}傷害（−${dmg.amount} HP，剩餘 ${newHp}）`
               : `☠ ${injury.target} 傷重倒下。`,
-          });
+          }).throwOnError();
           injuryLedgerEntries.push({
             turn: turnLabel, type: newHp <= 0 ? "death" : "event", character: injury.target,
             fact: newHp <= 0 ? `傷重倒下陣亡（${injury.reason ?? ""}）` : `受到攻擊（${dmg.label}，${injury.reason ?? ""}），HP −${dmg.amount}`,
@@ -2164,35 +1670,36 @@ export async function POST(request: Request) {
         if (!e.node) e.node = actorNode;
       }
     }
-    const finalLedger = [...updatedLedger, ...injuryLedgerEntries, ...aiMemoryEntries];
+    const lateCombat = attackLedgerEntries.slice(earlyCombatCount).map(e => ({ ...e, node: actorNode ?? undefined }));
+    const finalLedger = [...updatedLedger, ...locationLedgerEntries.slice(earlyLocationCount), ...lateCombat, ...injuryLedgerEntries, ...aiMemoryEntries];
+    const recordedLocationCount = locationLedgerEntries.length;
 
     // === INVENTORY UPDATE (party-wide soft layer) ===
     // 1) Bridge any 證物 awarded this turn into the bag (carries evidence_id).
     // 2) Apply the GM's narrated acquire/consume events. Context-only — this
     //    never gates progression, so a stray item is harmless.
-    for (const ev of evidenceAwardedThisTurn) {
-      inventory = addEvidenceItem(inventory, ev.name, ev.id, room.current_round);
-    }
     const gmItems = gmResponse.items ?? null;
-    const acquired = Array.isArray(gmItems?.acquired)
-      ? gmItems!.acquired.filter((a) => a && typeof a.name === "string" && a.name.trim()).slice(0, 5)
+    const evidenceNames = new Set(locationGraph?.nodes.flatMap(n => n.evidence.map(e => e.name.normalize("NFKC").trim().toLowerCase())));
+    const deniedSearch = movement.kind === "declined" || movement.kind === "leaveMap";
+    const acquired = !deniedSearch && Array.isArray(gmItems?.acquired)
+      ? gmItems.acquired.filter(a => !evidenceNames.has(a.name.normalize("NFKC").trim().toLowerCase())).slice(0, 5)
       : [];
     const consumed = Array.isArray(gmItems?.consumed)
       ? gmItems!.consumed.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 5)
       : [];
     const invResult = applyItemEvents(inventory, acquired, consumed, room.current_round);
     const inventoryChanged =
-      evidenceAwardedThisTurn.length > 0 || invResult.added.length > 0 || invResult.removed.length > 0;
+      invResult.added.length > 0 || invResult.removed.length > 0;
     inventory = invResult.next;
     if (inventoryChanged) {
-      await admin.from("rooms").update({ inventory }).eq("id", roomId);
+      await admin.from("rooms").update({ inventory }).eq("id", roomId).throwOnError();
       for (const it of invResult.added) {
         await admin.from("story_logs").insert({
           room_id: roomId,
           round_number: room.current_round,
           entry_type: "system",
           content: `📦 取得物品：${it.name}`,
-        });
+        }).throwOnError();
       }
       for (const name of invResult.removed) {
         await admin.from("story_logs").insert({
@@ -2200,7 +1707,7 @@ export async function POST(request: Request) {
           round_number: room.current_round,
           entry_type: "system",
           content: `📦 用掉物品：${name}`,
-        });
+        }).throwOnError();
       }
     }
 
@@ -2212,7 +1719,6 @@ export async function POST(request: Request) {
     // cache-miss cost — an unbounded ledger is re-sent uncached every single turn.
     const LEDGER_STORE_LIMIT = 50;
     let finalSummary = storySummary;
-    let ledgerToStore = finalLedger;
     if (nextRound !== room.current_round) {
       finalSummary = await raceWithTimeout<string | null>(
         refreshStorySummary(
@@ -2229,15 +1735,8 @@ export async function POST(request: Request) {
         storySummary,
         `refreshStorySummary(room=${roomId})`,
       );
-      ledgerToStore = finalLedger.slice(-LEDGER_STORE_LIMIT);
     }
 
-    // Persist updated ledger and (if refreshed) summary.
-    const memoryUpdate: Record<string, any> = { story_ledger: ledgerToStore };
-    if (finalSummary !== storySummary) memoryUpdate.story_summary = finalSummary;
-    if (Object.keys(memoryUpdate).length > 0) {
-      await admin.from("rooms").update(memoryUpdate).eq("id", roomId);
-    }
 
     // === ENDING DETECTION ===
     // Check 1: all party members dead → forced failure ending (pure code).
@@ -2286,7 +1785,7 @@ export async function POST(request: Request) {
             ? resolvedObjectiveDefs
             : await decomposeObjectives(scenario.ending_conditions, scenario?.language ?? null);
         if (sharedObjectives.length > 0) {
-          await admin.from("rooms").update({ objectives: sharedObjectives }).eq("id", roomId);
+          await admin.from("rooms").update({ objectives: sharedObjectives }).eq("id", roomId).throwOnError();
         }
       }
 
@@ -2359,7 +1858,7 @@ export async function POST(request: Request) {
                 ? `[objectives:merge] merge_objective_progress RPC not found (run supabase/migrations/add_objective_progress_merge.sql manually) — falling back to whole-column update: ${mergeErr.message}`
                 : `[objectives:merge] merge_objective_progress RPC failed (code=${mergeErr.code ?? "unknown"}) — falling back to whole-column update: ${mergeErr.message}`
             );
-            await admin.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+            await admin.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId).throwOnError();
           } else if (mergedProgress && typeof mergedProgress === "object" && !Array.isArray(mergedProgress)) {
             sharedProgress = mergedProgress as ObjectiveProgress;
           } else {
@@ -2367,7 +1866,7 @@ export async function POST(request: Request) {
               `[objectives:merge] merge_objective_progress returned unexpected value for room=${roomId} — falling back to whole-column update:`,
               mergedProgress
             );
-            await admin.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId);
+            await admin.from("rooms").update({ objective_progress: sharedProgress }).eq("id", roomId).throwOnError();
           }
         }
 
@@ -2436,6 +1935,9 @@ export async function POST(request: Request) {
     // creator defines no victory ending, we synthesise a default one from the
     // required objectives ("all key objectives done → victory") so the story can
     // still reach a satisfying close. Creator endings always win over it.
+    refreshMap(room.current_round, sharedProgress, "late");
+    finalLedger.push(...locationLedgerEntries.slice(recordedLocationCount));
+
     if (!ending.triggered && !allDead) {
       const hasCreatorVictory = scenarioEndings.some(
         (e) => e.type === "victory" && e.condition.length > 0
@@ -2515,17 +2017,21 @@ export async function POST(request: Request) {
       };
     }
 
-    if (ending.triggered) {
-      // Log the ending as a system entry visible in the story
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `⚑ THE END — ${ending.title ?? "Adventure Complete"}`,
-      });
+    const preWrapRows = mapRows.splice(0);
+    const beforeWrapFacts = locationLedgerEntries.length;
+    if (!ending.triggered && nextRound !== room.current_round) refreshMap(nextRound, sharedProgress, "wrap");
+    finalLedger.push(...locationLedgerEntries.slice(beforeWrapFacts));
+    const ledgerToStore = nextRound !== room.current_round ? finalLedger.slice(-LEDGER_STORE_LIMIT) : finalLedger;
+    const finalState = {
+      story_ledger: ledgerToStore,
+      ...(finalSummary !== storySummary ? { story_summary: finalSummary } : {}),
+      ...(locState ? { location_state: locState } : {}),
+    };
 
+    if (ending.triggered) {
       // Mark room as completed with ending metadata and release turn ownership + lock
-      const { error: endUpdateErr } = await admin.from("rooms").update({
+      const complete = admin.from("rooms").update({
+        ...finalState,
         status: "completed",
         ending_type: ending.type,
         ending_title: ending.title,
@@ -2534,12 +2040,17 @@ export async function POST(request: Request) {
         current_choices: [],
         current_choices_for_player_id: null,
         ...(turnLockAcquired ? { turn_lock_until: null } : {}),
-      }).eq("id", roomId);
+      }).eq("id", roomId).eq("current_round", room.current_round).eq("current_turn_player_id", user.id);
+      if (turnLockAcquired) complete.eq("turn_lock_until", leaseIso);
+      const { error: endUpdateErr } = await complete.select("id").single();
       if (endUpdateErr) {
-        console.error(`[gm/respond] failed to persist completed ending for room=${roomId}:`, endUpdateErr);
-      } else {
-        turnLockAcquired = false;
+        throw endUpdateErr;
       }
+      turnLockAcquired = false;
+      if (preWrapRows.length) await admin.from("story_logs").insert(preWrapRows).throwOnError();
+      await publishMapRows();
+      await admin.from("story_logs").insert({ room_id: roomId, round_number: room.current_round, entry_type: "system",
+        content: `⚑ 冒險結束 — ${ending.title ?? "冒險完結"}` }).throwOnError();
 
       send({
         type: "done",
@@ -2557,27 +2068,27 @@ export async function POST(request: Request) {
 
     // No ending triggered — log round transition (if wrapped) and perform one
     // atomic turn handoff + lock release after all mutations have settled.
-    if (nextRound !== room.current_round) {
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: nextRound,
-        entry_type: "system",
-        content: `── 第 ${nextRound} 回合 ──`,
-      });
-    }
 
-    const { error: handoffErr } = await admin.from("rooms").update({
+    const handoff = admin.from("rooms").update({
+      ...finalState,
       current_turn_player_id: nextPlayerId,
       current_round: nextRound,
       current_choices: gmResponse.choices,
       current_choices_for_player_id: nextPlayerId,
       ...(turnLockAcquired ? { turn_lock_until: null } : {}),
-    }).eq("id", roomId);
+    }).eq("id", roomId).eq("current_round", room.current_round).eq("current_turn_player_id", user.id);
+    if (turnLockAcquired) handoff.eq("turn_lock_until", leaseIso);
+    const { error: handoffErr } = await handoff.select("id").single();
     if (handoffErr) {
-      console.error(`[gm/respond] failed to hand off turn for room=${roomId}:`, handoffErr);
-    } else {
-      turnLockAcquired = false;
+      throw handoffErr;
     }
+    turnLockAcquired = false;
+    if (preWrapRows.length) await admin.from("story_logs").insert(preWrapRows).throwOnError();
+    if (nextRound !== room.current_round) {
+      await admin.from("story_logs").insert({ room_id: roomId, round_number: nextRound, entry_type: "system",
+        content: `── 第 ${nextRound} 回合 ──` }).throwOnError();
+    }
+    await publishMapRows();
 
     send({
       type: "done",
@@ -2589,22 +2100,8 @@ export async function POST(request: Request) {
     controller.close();
   } catch (err: any) {
     console.error(`[gm/respond] turn stream failed for room=${roomId}:`, err);
-    if (turnLockAcquired) {
-      try {
-        const { error: unlockErr } = await admin
-          .from("rooms")
-          .update({ turn_lock_until: null })
-          .eq("id", roomId);
-        if (unlockErr) {
-          console.error(`[turn:lock] failed to release turn lock in catch for room=${roomId}:`, unlockErr);
-        } else {
-          turnLockAcquired = false;
-        }
-      } catch (unlockCatchErr) {
-        console.error(`[turn:lock] unexpected error releasing turn lock in catch for room=${roomId}:`, unlockCatchErr);
-      }
-    }
-    send({ type: "error", error: err?.message ?? "Unknown error" });
+    await releaseLease();
+    send({ type: "error", error: "回合結算失敗，請重新整理房間。" });
     controller.close();
   }
     },
