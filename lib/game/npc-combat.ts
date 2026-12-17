@@ -25,6 +25,8 @@ export interface NpcRuntimeState {
   hostile?: boolean;
   /** Round of this NPC's most recent attack — throttles to one per round. */
   last_attack_round?: number;
+  /** Place-node id where an unplaced hostile NPC is anchored on a map. */
+  at_node?: string;
 }
 
 /** Does this NPC turn on whoever attacks it? The editor promises

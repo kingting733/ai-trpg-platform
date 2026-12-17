@@ -7,7 +7,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
   resolveAttack, dodgeValueOf, NPC_DEFAULT_DODGE, AttackResult,
-  parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey,
+  parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey, type TargetResult,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
@@ -36,7 +36,8 @@ import {
   computeExits,
   eligibleCombatTargets,
   type SceneContext,
-  evaluateNpcPlacements,
+  resolveNpcPresence,
+  npcsPresentAt,
   evalUnlockConditions,
   buildLocationBlock,
   type TravelDirective,
@@ -45,7 +46,8 @@ import {
 import { type NpcRef, resolveNpc, npcStateKey, npcStateEntry, npcDisplayName } from "@/lib/game/npc";
 import { mythosSpellByKey, resolveMythosCast, rollShrivellingDamage, detectMythosCastIntent, MYTHOS_MP_COST } from "@/lib/game/mythos";
 import { npcAsAttacker, npcAttackType, coerceDisposition, isNpcHostile, fightsBack,
-  resolveSocialAddressee, applyInfluenceImmunity, canCalm, corroboratesCalm, validateInjuryProposal, type InjuryPermit } from "@/lib/game/npc-combat";
+  resolveSocialAddressee, applyInfluenceImmunity, canCalm, corroboratesCalm, validateInjuryProposal,
+  type InjuryPermit, type NpcRuntimeState } from "@/lib/game/npc-combat";
 import {
   coerceInventory,
   applyItemEvents,
@@ -232,7 +234,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     ? (room as any).scenarios.npcs.filter((n: any) => n && typeof n === "object" && typeof n.name === "string")
     : [];
   const npcRoster: NpcRef[] = scenarioNpcs.map((n) => ({ id: n.id, name: n.name }));
-  let npcStateNow: Record<string, { hp: number; max_hp: number; alive: boolean; stance?: "hostile" | "neutral" | "friendly"; hostile?: boolean; last_attack_round?: number }> =
+  let npcStateNow: Record<string, NpcRuntimeState> =
     (room.npc_states && typeof room.npc_states === "object") ? room.npc_states : {};
 
   let roll = null as ReturnType<typeof resolveAction> | null;
@@ -277,30 +279,55 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const pureWalk = movement.kind === "walk" && movement.pure;
   const mythosSpell = selectedSpell ?? (!forcedSkill && movement.kind === "local"
     ? mythosSpellByKey(detectMythosCastIntent(actionText, resolvedActor.mythos_skills)) : null);
-  function placementsHere() {
-    return new Set(locationGraph && locState
-      ? evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster)
-        .map(ref => npcStateKey(ref, npcRoster)) : []);
+  const hasPlacementFor = (key: string): boolean =>
+    !!locationGraph?.npc_placements.some((p) => npcStateKey(p.npc, npcRoster) === key);
+  function withNpcAnchor(key: string, entry: NpcRuntimeState, node: string | null = actorNode): NpcRuntimeState {
+    if (!locationGraph || !locState || !node || locState.status[node] !== "unlocked" || hasPlacementFor(key)) return entry;
+    return entry.at_node === node ? entry : { ...entry, at_node: node };
   }
-  const combatPlacedKeys = placementsHere();
+  function putNpcState(states: Record<string, NpcRuntimeState>, key: string, entry: NpcRuntimeState) {
+    const decl = resolveNpc(key, npcRoster);
+    if (decl?.id && decl.id === key && decl.name !== key) delete states[decl.name];
+    states[key] = entry;
+  }
+  function presentHere() {
+    return new Set(locationGraph && locState
+      ? npcsPresentAt(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster, npcStateNow) : []);
+  }
+  const combatPlacedKeys = presentHere();
   function sceneIdentities(includeSelf = false): TargetIdentity[] {
     const pcs: TargetIdentity[] = sortedByDex.map(c => ({
       key: `PC:${c.id}`, name: c.name,
       eligible: (includeSelf || c.id !== resolvedActor.id) && c.hp > 0 && c.san > 0 &&
         (!locationGraph || !locState || positionOf(locState, c.id, locationGraph) === actorNode),
     }));
-    const here = placementsHere();
     const keys = new Set([...npcRoster.map(n => n.id ?? n.name), ...Object.keys(npcStateNow).map(ref => npcStateKey(ref, npcRoster))]);
     for (const key of Array.from(keys)) {
       const decl = resolveNpc(key, scenarioNpcs) as NpcEntry | undefined;
       const st = npcStateEntry(key, npcRoster, npcStateNow);
-      const placed = locationGraph?.npc_placements.some(p => npcStateKey(p.npc, npcRoster) === key);
+      const alive = st?.alive !== false && (st?.hp ?? decl?.hp ?? 1) > 0;
+      const presence = locationGraph && locState
+        ? resolveNpcPresence(locationGraph, locState, room.current_round, objProgress, key, npcRoster, npcStateNow)
+        : null;
+      const reachable = !presence || presence.kind === "unanchored" || (presence.kind === "at" && presence.node === actorNode);
       const display = decl?.name ?? key;
       pcs.push({ key: `NPC:${key}`, name: display, aliases: display !== key ? [key] : undefined,
-        eligible: (!placed || here.has(key)) && st?.alive !== false && (st?.hp ?? decl?.hp ?? 1) > 0,
+        eligible: alive && reachable,
         hostile: isNpcHostile(st, coerceDisposition(decl?.disposition)), social_immune: decl?.social_immune });
     }
     return pcs;
+  }
+  function anchoredElsewhereRefusal(res: TargetResult, actionZh: string): string | null {
+    if (!locationGraph || !locState || res.kind !== "decline" || !res.target?.key.startsWith("NPC:")) return null;
+    const key = res.target.key.slice(4);
+    if (hasPlacementFor(key)) return null;
+    const st = npcStateEntry(key, npcRoster, npcStateNow);
+    const alive = st?.alive !== false && (st?.hp ?? resolveNpc(key, scenarioNpcs)?.hp ?? 1) > 0;
+    if (!alive) return null;
+    const presence = resolveNpcPresence(locationGraph, locState, room.current_round, objProgress, key, npcRoster, npcStateNow);
+    return presence.kind === "at" && presence.node !== actorNode
+      ? `「${res.target.name}」不在這裡，無法${actionZh}。`
+      : null;
   }
   const known = sceneIdentities();
   const social = resolveSocialAddressee(actionText, known);
@@ -311,7 +338,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const attackTarget = attackIntent ? resolveActionTarget(attackIntent, known) : null;
   if (attackTarget?.kind === "ambiguous" || attackTarget?.kind === "decline") {
     console.info(`[target:refuse] room=${roomId} kind=attack result=${attackTarget.kind} named=${attackTarget.kind === "decline" ? (attackTarget.target?.key ?? "-") : "-"} actor=${resolvedActor.name} node=${actorNode ?? "-"}`);
-    return refuse("無法確認攻擊對象，請指明在場的目標。");
+    return refuse(anchoredElsewhereRefusal(attackTarget, "攻擊") ?? "無法確認攻擊對象，請指明在場的目標。");
   }
   const target = attackTarget?.kind === "exact" || attackTarget?.kind === "uniqueHostileFallback" ? attackTarget.target : null;
   const attackType = attackIntent?.type;
@@ -333,7 +360,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const result = resolveActionTarget(spellTargetObject(actionText, mythosSpell.zh), eligible, "spell");
       if (result.kind !== "exact" && result.kind !== "uniqueHostileFallback") {
         console.info(`[target:refuse] room=${roomId} kind=spell spell=${mythosSpell.key} result=${result.kind} named=${result.kind === "decline" ? (result.target?.key ?? "-") : "-"} actor=${resolvedActor.name} node=${actorNode ?? "-"}`);
-        return refuse(`「${mythosSpell.zh}」需要指明一個可施術的在場目標。`);
+        return refuse(anchoredElsewhereRefusal(result, `施展「${mythosSpell.zh}」`) ?? `「${mythosSpell.zh}」需要指明一個可施術的在場目標。`);
       }
       mythosTargetName = result.target.name;
       mythosKey = result.target.key.slice(4);
@@ -435,7 +462,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         }
         npc = { ...npc, hp: Math.max(0, npc.hp - attack.damage) };
         if (npc.hp <= 0) npc.alive = false;
-        npcStates[stateKey] = npc;
+        putNpcState(npcStates, stateKey, npc);
         await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
         npcStateNow = npcStates; // keep in-memory state current for endings eval
         attack.target_hp_after = npc.hp;
@@ -500,15 +527,14 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     if (isNpc && fightsBack(coerceDisposition((resolveNpc(targetNpcKey!, scenarioNpcs) as any)?.disposition))) {
       const states = { ...npcStateNow };
       const key = targetNpcKey!;
-      const existing: any = states[key] ?? npcStateEntry(key, npcRoster, states);
+      const existing = states[key] ?? npcStateEntry(key, npcRoster, states);
       if (!existing || existing.alive !== false) {
-        if (existing) {
-          states[key] = { ...existing, stance: "hostile" };
-        } else {
-          const declared = resolveNpc(targetNpcKey!, scenarioNpcs);
-          const maxHp = declared && typeof declared.hp === "number" ? declared.hp : 10;
-          states[key] = { hp: maxHp, max_hp: maxHp, alive: true, stance: "hostile" };
-        }
+        const declared = resolveNpc(targetNpcKey!, scenarioNpcs);
+        const maxHp = declared && typeof declared.hp === "number" ? declared.hp : 10;
+        const next: NpcRuntimeState = existing
+          ? { ...existing, stance: "hostile" }
+          : { hp: maxHp, max_hp: maxHp, alive: true, stance: "hostile" };
+        putNpcState(states, key, withNpcAnchor(key, next));
         npcStateNow = states;
         await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
       }
@@ -580,9 +606,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       // Surviving victims of forbidden magic turn hostile (same as being
       // attacked) — unless friendly, who never fight back.
       if (npc.alive && fightsBack(coerceDisposition((resolveNpc(stateKey, scenarioNpcs) as any)?.disposition))) {
-        (npc as any).stance = "hostile";
+        npc = withNpcAnchor(stateKey, { ...npc, stance: "hostile" });
       }
-      npcStates[stateKey] = npc;
+      putNpcState(npcStates, stateKey, npc);
       await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
       npcStateNow = npcStates;
       violence = { victim: mythosTargetName, victimIsNpc: true, hurt: true };
@@ -598,12 +624,15 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       });
       mythosDirective = `MYTHOS SPELL (authoritative): ${resolvedActor.name} 成功施展禁咒「${mythosSpell.zh}」，${mythosTargetName} 受到 ${damage} 點傷害${npc.alive ? "" : "並已死亡"}. Narrate unnatural, withering harm — flesh desiccating, warmth draining. The mechanical outcome above is final.`;
     } else if (succeeded && mythosSpell.effect === "calm" && mythosTargetName) {
-      // Elder Sign — repels even the social_immune; stance → neutral.
+      // Elder Sign — repels even the social_immune; stance → neutral, clear at_node.
       const key = mythosKey!;
       const maxHp = resolveNpc(key, scenarioNpcs)?.hp ?? 10;
       const cur = npcStateEntry(key, npcRoster, npcStateNow) ?? { hp: maxHp, max_hp: maxHp, alive: true };
       authorizedCalm = `NPC:${key}`;
-      npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
+      const { at_node: _drop, ...rest } = cur;
+      const states = { ...npcStateNow };
+      putNpcState(states, key, { ...rest, stance: "neutral" });
+      npcStateNow = states;
       await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
       attackSystemLog = `🜏 ${resolvedActor.name} 舉起「${mythosSpell.zh}」，${mythosTargetName} 退避了，不再敵對。`;
       attackLedgerEntries.push({
@@ -714,17 +743,29 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       turn: round, type: "event", character: resolvedActor.name, fact: `解鎖新地點「${label(node)}」`,
     });
   }
-  function refreshMap(round: number, progress: ObjectiveProgress, phase: "action" | "late" | "wrap") {
-    if (!locationGraph || !locState) return;
+  function refreshMap(round: number, progress: ObjectiveProgress, phase: "action" | "late" | "wrap"): boolean {
+    if (!locationGraph || !locState) return false;
     const { unlocked, encounters } = refreshLocationProgress(locationGraph, locState, round, progress, actorNode, npcRoster, phase);
     recordUnlocks(unlocked, round);
     if (phase === "action") locationFiredEncounters = encounters;
+    let movedNpcStates = false;
     for (const enc of encounters) {
       locationProgress = true;
       const name = npcDisplayName(enc.npc, npcRoster);
       mapEvent(`⚡ NPC 事件觸發：${name}`, round);
       locationLedgerEntries.push({ turn: round, type: "event", character: name, fact: "發生了一次接觸。", node: actorNode ?? undefined });
+      const npcKey = npcStateKey(enc.npc, npcRoster);
+      if (!hasPlacementFor(npcKey) && actorNode && locState.status[actorNode] === "unlocked") {
+        const cur = npcStateEntry(npcKey, npcRoster, npcStateNow);
+        if (cur?.at_node && cur.at_node !== actorNode) {
+          const states = { ...npcStateNow };
+          putNpcState(states, npcKey, { ...cur, at_node: actorNode });
+          npcStateNow = states;
+          movedNpcStates = true;
+        }
+      }
     }
+    return movedNpcStates;
   }
   function enterActor(node: LocationNode, late: boolean) {
     const { firstVisit } = enterLocation(locationGraph!, locState!, resolvedActor.id, node, room!.current_round, late);
@@ -778,10 +819,11 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       }
     }
 
-    refreshMap(room.current_round, objProgress, "action");
+    const movedNpcStates = refreshMap(room.current_round, objProgress, "action");
     locState.stuck_counter = locationProgress ? 0 : locState.stuck_counter + 1;
     await admin.from("rooms").update({ location_state: locState,
       ...(evidenceAwardedThisTurn.length ? { inventory } : {}),
+      ...(movedNpcStates ? { npc_states: npcStateNow } : {}),
     }).eq("id", roomId).throwOnError();
     await publishMapRows();
   }
@@ -829,7 +871,10 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const key = addressed.key.slice(4);
     const maxHp = resolveNpc(key, scenarioNpcs)?.hp ?? 10;
     const cur = npcStateEntry(key, npcRoster, npcStateNow) ?? { hp: maxHp, max_hp: maxHp, alive: true };
-    npcStateNow = { ...npcStateNow, [key]: { ...cur, stance: "neutral" } };
+    const { at_node: _drop, ...rest } = cur;
+    const states = { ...npcStateNow };
+    putNpcState(states, key, { ...rest, stance: "neutral" });
+    npcStateNow = states;
     await admin.from("rooms").update({ npc_states: npcStateNow }).eq("id", roomId).throwOnError();
     authorizedCalm = addressed.key;
     const fact = `${addressed.name} 被安撫下來，不再敵對。`;
@@ -845,22 +890,14 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const npcStruckThisTurn = new Set<string>(); // state keys — a victim's counter-attack shows here
   let attacksDone = 0;
   async function resolveSceneAggression() {
-    // Split-party: the narrated scene is the ACTOR's node. Placed NPCs count as
-    // present only if placed THERE; tracked-but-unplaced NPCs keep the legacy
-    // behavior (they follow the action). Placed hostiles elsewhere hold still —
-    // their scene isn't being narrated this turn.
-    const placedNames = locationGraph && locState
-      ? evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster)
-      : [];
-    const placedKeys = new Set(placedNames.map((r) => npcStateKey(r, npcRoster)));
-    const hasPlacementFor = (key: string): boolean =>
-      !!locationGraph?.npc_placements.some((p) => npcStateKey(p.npc, npcRoster) === key);
-    const trackedRefs = Object.keys(npcStateNow).filter(
-      (k) => placedKeys.has(k) || !hasPlacementFor(k)
-    );
-    const sceneRefs = Array.from(new Set([...placedNames, ...trackedRefs].map(ref => npcStateKey(ref, npcRoster))));
+    // Split-party: the narrated scene is the ACTOR's node. Use the shared
+    // presence rule on map scenarios so only NPCs confirmed at actorNode
+    // (placed here OR unplaced with valid at_node === actorNode) attack.
+    const sceneRefs = locationGraph && locState
+      ? npcsPresentAt(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster, npcStateNow)
+      : Array.from(new Set(Object.keys(npcStateNow).map((ref) => npcStateKey(ref, npcRoster))));
 
-    const states: Record<string, any> = { ...npcStateNow };
+    const states: Record<string, NpcRuntimeState> = { ...npcStateNow };
     const MAX_NPC_ATTACKS = 3;
 
     for (const ref of sceneRefs) {
@@ -910,11 +947,11 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           turn: room.current_round, type: newHp <= 0 ? "death" : "event", character: target.name,
           fact: newHp <= 0 ? `被 ${npcName} 擊倒` : `被 ${npcName} 攻擊（−${result.damage} HP）`,
         });
-        states[key] = { ...curNpc, stance: "hostile", last_attack_round: room.current_round };
+        putNpcState(states, key, { ...curNpc, stance: "hostile", last_attack_round: room.current_round });
       } else if (result.fumble) {
         const selfDmg = rollInjuryDamage("minor").amount; // 1d2
         const nHp = Math.max(0, curNpc.hp - selfDmg);
-        states[key] = { ...curNpc, hp: nHp, alive: nHp > 0, stance: "hostile", last_attack_round: room.current_round };
+        putNpcState(states, key, { ...curNpc, hp: nHp, alive: nHp > 0, stance: "hostile", last_attack_round: room.current_round });
         logLine = `💥 ${npcName} 攻擊大失敗，反傷自己（−${selfDmg} HP）。`;
         npcActionLines.push(`${npcName} fumbled its attack and hurt itself.`);
       } else {
@@ -924,7 +961,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         npcActionLines.push(result.dodged
           ? `${npcName} attacked ${target.name}, who DODGED.`
           : `${npcName} attacked ${target.name} but MISSED.`);
-        states[key] = { ...curNpc, stance: "hostile", last_attack_round: room.current_round };
+        putNpcState(states, key, { ...curNpc, stance: "hostile", last_attack_round: room.current_round });
       }
 
 
@@ -1152,6 +1189,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           npcRoster,
           sceneCtx,
           movement.kind === "unresolvedTravel",
+          npcStateNow,
         )
       : null;
 
@@ -1159,16 +1197,25 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // keyed by stable id rather than name.
   const npcStatesForPrompt = Object.keys(npcStateNow).length
     ? Object.fromEntries(
-        Object.entries(npcStateNow).map(([key, v]) => [
-          key,
-          {
-            ...v,
-            name: npcDisplayName(key, npcRoster),
-            // Effective hostility (stance ?? legacy ?? disposition) so the GM
-            // narrates a hostile NPC as hostile even on turns it doesn't swing.
-            hostile: isNpcHostile(v, coerceDisposition((resolveNpc(key, scenarioNpcs) as any)?.disposition)),
-          },
-        ])
+        Object.entries(npcStateNow).map(([key, v]) => {
+          const presence = locationGraph && locState
+            ? resolveNpcPresence(locationGraph, locState, room.current_round, objProgress, key, npcRoster, npcStateNow)
+            : null;
+          const present = !presence || presence.kind === "unanchored"
+            ? undefined
+            : presence.kind === "at" && presence.node === actorNode;
+          return [
+            key,
+            {
+              ...v,
+              name: npcDisplayName(key, npcRoster),
+              // Effective hostility (stance ?? legacy ?? disposition) so the GM
+              // narrates a hostile NPC as hostile even on turns it doesn't swing.
+              hostile: isNpcHostile(v, coerceDisposition((resolveNpc(key, scenarioNpcs) as any)?.disposition)),
+              ...(present !== undefined ? { present } : {}),
+            },
+          ];
+        })
       )
     : null;
 
@@ -1343,7 +1390,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const nextRegion = nextNodeDef?.container
       ? locationGraph.containers.find((c) => c.id === nextNodeDef.container)
       : null;
-    const npcsHere = evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, nextActorNode, npcRoster)
+    const npcsHere = npcsPresentAt(locationGraph, locState, room.current_round, objProgress, nextActorNode, npcRoster, npcStateNow)
       .filter((ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false)
       .map((ref) => npcDisplayName(ref, npcRoster));
     const nextLabel = (n: LocationNode) => locationLabel(n, locationGraph, locState, nextActorNode);
@@ -1469,6 +1516,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locationGraph, locState, nextActorNode, room.current_round, objProgress, npcRoster,
           (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
           6,
+          npcStateNow,
         );
         const sanitizedIso = sanitizeChoicesWithMeta(
           isolated,
@@ -1516,6 +1564,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
                 (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
                 6,
+                npcStateNow,
               )
             : [],
         );
@@ -1559,8 +1608,11 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
 
     if (approvedDestination && locState) {
       enterActor(approvedDestination, true);
-      refreshMap(room.current_round, objProgress, "late");
-      await admin.from("rooms").update({ location_state: locState }).eq("id", roomId).throwOnError();
+      const movedNpcStates = refreshMap(room.current_round, objProgress, "late");
+      await admin.from("rooms").update({
+        location_state: locState,
+        ...(movedNpcStates ? { npc_states: npcStateNow } : {}),
+      }).eq("id", roomId).throwOnError();
       await publishMapRows();
       await resolveSceneAggression();
     }
@@ -1587,7 +1639,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         if (npc.alive) {
           npc = { ...npc, hp: Math.max(0, npc.hp - dmg.amount) };
           if (npc.hp <= 0) npc.alive = false;
-          npcStates[stateKey] = npc;
+          putNpcState(npcStates, stateKey, npc);
           await admin.from("rooms").update({ npc_states: npcStates }).eq("id", roomId).throwOnError();
           npcStateNow = npcStates; // keep in-memory state current for endings eval
 
@@ -1641,6 +1693,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
             locationGraph, locState, newNextNode, room.current_round, objProgress, npcRoster,
             (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
             6,
+            npcStateNow,
           )
         : [];
       gmResponse.choices = (newNextNode !== prevNextNode && newFallbacks.length > 0)

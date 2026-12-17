@@ -101,7 +101,7 @@ export interface GMAIInput {
   /** Last 3 raw turns for immediate continuity. */
   storyLogSoFar: string[];
   /** NPCs that have taken damage — so the GM narrates their condition consistently. */
-  npcStates?: Record<string, { hp: number; max_hp: number; alive: boolean; name?: string; hostile?: boolean }> | null;
+  npcStates?: Record<string, { hp: number; max_hp: number; alive: boolean; name?: string; hostile?: boolean; present?: boolean }> | null;
   /** GM-only objective progress block — so the GM never re-narrates a done goal. */
   objectiveDirective?: string | null;
   /** Server-authoritative location system block (current place, exits, travel
@@ -498,11 +498,19 @@ export function buildTurnMessage(input: GMAIInput): string {
   // their condition consistently: a dead NPC stays dead, a near-dead one is
   // desperate/fleeing, etc. Server owns these HP values; do not invent others.
   const trackedNpcs = Object.entries(input.npcStates ?? {});
+  const anyElsewhere = trackedNpcs.some(([, s]) => s.alive && s.present === false);
   const npcBlock = trackedNpcs.length
-    ? `NPC STATUS (server-tracked — obey these; a dead NPC cannot act, a wounded one shows it, a hostile one is actively attacking the party — narrate it as such):\n${trackedNpcs
+    ? `NPC STATUS (server-tracked — obey these; a dead NPC cannot act, a wounded one shows it, ${
+        anyElsewhere
+          ? "a hostile one present in this scene attacks here, while one marked 不在本場景 is NOT in this scene and MUST NOT appear or attack here"
+          : "a hostile one is actively attacking the party — narrate it as such"
+      }):\n${trackedNpcs
         .map(([key, s]) => {
           const name = s.name ?? key;
           if (!s.alive) return `- ${name}: 已死亡 ☠`;
+          if (s.present === false) {
+            return `- ${name}: HP ${s.hp}/${s.max_hp}${s.hp < s.max_hp ? "（負傷）" : ""}${s.hostile ? " ⚔ 敵對" : ""} — 不在本場景（勿在此處描寫其出場或攻擊）`;
+          }
           return `- ${name}: HP ${s.hp}/${s.max_hp}（負傷）${s.hostile ? " ⚔ 敵對，正在攻擊隊伍" : ""}`;
         })
         .join("\n")}\n`

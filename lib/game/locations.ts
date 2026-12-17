@@ -6,7 +6,7 @@
 // state and given narration directives; it never decides what is locked,
 // unlocked, or who is present.
 
-import { type NpcRef, npcDisplayName, npcStateKey } from "@/lib/game/npc";
+import { type NpcRef, npcDisplayName, npcStateEntry, npcStateKey } from "@/lib/game/npc";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -809,6 +809,66 @@ export function npcPlacementNode(
   return rows ? npcNodeFromRows(rows, key, graph, state, currentRound, objectiveProgress) : null;
 }
 
+export interface NpcAnchorLike {
+  alive?: boolean;
+  at_node?: string;
+}
+
+export type NpcPresence =
+  | { kind: "at"; node: string }
+  | { kind: "offstage" }
+  | { kind: "unanchored" };
+
+/** Single shared NPC presence rule on a LocationGraph.
+ *  1) Placed NPCs: npc_placements (+ state.npc_moves) always win over any at_node.
+ *  2) Unplaced NPCs: a valid unlocked at_node pins them to that room; otherwise
+ *     they are "unanchored". */
+export function resolveNpcPresence(
+  graph: LocationGraph,
+  state: LocationState,
+  currentRound: number,
+  objectiveProgress: ObjectiveProgressLike,
+  npcRef: string,
+  roster: NpcRef[] = [],
+  npcStates: Record<string, NpcAnchorLike> = {},
+): NpcPresence {
+  const key = npcStateKey(npcRef, roster);
+  const rows = placementRowsByNpc(graph, roster).get(key);
+  if (rows && rows.length > 0) {
+    const node = npcNodeFromRows(rows, key, graph, state, currentRound, objectiveProgress);
+    return node ? { kind: "at", node } : { kind: "offstage" };
+  }
+  const anchored = npcStateEntry(key, roster, npcStates)?.at_node;
+  if (anchored && state.status[anchored] === "unlocked" && graph.nodes.some((n) => n.id === anchored)) {
+    return { kind: "at", node: anchored };
+  }
+  return { kind: "unanchored" };
+}
+
+/** Canonical keys of every NPC confirmed present at `atNode` (placed here OR
+ *  unplaced with a valid unlocked `at_node === atNode`). */
+export function npcsPresentAt(
+  graph: LocationGraph,
+  state: LocationState,
+  currentRound: number,
+  objectiveProgress: ObjectiveProgressLike = {},
+  atNode?: string | null,
+  roster: NpcRef[] = [],
+  npcStates: Record<string, NpcAnchorLike> = {},
+): string[] {
+  const scene = atNode ?? state.current;
+  if (!scene) return [];
+  const candidates = new Set<string>([
+    ...graph.npc_placements.map((p) => npcStateKey(p.npc, roster)),
+    ...roster.map((n) => npcStateKey(n.id ?? n.name, roster)),
+    ...Object.keys(npcStates).map((r) => npcStateKey(r, roster)),
+  ]);
+  return Array.from(candidates).filter((key) => {
+    const p = resolveNpcPresence(graph, state, currentRound, objectiveProgress, key, roster, npcStates);
+    return p.kind === "at" && p.node === scene;
+  });
+}
+
 /**
  * Fire any NPC encounters whose conditions just became true.
  * Mutates state.encounters_fired so each fires at most once per room.
@@ -1517,6 +1577,7 @@ export function composeSceneChoices(
   npcRoster: NpcRef[] = [],
   npcAlive?: (ref: string) => boolean,
   count: number = 2,
+  npcStates: Record<string, NpcAnchorLike> = {},
 ): string[] {
   const node = graph.nodes.find((n) => n.id === nodeId);
   const out: string[] = [];
@@ -1531,8 +1592,8 @@ export function composeSceneChoices(
     out.push(`[偵查] ${clip(how)}`);
   }
 
-  // 2. Engage — an NPC actually placed at this node (and still alive).
-  const npcHere = evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, nodeId, npcRoster)
+  // 2. Engage — an NPC present at this node (placed or anchored, and still alive).
+  const npcHere = npcsPresentAt(graph, state, currentRound, objectiveProgress, nodeId, npcRoster, npcStates)
     .filter((ref) => (npcAlive ? npcAlive(ref) : true));
   for (const ref of npcHere) out.push(`與${npcDisplayName(ref, npcRoster)}交談`);
 
@@ -1599,6 +1660,7 @@ export function buildLocationBlock(
   npcRoster: NpcRef[] = [],
   scene?: SceneContext | null,
   allowProposal = false,
+  npcStates: Record<string, NpcAnchorLike> = {},
 ): string {
   const sceneNode = scene?.actorNode ?? state.current;
   const current = graph.nodes.find((n) => n.id === sceneNode);
@@ -1644,11 +1706,25 @@ export function buildLocationBlock(
   }
 
   // NPC presence — server-computed, GM must not add or remove NPCs from the scene.
-  const npcsHere = evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, sceneNode, npcRoster);
+  const npcsHere = npcsPresentAt(graph, state, currentRound, objectiveProgress, sceneNode, npcRoster, npcStates);
+  const placedKeys = new Set(graph.npc_placements.map((p) => npcStateKey(p.npc, npcRoster)));
+  const anchoredElsewhere = Array.from(new Set(Object.keys(npcStates).map((r) => npcStateKey(r, npcRoster))))
+    .filter((key) => !placedKeys.has(key) && npcStateEntry(key, npcRoster, npcStates)?.alive !== false)
+    .flatMap((key) => {
+      const p = resolveNpcPresence(graph, state, currentRound, objectiveProgress, key, npcRoster, npcStates);
+      return p.kind === "at" && p.node !== sceneNode
+        ? [`${npcDisplayName(key, npcRoster)} @ ${nodeName(p.node)}`]
+        : [];
+    });
+  if (npcsHere.length > 0) {
+    lines.push(`NPCS PRESENT HERE: ${npcsHere.map((ref) => npcDisplayName(ref, npcRoster)).join("、")}`);
+  }
+  if (anchoredElsewhere.length > 0) {
+    lines.push(
+      `NPCS AT OTHER LOCATIONS (NOT in this scene — do NOT describe them appearing, speaking, or attacking here): ${anchoredElsewhere.join("、")}`
+    );
+  }
   if (graph.npc_placements.length > 0) {
-    if (npcsHere.length > 0) {
-      lines.push(`NPCS PRESENT HERE: ${npcsHere.map((ref) => npcDisplayName(ref, npcRoster)).join("、")}`);
-    }
     lines.push("NPCs not listed above are NOT at this location — do not introduce them into the current scene unless an encounter fires.");
   }
 
