@@ -811,7 +811,19 @@ export function npcPlacementNode(
 
 export interface NpcAnchorLike {
   alive?: boolean;
+  hp?: number;
   at_node?: string;
+}
+
+/** True when runtime npc_states marks this NPC dead (alive === false or hp <= 0),
+ *  resolving both stable id and legacy display-name keys. */
+export function isNpcDead(
+  npcRef: string,
+  roster: NpcRef[] = [],
+  npcStates: Record<string, NpcAnchorLike> = {},
+): boolean {
+  const st = npcStateEntry(npcRef, roster, npcStates);
+  return !!st && (st.alive === false || (typeof st.hp === "number" && st.hp <= 0));
 }
 
 export type NpcPresence =
@@ -872,7 +884,7 @@ export function npcsPresentAt(
 /**
  * Fire any NPC encounters whose conditions just became true.
  * Mutates state.encounters_fired so each fires at most once per room.
- * Returns the newly fired encounters.
+ * Returns living encounters and authored beats that may survive an NPC’s death.
  *
  * Split-party: everything is relative to the ACTING character (`actorNode`).
  * The `at` gate used to read the legacy `current` mirror — the LAST MOVER —
@@ -880,10 +892,9 @@ export function npcsPresentAt(
  * (because someone else had just walked into 走廊), and the beat was narrated
  * into the wrong scene.
  *
- * A fired encounter also MOVES a placed NPC to the actor's node (recorded in
+ * A fired encounter also moves a living placed NPC to the actor's node (recorded in
  * state.npc_moves) so presence, combat and the next turn's scene agree with
- * what the GM is about to narrate. NPCs with no placement rows are untouched:
- * they already follow the action everywhere.
+ * what the GM is about to narrate. The caller handles unplaced NPC anchors.
  */
 export function evaluateEncounters(
   graph: LocationGraph,
@@ -891,7 +902,8 @@ export function evaluateEncounters(
   currentRound: number,
   objectiveProgress: ObjectiveProgressLike = {},
   actorNode: string | null = null,
-  roster: NpcRef[] = []
+  roster: NpcRef[] = [],
+  npcStates: Record<string, NpcAnchorLike> = {},
 ): NpcEncounter[] {
   if (graph.npc_encounters.length === 0) return [];
   const here = actorNode ?? state.current;
@@ -911,7 +923,10 @@ export function evaluateEncounters(
     if (enc.delay && currentRound - state.encounters_armed[key] < enc.delay) continue;
     if (enc.at && !isAtOrInside(enc.at, here, graph)) continue;
     state.encounters_fired.push(key);
+    const dead = isNpcDead(enc.npc, roster, npcStates);
+    if (dead && !enc.beat.trim()) continue;
     fired.push(enc);
+    if (dead) continue;
 
     const npcKey = npcStateKey(enc.npc, roster);
     const rows = rowsByNpc.get(npcKey);
@@ -981,10 +996,11 @@ export function prepareLocationTurn(graph: LocationGraph, raw: unknown, chars: r
 }
 
 export function refreshLocationProgress(graph: LocationGraph, state: LocationState, round: number,
-  progress: ObjectiveProgressLike, node: string | null, roster: NpcRef[], phase: "action" | "late" | "wrap") {
+  progress: ObjectiveProgressLike, node: string | null, roster: NpcRef[], phase: "action" | "late" | "wrap",
+  npcStates: Record<string, NpcAnchorLike> = {}) {
   const { unlocked } = evaluateUnlocks(graph, state, round, progress);
-  const encounters = phase === "wrap" ? [] : evaluateEncounters(graph, state, round, progress, node, roster);
-  if (unlocked.length || encounters.length) state.stuck_counter = 0;
+  const encounters = phase === "wrap" ? [] : evaluateEncounters(graph, state, round, progress, node, roster, npcStates);
+  if (unlocked.length || encounters.some((enc) => !isNpcDead(enc.npc, roster, npcStates))) state.stuck_counter = 0;
   if (phase === "late" && node) {
     for (const enc of encounters) (state.pending_beats ??= []).push({ node, beat: graph.npc_encounters.indexOf(enc) });
   }
@@ -1706,10 +1722,11 @@ export function buildLocationBlock(
   }
 
   // NPC presence — server-computed, GM must not add or remove NPCs from the scene.
-  const npcsHere = npcsPresentAt(graph, state, currentRound, objectiveProgress, sceneNode, npcRoster, npcStates);
+  const allNpcsHere = npcsPresentAt(graph, state, currentRound, objectiveProgress, sceneNode, npcRoster, npcStates);
+  const npcsHere = allNpcsHere.filter((key) => !isNpcDead(key, npcRoster, npcStates));
   const placedKeys = new Set(graph.npc_placements.map((p) => npcStateKey(p.npc, npcRoster)));
   const anchoredElsewhere = Array.from(new Set(Object.keys(npcStates).map((r) => npcStateKey(r, npcRoster))))
-    .filter((key) => !placedKeys.has(key) && npcStateEntry(key, npcRoster, npcStates)?.alive !== false)
+    .filter((key) => !placedKeys.has(key) && !isNpcDead(key, npcRoster, npcStates))
     .flatMap((key) => {
       const p = resolveNpcPresence(graph, state, currentRound, objectiveProgress, key, npcRoster, npcStates);
       return p.kind === "at" && p.node !== sceneNode
@@ -1816,17 +1833,36 @@ export function buildLocationBlock(
     }
   }
 
+  const deadBeatDirective = (name: string, beat: string) =>
+    `AUTHORED EVENT TRIGGERED (DEAD NPC CONSTRAINT — ${name} IS DEAD ☠, see NPC STATUS): Consistent with "a dead NPC cannot act", ${name} CANNOT appear alive, arrive, knock, speak, or act in person. If the beat below only depicts ${name} acting as a living person, omit it completely; otherwise narrate ONLY the parts that do not require ${name} to be alive (such as other characters, a public or off-screen event, or an explicitly ghostly/posthumous phenomenon established by the scenario). Beat: ${beat}`;
   for (const pending of state.pending_beats ?? []) {
     if (pending.node !== sceneNode) continue;
-    const beat = pending.beat === "entry" ? current?.on_enter : graph.npc_encounters[pending.beat]?.beat;
-    if (beat) lines.push(`PREVIOUS ARRIVAL HERE — narrate this outstanding beat once: ${beat}`);
+    if (pending.beat === "entry") {
+      if (current?.on_enter) lines.push(`PREVIOUS ARRIVAL HERE — narrate this outstanding beat once: ${current.on_enter}`);
+      continue;
+    }
+    const enc = graph.npc_encounters[pending.beat];
+    if (!enc?.beat) continue;
+    const dead = isNpcDead(enc.npc, npcRoster, npcStates);
+    if (dead && !enc.beat.trim()) continue;
+    lines.push(
+      dead
+        ? deadBeatDirective(npcDisplayName(enc.npc, npcRoster), enc.beat.trim())
+        : `PREVIOUS ARRIVAL HERE — narrate this outstanding beat once: ${enc.beat}`,
+    );
   }
   // Triggered NPC encounters this turn.
   for (const enc of firedEncounters) {
+    const name = npcDisplayName(enc.npc, npcRoster);
+    if (isNpcDead(enc.npc, npcRoster, npcStates)) {
+      const beat = enc.beat.trim();
+      if (beat) lines.push(deadBeatDirective(name, beat));
+      continue;
+    }
     lines.push(
       enc.at
-        ? `NPC ENCOUNTER THIS TURN — ${npcDisplayName(enc.npc, npcRoster)} is here at ${scene ? `${scene.actorName}'s` : "the party's"} current location and makes contact now. Weave this into the scene immediately. Beat: ${enc.beat}`
-        : `NPC ENCOUNTER THIS TURN — ${npcDisplayName(enc.npc, npcRoster)} arrives / makes contact with the party regardless of location. Weave this into the scene immediately. Beat: ${enc.beat}`
+        ? `NPC ENCOUNTER THIS TURN — ${name} is here at ${scene ? `${scene.actorName}'s` : "the party's"} current location and makes contact now. Weave this into the scene immediately. Beat: ${enc.beat}`
+        : `NPC ENCOUNTER THIS TURN — ${name} arrives / makes contact with the party regardless of location. Weave this into the scene immediately. Beat: ${enc.beat}`
     );
   }
 

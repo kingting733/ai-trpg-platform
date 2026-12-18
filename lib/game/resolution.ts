@@ -396,6 +396,70 @@ function knownAt(text: string, names: string[]): string | undefined {
   return names.find(name => text.toLowerCase().startsWith(name.toLowerCase()));
 }
 
+const THIRD_PARTY_SUBJECT_RE =
+  /(?:(?:#|他|她|牠|它|祂)們?|有人|別人|他人|兩人|雙方)(?:又|再|也|就|還|都|卻|想|要|去|來|在|正|突然|忽然|開始|繼續|停止|準備|試圖|企圖|\s)*$/;
+
+const VP_PIVOT_RE =
+  /(?:之後|以後|然後|接著|隨即|反手|順勢|趁機|趁勢|並且|[^背身腦門屋前最]後(?![面方頭側排邊背來的])|[^當同平有一暫頓即隨按準]時|並(?![排列肩非不未沒])|就|便)/g;
+
+const LOCAL_NON_ATTACK_PRE_RE =
+  /(?:聽到|聽見|聽出|看見|看到|看清|目睹|目擊|望見|瞧見|察覺|注意到|感覺到|感受到|傳來|傳出|響起|循著|順著|沿著|閃過|免受|免於|閃避|躲避|閃躲|躲(?!在)|閃開|避開|避過|躲過|防禦|防備|防衛|防範|抵擋|格擋|招架|擋(?!在)|架住|化解|迎接|承受|挨了?|遭受|遭到|受到|停止|停下|中止|放棄|結束|平息|加入|捲入|陷入|害怕|擔心|畏懼|查看|察看|調查|搜查|搜索|翻看|翻查|查閱|翻閱|檢視|搜尋|尋找|追查|打聽|詢問|分析|判斷|確認|懷疑|以為|猜測|猜想|得知|知道|明白|記得|想起)/;
+
+const ADJACENT_NON_ATTACK_RE = new RegExp(LOCAL_NON_ATTACK_PRE_RE.source + "[了過著住掉開到下]?(?:[^，。]{0,8}的)?\\s*$");
+
+const NOMINAL_FOLLOWER_RE =
+  /^(?:停了|聲|痕跡|跡象|現場|場面|紀錄|記錄|動靜|動作|姿勢|架勢|意圖|企圖|方式|手法|力道|過程|經過|原因|理由|事件|情況|狀態|時機|破綻|空檔|節奏|距離|範圍|方向)/;
+
+const POSTPOSITION_FOLLOWER_RE =
+  /^(?:以後|以前|期間|[後前時中裡裏內](?![方排面頭側背腦邊間央部]))/;
+
+const RELATIVE_HEAD_RE =
+  /^(?:向|往|了|倒|傷|死)?\s*(?:#+|死者|受害者|那個人|人|誰)的(?:兇手|真兇|犯人|嫌犯|歹徒|兇器|武器|原因|動機|經過|過程|真相|紀錄|記錄|痕跡|證據|現場|案件|事情|消息|線索|聲音|畫面|影子)/;
+
+const EN_NOUN_PRE_RE =
+  /(?:^|\s)(?:a|an|the|my|his|her|their|this|that|no|of|from|under|after|before|during|about|against|dodge|evade|block|parry|stop|hear|heard|see|saw|take|took|pick(?:ed)?\s+up|grab(?:bed)?|hold(?:ing)?|drop(?:ped)?|find|found)\s+$/i;
+
+const CJK_WEAPON_HANDLE_PRE_RE =
+  /(?:拿起|撿起|放下|收起|拔出|握住|握著|拿著|找到|發現)\s*$/;
+
+const RECIPROCAL_BRAWL_WORDS = new Set(["打鬥", "扭打", "打架", "肉搏", "brawl", "wrestle", "melee"]);
+
+function localClausePrefix(pre: string): string {
+  const clean = pre.replace(STRIKE_INTENSIFIERS, "");
+  VP_PIVOT_RE.lastIndex = 0;
+  let cut = 0;
+  for (let m = VP_PIVOT_RE.exec(clean); m; m = VP_PIVOT_RE.exec(clean)) cut = m.index + m[0].length;
+  return clean.slice(cut);
+}
+
+/** True when a matched fight word sits in a nominal, perceived, defended, ceased,
+ *  subordinate-time, or relative-clause role rather than performed by the actor. */
+function isNonAttackRole(
+  pre: string,
+  word: string,
+  after: string,
+  maskedAfter: string,
+  picked: AttackType | null,
+  forSkillCheck = false,
+): boolean {
+  if (word === "knife" && !after) return true;
+  if (!forSkillCheck && /^(?:揮刀|揮拳|出拳)$/.test(word) && after && !maskedAfter.startsWith("#") && !unnamedObject(after)
+    && (ATTACK_GROUPS.some(([, ws]) => ws.some(w => after.toLowerCase().startsWith(w))) || !!NAMED_STRIKE_VERBS[after[0]])) return true;
+  if (/^[a-z]/i.test(word) && (EN_NOUN_PRE_RE.test(pre) || CJK_WEAPON_HANDLE_PRE_RE.test(pre))) return true;
+  if (!forSkillCheck && !picked && RECIPROCAL_BRAWL_WORDS.has(word) && !maskedAfter.startsWith("#")) return true;
+  if (/^(?:的|之)/.test(after)) return true;
+  if (!maskedAfter.startsWith("#") && (NOMINAL_FOLLOWER_RE.test(after) || POSTPOSITION_FOLLOWER_RE.test(after))) return true;
+  if (RELATIVE_HEAD_RE.test(maskedAfter)) return true;
+  if (/(?:^|\s)(?:趁|當)著?[^時]*$/.test(pre) && /^[^時]*時/.test(after)) return true;
+  if (/(?:(?:#|他|她|牠|它|祂)們?|對方|敵人|怪物|別人|他人|有人|誰|剛才)的\s*$/.test(pre)) return true;
+  // Earlier perceptions can precede a real strike in the same clause.
+  if (!forSkillCheck) return ADJACENT_NON_ATTACK_RE.test(pre);
+  const local = localClausePrefix(pre);
+  if (!after && /的\s*$/.test(local) && LOCAL_NON_ATTACK_PRE_RE.test(local)) return true;
+  if (/(?:^|[^一二三四五六七八九十])(?:加入|捲入|陷入)/.test(local)) return false;
+  return LOCAL_NON_ATTACK_PRE_RE.test(local);
+}
+
 /** Classify performed strikes only. Pass the whole known roster, including the actor. */
 export function parseAttackIntent(raw: string, names: string[], forcedSkill?: string | null): AttackIntent | null {
   const picked = forcedSkill === "firearms" ? "ranged" : forcedSkill === "fighting" ? "fighting" : null;
@@ -436,7 +500,7 @@ export function parseAttackIntent(raw: string, names: string[], forcedSkill?: st
       const prefix = direction ? clause.slice(direction.index + direction[0].length, i).trim() : "";
       // A bare third-party subject performs the blow. A directional target before the verb is legal.
       const subject = direction ? pre.slice(0, direction.index) : pre;
-      if (/(?:#|他|她|牠|它)(?:又|再|也|就|還|想|要|去|來|\\s)*$/.test(subject)) continue;
+      if (THIRD_PARTY_SUBJECT_RE.test(subject)) continue;
       const linked = rest.match(/^(?:給|賞|朝|對|往|向)著?\s*(#+)/);
       if (linked) {
         const gap = rest.slice(linked[0].length);
@@ -473,6 +537,8 @@ export function parseAttackIntent(raw: string, names: string[], forcedSkill?: st
       if (!type && picked && rest.startsWith("制服")) { type = picked; word = "制服"; }
       if (!type) continue;
       const remainder = clause.slice(i + word.length).trim();
+      const maskedRemainder = verbs.slice(i + word.length).trim();
+      if (isNonAttackRole(pre, word, remainder, maskedRemainder, picked)) continue;
       const post = knownAt(remainder, targets) ? remainder : remainder.replace(/^(?:射向|射破|向著|向|往|著|了|倒|傷|死|at\b|the\b)\s*/i, "").trim();
       record(type, i, word.length, post || prefix, !!(post && prefix && post !== prefix && word !== "潑向"));
       break;
@@ -832,13 +898,48 @@ export function resolveSanCheck(text: string, char: CheckCharacter): SanCheckRes
   };
 }
 
+const COMBAT_STAT_KEYWORDS = new Set([
+  "attack", "fight", "strike", "punch", "kill", "stab", "shoot", "tackle", "wrestle",
+  "攻擊", "打擊", "揮拳", "格鬥", "扭打",
+]);
+
+/** Does the actor fight here, or only mention a fight? Negated and intervening
+ *  wording (「不停攻擊B」「阻止A攻擊B」) still needs a roll: skipping it would let
+ *  the GM decide the result freely. */
+function hasPerformedCombatKeyword(spoken: string, kw: string): boolean {
+  const latin = /^[a-z]/.test(kw);
+  let start = 0;
+  for (let end = 0; end <= spoken.length; end++) {
+    if (end < spoken.length && !CLAUSE_BREAK.test(spoken[end])) continue;
+    const clause = spoken.slice(start, end);
+    start = end + 1;
+    for (let idx = clause.indexOf(kw); idx >= 0; idx = clause.indexOf(kw, idx + 1)) {
+      if (latin && (/[a-z]/.test(clause[idx - 1] ?? "") || /[a-z]/.test(clause[idx + kw.length] ?? ""))) continue;
+      const pre = clause.slice(0, idx);
+      const after = clause.slice(idx + kw.length).trim();
+      if (/阻止|制止|攔/.test(pre)) return true;
+      const subjPre = kw === "槍" ? pre.replace(/(?:開|拿|舉|持|拔|握)$/, "") : pre;
+      if (THIRD_PARTY_SUBJECT_RE.test(subjPre) && !/(?:和|與|跟|同)(?:(?:#|他|她|牠|它|祂)們?)\s*$/.test(subjPre)) continue;
+      if (kw === "槍" && /^(?:聲|響|傷|孔|眼|手|枝|支|械|套|托|管)/.test(after)) continue;
+      if (isNonAttackRole(pre, kw, after, after, null, true)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 function matchSkill(text: string): SkillRule | null {
   const t = text.toLowerCase();
+  // Only fight words are ignored inside quotes; players often type persuasion as speech.
+  const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: SkillRule; score: number } | null = null;
   for (const rule of SKILL_RULES) {
+    const isCombatSkill = rule.skillKey === "firearms" || rule.skillKey === "fighting";
     let score = 0;
     for (const kw of rule.keywords) {
-      if (t.includes(kw)) score++;
+      if (!t.includes(kw)) continue;
+      if (isCombatSkill && !hasPerformedCombatKeyword(spoken, kw)) continue;
+      score++;
     }
     if (score > 0 && (!best || score > best.score)) best = { rule, score };
   }
@@ -857,11 +958,14 @@ export const PLAYER_SKILL_LIST: { key: string; zh: string; category: Category }[
 
 function matchStat(text: string): StatRule | null {
   const t = text.toLowerCase();
+  const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: StatRule; score: number } | null = null;
   for (const rule of STAT_RULES) {
     let score = 0;
     for (const kw of rule.keywords) {
-      if (t.includes(kw)) score++;
+      if (!t.includes(kw)) continue;
+      if (COMBAT_STAT_KEYWORDS.has(kw) && !hasPerformedCombatKeyword(spoken, kw)) continue;
+      score++;
     }
     if (score > 0 && (!best || score > best.score)) best = { rule, score };
   }

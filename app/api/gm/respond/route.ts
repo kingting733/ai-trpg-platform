@@ -38,6 +38,7 @@ import {
   type SceneContext,
   resolveNpcPresence,
   npcsPresentAt,
+  isNpcDead,
   evalUnlockConditions,
   buildLocationBlock,
   type TravelDirective,
@@ -745,11 +746,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   }
   function refreshMap(round: number, progress: ObjectiveProgress, phase: "action" | "late" | "wrap"): boolean {
     if (!locationGraph || !locState) return false;
-    const { unlocked, encounters } = refreshLocationProgress(locationGraph, locState, round, progress, actorNode, npcRoster, phase);
+    const { unlocked, encounters } = refreshLocationProgress(locationGraph, locState, round, progress, actorNode, npcRoster, phase, npcStateNow);
     recordUnlocks(unlocked, round);
     if (phase === "action") locationFiredEncounters = encounters;
     let movedNpcStates = false;
     for (const enc of encounters) {
+      if (isNpcDead(enc.npc, npcRoster, npcStateNow)) continue;
       locationProgress = true;
       const name = npcDisplayName(enc.npc, npcRoster);
       mapEvent(`⚡ NPC 事件觸發：${name}`, round);
@@ -1391,7 +1393,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       ? locationGraph.containers.find((c) => c.id === nextNodeDef.container)
       : null;
     const npcsHere = npcsPresentAt(locationGraph, locState, room.current_round, objProgress, nextActorNode, npcRoster, npcStateNow)
-      .filter((ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false)
+      .filter((ref) => !isNpcDead(ref, npcRoster, npcStateNow))
       .map((ref) => npcDisplayName(ref, npcRoster));
     const nextLabel = (n: LocationNode) => locationLabel(n, locationGraph, locState, nextActorNode);
     const openExits = computeExits(locationGraph, locState, nextActorNode).open;
@@ -1514,7 +1516,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           : [];
         const sceneFallbacks = composeSceneChoices(
           locationGraph, locState, nextActorNode, room.current_round, objProgress, npcRoster,
-          (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
+          (ref) => !isNpcDead(ref, npcRoster, npcStateNow),
           6,
           npcStateNow,
         );
@@ -1562,7 +1564,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
-                (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
+                (ref) => !isNpcDead(ref, npcRoster, npcStateNow),
                 6,
                 npcStateNow,
               )
@@ -1691,7 +1693,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const newFallbacks = newNextNode && locationGraph && locState
         ? composeSceneChoices(
             locationGraph, locState, newNextNode, room.current_round, objProgress, npcRoster,
-            (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
+            (ref) => !isNpcDead(ref, npcRoster, npcStateNow),
             6,
             npcStateNow,
           )
