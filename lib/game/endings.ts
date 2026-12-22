@@ -58,7 +58,7 @@ function asStr(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
-function coerceCondition(v: unknown): string[][] {
+export function coerceCondition(v: unknown): string[][] {
   if (!Array.isArray(v)) return [];
   return v
     .map((g) =>

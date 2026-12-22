@@ -21,13 +21,19 @@ import {
   applyVerdict,
   appendPendingObjectiveTurn,
   coercePendingObjectiveTurns,
+  buildJudgeFacts,
   Objective,
   ObjectiveProgress,
   PendingObjectiveTurn,
 } from "@/lib/ai/objectives";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import {
+  goalJudge, goalReady, judgeableGoals, settleGoals, withGoalRules, withoutGoalRules, type GoalContext,
+} from "@/lib/game/objective-rules";
+import {
   coerceLocationGraph,
+  type LocationGraph,
+  type LocationState,
   prepareLocationTurn, classifyMovement, permitsEvidence,
   matchEvidence, enterLocation, refreshLocationProgress, locationLabel, type LocationNode,
   positionOf,
@@ -1183,17 +1189,38 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // multi-step goals, so narration stays consistent with it. GM-internal; the
   // "never reveal" rule itself is canonical in the system prompt (lib/ai/gm.ts).
   // Lives in the per-turn message since progress changes.
-  const objList: Objective[] = Array.isArray(room.objectives) ? room.objectives : [];
+  const objectiveDefs = resolveScenarioObjectives(
+    scenario?.objectives,
+    scenario?.winning_targets,
+    scenario?.each_player_targets
+  );
+  // Read at call time: a fight or a pickup this turn changes what holds.
+  const goalContext = (): GoalContext => ({
+    state: locState, graph: locationGraph, npcStates: npcStateNow, round: room.current_round, roster: npcRoster, node: actorNode,
+  });
+  const cachedObjectives: Objective[] = Array.isArray(room.objectives) ? room.objectives : [];
+  const hasGoalRules = objectiveDefs.some((o) => goalJudge(o) !== "ai");
+  // The room caches its objectives at the end of the first turn. Rules already
+  // bind that turn, so the GM must hear about them.
+  const objList = withGoalRules(cachedObjectives.length ? cachedObjectives : hasGoalRules ? objectiveDefs : [], objectiveDefs);
   let objectiveDirective: string | null = null;
   if (objList.length > 0) {
+    const settled = settleGoals(objList, objProgress, goalContext());
+    const known: ObjectiveProgress = { ...objProgress };
+    for (const id of settled) known[id] = { done: true, round: room.current_round, character: null };
+    let held = false;
     const lines = objList.map((o) => {
-      const entry = objProgress[o.id];
+      const entry = known[o.id];
       if (entry?.done) return `- [已完成] ${o.text}`;
-      return `- [未完成${entry?.note ? `｜進度：${entry.note}` : ""}] ${o.text}`;
+      const judge = goalJudge(o);
+      const blocked = judge === "auto" || (judge === "gate" && !goalReady(o, known, goalContext()));
+      held ||= blocked;
+      return `- [未完成${blocked ? "｜條件未齊" : ""}${entry?.note ? `｜進度：${entry.note}` : ""}] ${o.text}`;
     });
     objectiveDirective =
       `OBJECTIVE TRACKER (GM-internal, see OBJECTIVE RULE):\n${lines.join("\n")}\n` +
-      `Treat "已完成" goals as DONE: do not re-introduce them, hint they are unmet, or make players redo them. Treat recorded 進度 as having happened. Steer the unfinished ones only through natural play.`;
+      `Treat "已完成" goals as DONE: do not re-introduce them, hint they are unmet, or make players redo them. Treat recorded 進度 as having happened. Steer the unfinished ones only through natural play.` +
+      (held ? ` A goal marked "條件未齊" CANNOT be achieved this turn: if the player attempts it, narrate the attempt falling short for a reason inside the scene, never as accomplished, and never mention conditions or rules.` : "");
   }
 
   // Location directive — authoritative state + travel/stuck narration orders.
@@ -1811,6 +1838,30 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const consumed = Array.isArray(gmItems?.consumed)
       ? gmItems!.consumed.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 5)
       : [];
+    const carriedNames = inventory.map((it) => it.name);
+    const judgeFacts = (graph: LocationGraph, state: LocationState, asked: Objective[]) => {
+      const placeName = (id: string | null | undefined) => {
+        const node = graph.nodes.find((n) => n.id === id);
+        const region = node?.container ? graph.containers.find((c) => c.id === node.container) : null;
+        return node ? `${region ? `${region.name} › ` : ""}${node.name}` : null;
+      };
+      const evidence = graph.nodes.flatMap((n) => n.evidence);
+      const cast = npcRoster.map((n) => {
+        const ref = n.id || n.name;
+        const at = resolveNpcPresence(graph, state, room.current_round, objProgress, ref, npcRoster, npcStateNow);
+        return { name: n.name, dead: isNpcDead(ref, npcRoster, npcStateNow), here: at.kind === "at" && at.node === actorNode, loose: at.kind === "unanchored" };
+      });
+      return buildJudgeFacts({
+        actor: actorName,
+        positions: sortedByDex.map((c: any) => ({ name: c.name, place: placeName(c.id === resolvedActor?.id ? actorNode : state.positions[c.id]) })),
+        npcsHere: cast.filter((n) => n.here && !n.dead).map((n) => n.name),
+        npcsElsewhere: cast.filter((n) => !n.here && !n.loose && !n.dead).map((n) => n.name),
+        npcsDead: cast.filter((n) => n.dead).map((n) => n.name),
+        evidenceFound: evidence.filter((e) => state.evidence_found.includes(e.id)).map((e) => e.name),
+        evidenceMissing: evidence.filter((e) => !state.evidence_found.includes(e.id)).map((e) => e.name),
+        carried: carriedNames,
+      }, asked);
+    };
     const invResult = applyItemEvents(inventory, acquired, consumed, room.current_round);
     const inventoryChanged =
       invResult.added.length > 0 || invResult.removed.length > 0;
@@ -1890,24 +1941,19 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // Creator-defined structured objectives are used directly (deterministic,
     // stable ids). Only a legacy scenario with no structured/free-text
     // objectives but free-text ending_conditions falls back to AI decomposition.
-    let sharedObjectives: Objective[] = Array.isArray(room.objectives) ? room.objectives : [];
+    let sharedObjectives: Objective[] = cachedObjectives;
     let sharedProgress: ObjectiveProgress =
       room.objective_progress && typeof room.objective_progress === "object"
         ? { ...(room.objective_progress as ObjectiveProgress) }
         : {};
 
-    const resolvedObjectiveDefs = resolveScenarioObjectives(
-      scenario?.objectives,
-      scenario?.winning_targets,
-      scenario?.each_player_targets
-    );
     let objectiveJudgeDeferred = false;
 
-    if (!allDead && (resolvedObjectiveDefs.length > 0 || scenario?.ending_conditions)) {
+    if (!allDead && (objectiveDefs.length > 0 || scenario?.ending_conditions)) {
       if (sharedObjectives.length === 0) {
         sharedObjectives =
-          resolvedObjectiveDefs.length > 0
-            ? resolvedObjectiveDefs
+          objectiveDefs.length > 0
+            ? withoutGoalRules(objectiveDefs)
             : await decomposeObjectives(scenario.ending_conditions, scenario?.language ?? null);
         if (sharedObjectives.length > 0) {
           await admin.from("rooms").update({ objectives: sharedObjectives }).eq("id", roomId).throwOnError();
@@ -1949,7 +1995,21 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           }
         }
 
-        const incompleteNow = incompleteObjectives(sharedObjectives, sharedProgress);
+        // 1. The server completes what it can decide by itself.
+        const ruled = withGoalRules(sharedObjectives, objectiveDefs);
+        // A turn saved before the scenario had rules only counts for objectives without any.
+        if (hasGoalRules) {
+          const free = ruled.filter((o) => goalJudge(o) === "ai").map((o) => o.id);
+          pendingTurns = pendingTurns.map((t) => (t.open ? t : { ...t, open: free }));
+        }
+        const settledFirst = settleGoals(ruled, sharedProgress, goalContext());
+        const known: ObjectiveProgress = { ...sharedProgress };
+        for (const id of settledFirst) known[id] = { done: true, round: room.current_round, character: actingName };
+        // 2. The judge only sees objectives whose conditions hold, now or on an
+        //    earlier turn it still has to judge.
+        const openNow = judgeableGoals(ruled, known, goalContext()).map((o) => o.id);
+        const asked = incompleteObjectives(sharedObjectives, known)
+          .filter((o) => openNow.includes(o.id) || pendingTurns.some((t) => t.open?.includes(o.id)));
         // Investigation summaries quote the player's request, not a verified discovery.
         const deterministicTurnFacts = [...newLedgerEntries.filter(e => e.type !== "clue"), ...attackLedgerEntries, ...locationLedgerEntries]
           .map((e) => e.fact)
@@ -1959,15 +2019,19 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         const verdict = gmResponse.isFallback
           ? { completed: [] as string[], notes: {} as Record<string, string>, judged: false }
           : await checkObjectiveProgress(
-              incompleteNow,
+              asked,
               storyLogSoFar,
               actionText,
               actingName,
               gmResponse.narration,
               sharedProgress,
-              pendingTurns
+              pendingTurns,
+              {
+                ...(hasGoalRules ? { open: openNow } : {}),
+                ...(locationGraph && locState ? { facts: judgeFacts(locationGraph, locState, asked) } : {}),
+              }
             );
-        if (!gmResponse.isFallback && verdict.judged === false && incompleteNow.length > 0) {
+        if (!gmResponse.isFallback && verdict.judged === false && asked.length > 0) {
           objectiveJudgeDeferred = true;
         }
         // Note: completions recovered from `pendingTurns` are stamped with the
@@ -1975,7 +2039,15 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         // original unjudged turn's actor/round. Intentional: the judge returns
         // a flat list of completed ids across current + pending turns, and
         // objective completion is team-wide.
-        const applied = applyVerdict(sharedObjectives, sharedProgress, verdict, actingName, room.current_round);
+        // 3. What the judge completed may satisfy another server-decided one.
+        for (const id of verdict.completed) known[id] = { done: true, round: room.current_round, character: actingName };
+        const settled = [...settledFirst, ...settleGoals(ruled, known, goalContext())];
+        if (hasGoalRules) {
+          const held = incompleteObjectives(sharedObjectives, known).filter((o) => !asked.some((a) => a.id === o.id)).map((o) => o.id);
+          console.info(`[objectives:rules] room=${roomId} round=${room.current_round} server_completed=${JSON.stringify(settled)} held_back=${JSON.stringify(held)}`);
+        }
+        const applied = applyVerdict(sharedObjectives, sharedProgress,
+          { ...verdict, completed: [...settled, ...verdict.completed] }, actingName, room.current_round);
         if (applied.changed) {
           sharedProgress = applied.progress;
           const { data: mergedProgress, error: mergeErr } = await admin.rpc("merge_objective_progress", {
@@ -2019,6 +2091,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
                   narration: gmResponse.isFallback
                     ? `（系統已確認事實：${deterministicTurnFacts.join("；")}）`
                     : gmResponse.narration,
+                  ...(hasGoalRules ? { open: openNow } : {}),
                 });
             try {
               const { error: pendingWriteErr } = await admin

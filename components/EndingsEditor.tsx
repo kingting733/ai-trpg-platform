@@ -111,7 +111,7 @@ export function EndingsEditor({
   if (dupIds.length > 0) warnings.push(`結局 ID 重複：${dupIds.join("、")}。請確保每個結局有唯一 ID。`);
 
   return (
-    <div className="space-y-4">
+    <div id="story-endings" className="scroll-mt-24 space-y-4">
       <div className="bg-slate-800/60 border border-slate-700 rounded-xl p-4 space-y-2 text-xs text-slate-400">
         <p className="text-slate-300 font-medium inline-flex items-center gap-1.5"><Drama size={16} strokeWidth={2} /> 多重結局系統說明</p>
         <p>
@@ -134,7 +134,8 @@ export function EndingsEditor({
       {endings.map((ending, i) => (
         <div
           key={i}
-          className={`bg-slate-800/40 border rounded-xl p-4 space-y-3 ${
+          id={`story-ending-${i}`} tabIndex={-1}
+          className={`scroll-mt-24 bg-slate-800/40 border rounded-xl p-4 space-y-3 ${
             ending.type === "victory"
               ? "border-emerald-800/50"
               : ending.type === "failure"

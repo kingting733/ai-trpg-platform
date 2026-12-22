@@ -209,6 +209,7 @@ export function LocationGraphEditor({
   onEdgesChange,
   travelMode = "free",
   onTravelModeChange,
+  openPlace,
 }: {
   nodes: LocationNode[];
   onChange: (nodes: LocationNode[]) => void;
@@ -225,14 +226,19 @@ export function LocationGraphEditor({
   onEdgesChange?: (v: EdgeDef[]) => void;
   travelMode?: TravelMode;
   onTravelModeChange?: (v: TravelMode) => void;
+  /** Room or region id to show first when this editor opens. */
+  openPlace?: string;
 }) {
   const mapCapable = !!(onContainersChange && onEdgesChange && onTravelModeChange);
   const mapMode = mapCapable && travelMode === "edges";
 
   // Map-mode view state: full map, or inside one container. `selected` opens
   // the node detail form; `linking` arms click-click edge creation.
-  const [view, setView] = useState<{ kind: "full" } | { kind: "container"; id: string }>({ kind: "full" });
-  const [selected, setSelected] = useState<string | null>(null);
+  const [view, setView] = useState<{ kind: "full" } | { kind: "container"; id: string }>(() => {
+    const region = containers.find((c) => openPlace && (c.id === openPlace || c.id === nodes.find((n) => n.id === openPlace)?.container));
+    return region ? { kind: "container", id: region.id } : { kind: "full" };
+  });
+  const [selected, setSelected] = useState<string | null>(() => nodes.find((n) => openPlace && n.id === openPlace)?.id ?? null);
   const [linking, setLinking] = useState<string | null>(null);
   const [edgeMenu, setEdgeMenu] = useState<number | null>(null);
   const [edgeListOpen, setEdgeListOpen] = useState(false);
@@ -966,7 +972,7 @@ export function LocationGraphEditor({
         <>
           {renderMapCanvas()}
           {selectedIdx >= 0 && (
-            <div>
+            <div id={`story-room-${selectedIdx}`} tabIndex={-1} className="scroll-mt-24">
               <p className="text-xs text-gold mb-1.5 inline-flex items-center gap-1"><Pencil size={11} strokeWidth={2} />節點詳情：{nodes[selectedIdx].name || nodes[selectedIdx].id}
                 <button type="button" onClick={() => setSelected(null)} className="ml-2 text-slate-500 hover:text-slate-300">收起</button>
               </p>
@@ -977,7 +983,7 @@ export function LocationGraphEditor({
       ) : (
         <>
           {nodes.map((_, i) => (
-            <div key={i}>{renderNodeForm(i, false)}</div>
+            <div key={i} id={`story-room-${i}`} tabIndex={-1} className="scroll-mt-24">{renderNodeForm(i, false)}</div>
           ))}
           <button
             type="button"
@@ -1068,7 +1074,7 @@ export function LocationGraphEditor({
           <div className="flex items-center justify-between">
             <div>
               <p className="text-xs text-slate-300 font-medium inline-flex items-center gap-1"><Zap size={12} strokeWidth={2} />NPC 觸發事件</p>
-              <p className="text-[11px] text-slate-500 mt-0.5">條件成立時，NPC 會主動找上玩家（無論位置），每個事件只觸發一次。</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">條件成立時，NPC 會主動找上玩家。每個事件只觸發一次。可以限定玩家要在哪裡，或再等幾回合。</p>
             </div>
             <button
               type="button"
@@ -1080,7 +1086,7 @@ export function LocationGraphEditor({
           </div>
 
           {npcEncounters.map((enc, ei) => (
-            <div key={ei} className="bg-slate-900/40 border border-slate-700/60 rounded-lg p-3 space-y-2">
+            <div key={ei} id={`story-event-${ei}`} tabIndex={-1} className="scroll-mt-24 bg-slate-900/40 border border-slate-700/60 rounded-lg p-3 space-y-2">
               <div className="grid grid-cols-[1fr_2fr_auto] gap-1.5 items-start">
                 <NpcSelect value={enc.npc} onChange={(v) => updateEncounter(ei, { npc: v })} />
                 <div>
@@ -1103,6 +1109,21 @@ export function LocationGraphEditor({
                 >
                   <X size={12} strokeWidth={2.5} />
                 </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-2">在哪裡發生
+                  <select className={baseCls} value={enc.at ?? ""} onChange={(e) => updateEncounter(ei, { at: e.target.value || undefined })}>
+                    <option value="">不限地點</option>
+                    {!!containers.length && <optgroup label="整個區域">{containers.map((c) => <option key={c.id} value={c.id}>{c.name || c.id}</option>)}</optgroup>}
+                    <optgroup label="地點">{nodeOptions.map((o) => <option key={o.id} value={o.id}>{o.name || o.id}</option>)}</optgroup>
+                    {enc.at && !nodeOptions.some((o) => o.id === enc.at) && !containers.some((c) => c.id === enc.at) && <option value={enc.at}>{enc.at}（找不到）</option>}
+                  </select>
+                </label>
+                <label className="inline-flex items-center gap-2">條件成立後再等
+                  <input type="number" min={0} step={1} className={`${baseCls} w-16`} value={enc.delay || ""} placeholder="0"
+                    onChange={(e) => updateEncounter(ei, { delay: Math.max(0, Math.floor(Number(e.target.value))) || undefined })} />
+                  回合
+                </label>
               </div>
               <div>
                 <FieldLabel label="出現方式／GM 提示" tip={FIELD_TIPS.npcEncounterBeat} />

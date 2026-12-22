@@ -518,6 +518,9 @@ export function AdminClient({
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  <Link href={`/admin/rooms/${r.id}`} className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1.5 rounded-lg">
+                    看現況
+                  </Link>
                   <button onClick={() => deleteRoom(r)} disabled={busy === r.id} className={delBtn}>
                     {busy === r.id ? "刪除中…" : "刪除"}
                   </button>

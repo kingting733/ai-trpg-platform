@@ -104,7 +104,7 @@ export function NpcRosterEditor({
   return (
     <div className="flex flex-col gap-3">
       {npcs.map((npc, i) => (
-        <div key={npc.id || i} className="relative border border-slate-600 rounded-lg p-4 bg-slate-900/50">
+        <div key={npc.id || i} id={`story-npc-${i}`} tabIndex={-1} className="scroll-mt-24 relative border border-slate-600 rounded-lg p-4 bg-slate-900/50">
           <div className="flex items-center justify-between mb-3">
             <span className="text-xs text-slate-400 font-medium">NPC {i + 1}</span>
             <button

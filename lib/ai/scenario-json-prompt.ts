@@ -15,7 +15,7 @@ import { IMPORT_GENRES, IMPORT_DIFFICULTIES } from "@/lib/ai/import-scenario";
 
 /** Bump when the prompt's contract changes materially. Shown to creators so a
  *  stale copy in someone's chat history is identifiable. */
-export const PROMPT_VERSION = "1.0";
+export const PROMPT_VERSION = "1.1";
 
 /** The six unlock terms evalTerm() actually supports (lib/game/locations.ts).
  *  An LLM inventing a seventh is the single most common import failure. */
@@ -57,8 +57,8 @@ const EXAMPLE = `{
     }
   ],
   "objectives": [
-    { "id": "obj_1", "text": "查出 1404 室前住戶的下落", "required": true },
-    { "id": "obj_2", "text": "找到能證明儀式存在的物證", "required": true }
+    { "id": "obj_1", "text": "在 1404 神位前唸出前住戶的名字", "required": true, "judge": "gate", "at": "shrine", "when": [["item:e1"]] },
+    { "id": "obj_2", "text": "取得「發黃剪報」", "required": true, "judge": "auto", "when": [["item:e1"]] }
   ],
   "endings": [
     {
@@ -277,6 +277,10 @@ ${terms}
 - 每個目標必須是「一件 GM 會在敘事裡明寫出來的事件」，不是決定、理解或抽象結果
   （✗「談成合作」「決定保留酒廠」；✓「達米恩交出酒廠鑰匙」）。一條只放一件事；有「或」就把分支放進括號。
   多步驟目標（「四個角落各放一撮米」）可以，系統會記錄進度，但每一步都要是具體事件；能拆就拆。
+- 目標可以加 judge 決定誰來判定（不加 = 由 AI 讀敘事判斷）：
+  "auto" = when 的條件達成就自動完成，適合「取得某件證物」「到達某個地點」；
+  "gate" = 條件符合後才讓 AI 判斷，適合「在某個地點做某件事」。
+  兩者都可以加 at（地點或區域 id，表示行動的角色必須在那裡），when 語法和結局相同。沒把握就不要加。
 - 每個結局都要有 description：給 AI 寫結局畫面的指示，寫「之後發生了什麼、每個角色的下場」。
 - travel_mode 用 edges 時，記得用 edges 把地點連起來，否則玩家走不到。
   同一個 container 內且 all_children_connected 為 true 的地點會自動互通，不用再拉線。

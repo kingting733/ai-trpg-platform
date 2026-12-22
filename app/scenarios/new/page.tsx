@@ -1,4 +1,5 @@
 "use client";
+import { StoryRelations } from "@/components/StoryRelations";
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -28,7 +29,7 @@ import {
 const GENRES = ["Fantasy", "Cyberpunk", "Horror", "Sci-Fi", "Mystery", "Historical", "Other"];
 const DIFFICULTIES = ["Story", "Normal", "Hard", "Nightmare"] as const;
 type Difficulty = typeof DIFFICULTIES[number];
-type Tab = "player" | "world" | "gm";
+type Tab = "player" | "world" | "gm" | "relations";
 type Status = "draft" | "published";
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
@@ -51,6 +52,8 @@ function emptyNpc(): NpcEntry {
 export default function NewScenarioPage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<Tab>("player");
+  // Room or region the relations tab asked the map editor to open.
+  const [storyPlace, setStoryPlace] = useState<string>();
 
   // Player-facing
   const [title, setTitle] = useState("");
@@ -325,6 +328,7 @@ export default function NewScenarioPage() {
     { id: "player", label: "玩家資訊" },
     { id: "world", label: "世界與故事" },
     { id: "gm", label: "主持人工具" },
+    { id: "relations", label: "故事總覽" },
   ];
 
   const gmBanner = (
@@ -334,7 +338,7 @@ export default function NewScenarioPage() {
   );
 
   return (
-    <div className="max-w-3xl mx-auto">
+    <div className={`${activeTab === "relations" ? "max-w-6xl" : "max-w-3xl"} mx-auto`}>
       <h1 className="text-3xl font-bold text-white mb-2">建立劇本</h1>
       <p className="text-slate-400 mb-6">建立新的 TRPG 冒險 — 手動填寫表格，或匯入故事文件快速預填。</p>
 
@@ -411,11 +415,11 @@ export default function NewScenarioPage() {
         )}
       </div>
 
-      <div className="flex gap-1 mb-6 bg-slate-900 rounded-lg p-1">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 mb-6 bg-slate-900 rounded-lg p-1">
         {tabs.map((tab) => (
           <button
             key={tab.id}
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => { setStoryPlace(undefined); setActiveTab(tab.id); }}
             className={`flex-1 py-2 rounded-md text-sm font-medium transition-colors ${
               activeTab === tab.id ? "bg-zinc-800 text-white" : "text-slate-400 hover:text-white"
             }`}
@@ -489,6 +493,12 @@ export default function NewScenarioPage() {
           </div>
         )}
 
+        <StoryRelations active={activeTab === "relations"} onEdit={(tab, place) => { setStoryPlace(place); setActiveTab(tab); }}
+          onReturn={() => setActiveTab("relations")}
+          nodes={locNodes} containers={locContainers} edges={locEdges} travel_mode={locTravelMode}
+          npc_placements={locNpcPlacements} npc_encounters={locNpcEncounters}
+          npcs={npcs} objectives={objectives} endings={endings} roundLimit={parseInt(failureTurnLimit)} />
+
         {activeTab === "world" && (
           <div className="flex flex-col gap-4">
             {gmBanner}
@@ -506,7 +516,12 @@ export default function NewScenarioPage() {
               )}
             </Field>
             <Field label="目標（Objective Tracker）" hint="每一條是一件主持人會在敘事裡明寫出來的事（全隊共有）。系統逐一追蹤完成狀態，供「多重結局」與「地點解鎖」引用。若未自訂結局，所有必要目標達成時自動以勝利結束。寫法規則見下方。">
-              <ScenarioObjectivesEditor objectives={objectives} onChange={setObjectives} />
+              <ScenarioObjectivesEditor objectives={objectives} onChange={setObjectives}
+                nodeOptions={locNodes.filter((n) => n.id).map((n) => ({ id: n.id, name: n.name }))}
+                regionOptions={locContainers.filter((c) => c.id).map((c) => ({ id: c.id, name: c.name }))}
+                itemOptions={locNodes.flatMap((n) => n.evidence ?? []).filter((e) => e.id).map((e) => ({ id: e.id, name: e.name }))}
+                tagOptions={Array.from(new Set(locNodes.flatMap((n) => n.evidence ?? []).flatMap((e) => e.tags ?? []))).filter(Boolean)}
+                npcOptions={npcs.filter((n) => n.name).map((n) => ({ id: n.id || n.name, name: n.name }))} />
             </Field>
             <div className="flex flex-col gap-3">
               <Field label="失敗提示（敘事用）" hint="提醒 AI 主持人哪些發展屬於不利／失敗走向——每行一項。僅作為敘事引導，不會自動結束遊戲；若要在特定情況自動以失敗結束，請改用下方「多重結局」設定失敗結局。">
@@ -546,10 +561,11 @@ export default function NewScenarioPage() {
             </div>
 
             {/* Location unlock graph */}
-            <div>
+            <div id="story-map" tabIndex={-1} className="scroll-mt-24">
               <label className="flex items-center gap-1.5 text-sm text-slate-400 mb-1"><Map size={14} strokeWidth={2} /> 地點系統（選填）</label>
               <p className="text-xs text-slate-500 mb-2">設定遊戲中的地點、線索證物、解鎖條件與 NPC 出沒。搜索成功時可向玩家揭示圖片／文字。留空則由 AI 主持人依故事自由處理場景。</p>
               <LocationGraphEditor
+                openPlace={storyPlace}
                 nodes={locNodes}
                 onChange={setLocNodes}
                 containers={locContainers}

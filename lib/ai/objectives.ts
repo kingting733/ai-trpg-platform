@@ -62,6 +62,20 @@ export interface PendingObjectiveTurn {
   actor: string;
   action: string;
   narration: string;
+  /**
+   * Objective ids that could be completed on that turn (see
+   * lib/game/objective-rules.ts). Absent on rows saved before rules existed:
+   * every objective counts.
+   */
+  open?: string[];
+}
+
+/** What the server knows about THIS turn, for the judge. */
+export interface JudgeTurn {
+  /** Server-verified facts, from buildJudgeFacts. */
+  facts?: string;
+  /** Ids this turn may complete. Absent: all of them. */
+  open?: string[];
 }
 
 /** Maximum number of unjudged turns retained on a room row. */
@@ -85,7 +99,8 @@ export function coercePendingObjectiveTurns(raw: unknown): PendingObjectiveTurn[
     const action = typeof rec.action === "string" ? rec.action : "";
     const narration = typeof rec.narration === "string" ? rec.narration.slice(0, PENDING_TURN_NARRATION_MAX) : "";
     if (!action && !narration) continue;
-    valid.push({ round, actor, action, narration });
+    valid.push({ round, actor, action, narration,
+      ...(Array.isArray(rec.open) ? { open: rec.open.filter((id): id is string => typeof id === "string") } : {}) });
   }
   return valid.slice(-MAX_PENDING_OBJECTIVE_TURNS);
 }
@@ -103,6 +118,7 @@ export function appendPendingObjectiveTurn(
     actor: turn.actor,
     action: turn.action,
     narration: turn.narration.slice(0, PENDING_TURN_NARRATION_MAX),
+    ...(turn.open ? { open: turn.open } : {}),
   };
   return [...existing, normalized].slice(-MAX_PENDING_OBJECTIVE_TURNS);
 }
@@ -407,6 +423,40 @@ Return ONLY valid JSON, no markdown:
 }
 
 /**
+ * The server's own record of the turn, in words. The judge otherwise sees only
+ * prose, so a narration that drifts ("you reach the altar") would be believed.
+ * GM-internal: never shown to players.
+ */
+export function buildJudgeFacts(input: {
+  actor: string;
+  /** Room names by character, the actor included. Null: position unknown. */
+  positions: { name: string; place: string | null }[];
+  npcsHere: string[];
+  /** Certainly not in this scene. An NPC with no fixed place is in neither list. */
+  npcsElsewhere: string[];
+  npcsDead: string[];
+  evidenceFound: string[];
+  /** Evidence not found yet. Only what an objective mentions is passed on. */
+  evidenceMissing: string[];
+  carried: string[];
+}, asked: Pick<Objective, "text">[]): string {
+  const list = (names: string[]) => Array.from(new Set(names)).slice(0, 40).join("、") || "（無）";
+  const me = input.positions.find((p) => p.name === input.actor);
+  const others = input.positions.filter((p) => p !== me && p.place);
+  const missing = input.evidenceMissing.filter((name) => asked.some((o) => o.text.includes(name)));
+  return [
+    `- ${input.actor} is at: ${me?.place ?? "（未知）"}`,
+    ...(others.length ? [`- Others: ${others.map((p) => `${p.name} @ ${p.place}`).join("、")}`] : []),
+    `- NPCs present with ${input.actor}: ${list(input.npcsHere)}`,
+    ...(input.npcsElsewhere.length ? [`- NPCs NOT in this scene: ${list(input.npcsElsewhere)}`] : []),
+    ...(input.npcsDead.length ? [`- NPCs dead: ${list(input.npcsDead)}`] : []),
+    `- Evidence the party has obtained: ${list(input.evidenceFound)}`,
+    ...(missing.length ? [`- Evidence NOT obtained yet: ${list(missing)}`] : []),
+    `- Items carried at the start of the turn: ${list(input.carried)}`,
+  ].join("\n");
+}
+
+/**
  * Build the `user` message for `checkObjectiveProgress`. Exported as a pure
  * helper so tests can assert section ordering offline: `pendingTurns` MUST sit
  * outside (after) `THIS TURN —`, never nested under the `RECENT STORY (context
@@ -419,12 +469,18 @@ export function buildObjectiveJudgeUserPrompt(
   actingCharacter: string,
   gmNarration: string,
   progress: ObjectiveProgress,
-  pendingTurns: PendingObjectiveTurn[] = []
+  pendingTurns: PendingObjectiveTurn[] = [],
+  turn: JudgeTurn = {}
 ): string {
   const checklist = incomplete
     .map((o) => {
       const note = progress[o.id]?.note;
-      return `- ${o.id}: ${o.text}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
+      // An objective whose conditions held on only some of these turns may only
+      // be completed by those turns.
+      const counts = [...(turn.open && !turn.open.includes(o.id) ? [] : ["THIS TURN"]),
+        ...pendingTurns.flatMap((t, i) => (t.open && !t.open.includes(o.id) ? [] : [`EARLIER TURN ${i + 1}`]))];
+      const only = counts.length <= pendingTurns.length ? `\n    ONLY judge this from: ${counts.join(", ")}` : "";
+      return `- ${o.id}: ${o.text}${only}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
     })
     .join("\n");
 
@@ -433,8 +489,8 @@ export function buildObjectiveJudgeUserPrompt(
       ? `\n\n---\nEARLIER TURNS THAT WERE NEVER JUDGED (judge these too, same rules as THIS TURN):\n` +
         pendingTurns
           .map(
-            (t) =>
-              `[Round ${t.round}] ${t.actor}'s ACTION: ${t.action}\nGM NARRATION OF OUTCOME: ${t.narration}`
+            (t, i) =>
+              `${turn.open || pendingTurns.some((p) => p.open) ? `EARLIER TURN ${i + 1} — ` : ""}[Round ${t.round}] ${t.actor}'s ACTION: ${t.action}\nGM NARRATION OF OUTCOME: ${t.narration}`
           )
           .join("\n\n")
       : "";
@@ -447,7 +503,7 @@ ${recentLog.slice(-6).join("\n")}
 
 THIS TURN —
 ${actingCharacter}'s ACTION: ${playerAction}
-GM NARRATION OF OUTCOME: ${gmNarration}${pendingBlock}
+GM NARRATION OF OUTCOME: ${gmNarration}${turn.facts ? `\n\nVERIFIED FACTS (THIS TURN only):\n${turn.facts}` : ""}${pendingBlock}
 
 Which objectives were ACTUALLY completed ${pendingTurns.length > 0 ? "THIS turn (or in the EARLIER TURNS THAT WERE NEVER JUDGED above)" : "THIS turn"}, and which multi-step ones advanced? Be strict.`;
 }
@@ -471,7 +527,8 @@ export async function checkObjectiveProgress(
   actingCharacter: string,
   gmNarration: string,
   progress: ObjectiveProgress,
-  pendingTurns: PendingObjectiveTurn[] = []
+  pendingTurns: PendingObjectiveTurn[] = [],
+  turn: JudgeTurn = {}
 ): Promise<ObjectiveVerdict> {
   const none: ObjectiveVerdict = { completed: [], notes: {}, judged: true };
   if (incomplete.length === 0) return none;
@@ -491,7 +548,14 @@ DO NOT mark complete for any of these (common false positives):
 - Being near, on the way to, or only partway through it (record that in "progress" instead).
 - A dice check for the action FAILED, or the narration says the attempt did not work.
 
-PROGRESS NOTES — for objectives NOT completed this turn:
+${turn.facts ? `VERIFIED FACTS are the game server's own record of THIS TURN and outrank the narration:
+- An objective that must happen in a certain place is not complete if ${actingCharacter} was somewhere else.
+- An objective about OBTAINING something listed as "NOT obtained yet" is not complete, whatever the narration says.
+- An objective done with or to an NPC in person is not complete if that NPC is listed as NOT in this scene.
+- Facts never complete an objective by themselves. Rules 1-4 still apply.
+- Small props are not tracked, so an item missing from the lists proves nothing.
+
+` : ""}PROGRESS NOTES — for objectives NOT completed this turn:
 - Add an entry in "progress" ONLY when this turn made concrete, narrated headway on a multi-step objective (e.g. one of several items placed, two of three witnesses questioned). No entry for plans, intentions, or failed attempts.
 - The note is CUMULATIVE: merge PROGRESS SO FAR with this turn's headway into one short factual line (under 60 characters, same language as the objective). Example: "已放米：東北角、西南角（2/4）".
 - Omit an objective from "progress" to keep its existing note unchanged. Never write a note for an objective you list in "completed".
@@ -510,7 +574,8 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     actingCharacter,
     gmNarration,
     progress,
-    pendingTurns
+    pendingTurns,
+    turn
   );
 
   // Observability: every no-completion turn should explain WHY (model error vs.
