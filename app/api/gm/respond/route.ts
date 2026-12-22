@@ -28,7 +28,7 @@ import {
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import {
   coerceLocationGraph,
-  prepareLocationTurn, classifyMovement, proposedDestination, permitsEvidence,
+  prepareLocationTurn, classifyMovement, permitsEvidence,
   matchEvidence, enterLocation, refreshLocationProgress, locationLabel, type LocationNode,
   positionOf,
   composeSceneChoices,
@@ -206,18 +206,6 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     return NextResponse.json({ error: "你的調查員已倒下或精神崩潰，無法行動。" }, { status: 409 });
   }
 
-  // Pull the most recent GM narration so horror in the current scene can also
-  // trigger a SAN check, not just the player's own action wording.
-  const { data: lastGm } = await supabase
-    .from("story_logs")
-    .select("content")
-    .eq("room_id", roomId)
-    .eq("entry_type", "gm_response")
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .single();
-  const sceneContext = lastGm?.content ?? "";
-
   // === DICE RESOLUTION ===
   // The SYSTEM decides the outcome; the GM only narrates it.
   //
@@ -240,6 +228,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
 
   let roll = null as ReturnType<typeof resolveAction> | null;
   let attack: AttackResult | null = null;
+  let attackSelfDmg = 0;
   // Who the actor attacked this turn (weapon or damaging spell) — feeds the
   // SCENE REACTION directive, so the victim and the witnesses respond.
   let violence: { victim: string; victimIsNpc: boolean; hurt: boolean } | null = null;
@@ -273,11 +262,59 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
     actionText = `前往${label(movement.node)}`;
   }
+  if (movement.kind === "unresolvedTravel") {
+    console.info(`[move:refuse] room=${roomId} actor=${resolvedActor.name} node=${origin ?? "-"} unresolved=${JSON.stringify(typeof actionText === "string" ? actionText.slice(0, 60) : "")}`);
+    return refuse("無法確認要前往的地點，請指明地點名稱或使用「移動」按鈕。");
+  }
   if (typeof actionText !== "string" || !actionText.trim()) return refuse("請輸入行動。");
   const selectedSpell = forcedSkill ? mythosSpellByKey(forcedSkill) : null;
   if (forcedSkill != null && !selectedSpell && !PLAYER_SKILL_LIST.some(s => s.key === forcedSkill))
     return refuse("無法使用此技能，請重新選擇。");
   const pureWalk = movement.kind === "walk" && movement.pure;
+
+  // Only the latest turn per actor has a known location. Even a failed
+  // narration can follow a move, so it supersedes that actor's older turns.
+  const sceneLimit = 20;
+  const sceneQuery = supabase
+    .from("story_logs")
+    .select("entry_type, content, character_id")
+    .eq("room_id", roomId);
+  const sceneTypes = ["action", "gm_response"];
+  const filtered = sceneQuery.in?.("entry_type", sceneTypes);
+  const { data: recentSceneLogs } = await (filtered ?? sceneQuery)
+    .order("created_at", { ascending: false })
+    .limit(sceneLimit);
+  const rows = (recentSceneLogs ?? []).filter(row => sceneTypes.includes(row.entry_type));
+  const fallbackNotice = /^(?:（系統提示：|\[System notice:|\[GM response could not be parsed|\[AI GM is not configured)/;
+  const seenActors = new Set<string>();
+  let sceneContext = "";
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.entry_type === "action") {
+      if (row.character_id) seenActors.add(row.character_id);
+      continue;
+    }
+    const text = row.content;
+    if (typeof text !== "string" || fallbackNotice.test(text)) continue;
+    if (locationGraph && locState && origin) {
+      const prev = rows[i + 1];
+      if (!prev) {
+        // A full window may have cut off the action before this reply.
+        if (recentSceneLogs?.length === sceneLimit || origin !== locationGraph.nodes.find(n => n.initial === "unlocked")?.id) break;
+      } else {
+        const prevActorId = prev.character_id;
+        if (prev.entry_type !== "action" || !prevActorId || seenActors.has(prevActorId)) continue;
+        if (sortedByDex.length > 1 && !prepared?.savedPositions[prevActorId]) continue;
+        const position = sortedByDex.length > 1
+          ? locState.positions[prevActorId]
+          : positionOf(locState, prevActorId, locationGraph);
+        if (position !== origin) continue;
+      }
+    }
+    sceneContext = text;
+    break;
+  }
+
   const mythosSpell = selectedSpell ?? (!forcedSkill && movement.kind === "local"
     ? mythosSpellByKey(detectMythosCastIntent(actionText, resolvedActor.mythos_skills)) : null);
   const hasPlacementFor = (key: string): boolean =>
@@ -500,6 +537,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const attackerRow = sortedByDex.find((c: any) => c.id === resolvedActor.id);
       const curHp = attackerRow ? attackerRow.hp : null;
       if (attackerRow && curHp != null && curHp > 0) {
+        attackSelfDmg = selfDmg;
         const newHp = Math.max(0, curHp - selfDmg);
         await admin.from("characters").update({ hp: newHp }).eq("id", attackerRow.id).throwOnError();
         attackerRow.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
@@ -554,7 +592,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
 
     // Build a RollResult so the existing dice UI shows the attacker's to-hit roll,
     // with the dodge + damage detail attached under `attack`.
-    const hitLabel = !attack.hit
+    const hitLabel = attack.fumble
+      ? (attackSelfDmg > 0 ? `攻擊大失敗，反傷自己（−${attackSelfDmg} HP）` : "攻擊大失敗")
+      : !attack.hit
       ? "攻擊失手"
       : attack.crit
       ? `重擊命中 ${attack.target_name}（無法閃避），造成 ${attack.damage} 點傷害`
@@ -729,7 +769,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   function mapEvent(content: string, round = room!.current_round) {
     mapRows.push({ room_id: roomId, round_number: round, entry_type: "system", content });
   }
+  const turnMedia: { label: string; text: string }[] = [];
   function mapMedia(image: string | undefined, text: string | undefined, fallback: string) {
+    if (text?.trim()) turnMedia.push({ label: fallback, text: text.trim() });
     if (image?.trim() || text?.trim()) mapRows.push({ room_id: roomId, round_number: room!.current_round,
       entry_type: "location_media", content: text?.trim() || fallback, ...(image?.trim() ? { media_url: image.trim() } : {}) });
   }
@@ -769,8 +811,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
     return movedNpcStates;
   }
-  function enterActor(node: LocationNode, late: boolean) {
-    const { firstVisit } = enterLocation(locationGraph!, locState!, resolvedActor.id, node, room!.current_round, late);
+  function enterActor(node: LocationNode) {
+    const { firstVisit } = enterLocation(locationGraph!, locState!, resolvedActor.id, node, room!.current_round, false);
     actorNode = node.id;
     locationProgress = true;
     mapEvent(`📍 ${resolvedActor.name} 前往：${label(node)}`);
@@ -791,7 +833,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const evidenceAwardedThisTurn: { name: string; id: string }[] = [];
 
   if (locationGraph && locState) {
-    if (movement.kind === "walk" || movement.kind === "searchAt") travelDirective = enterActor(movement.node, false);
+    if (movement.kind === "walk" || movement.kind === "searchAt") travelDirective = enterActor(movement.node);
     else if (movement.kind === "declined") travelDirective = movement.wall ?? { kind: "refused" };
     else if (movement.kind === "leaveMap") travelDirective = { kind: "off_graph" };
 
@@ -834,22 +876,39 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // Tied to the 急救 skill check the actor just rolled. Each character may only
   // be healed once per "scene" (approximated by round number — resets when the
   // round advances), preventing chain-healing from trivializing damage.
+  type FirstAidResolution = NonNullable<NonNullable<GMAIInput["resolution"]>["firstAid"]>;
+  let firstAidResult: FirstAidResolution | null = null;
   if (roll?.stat_used === "急救" && (roll.outcome === "success" || roll.outcome === "critical_success")) {
-    const actingName2 = resolvedActor?.name ?? "Unknown";
-    const targetChar =
-      sortedByDex.find((c: any) => c.name !== actingName2 && actionText.includes(c.name)) ?? resolvedActor;
-
-    if (targetChar && targetChar.hp > 0) {
+    const explicitSelf = /(?:為|替|幫|給)\s*(?:自己|自身)|(?:自己|自身)的?傷|我的傷/.test(actionText);
+    const namedPc = !explicitSelf && sortedByDex.find(c => c.id !== resolvedActor.id && actionText.includes(c.name));
+    const namedNpc = !explicitSelf && !namedPc && scenarioNpcs.find(n => actionText.includes(n.name));
+    if (namedNpc) {
+      firstAidResult = { targetName: namedNpc.name, healed: 0, newHp: 0, maxHp: 0, blockedReason: "npc_target" };
+      roll.consequence_summary = `對 ${namedNpc.name} 的包紮未改變調查員生命值。`;
+    } else {
+      const targetChar = namedPc || resolvedActor;
+      const maxHp = Math.floor((targetChar.con + targetChar.siz) / 10);
       const rawLog = room.first_aid_log as { round: number; healed: string[] } | null;
       const healedThisScene = rawLog && rawLog.round === room.current_round ? rawLog.healed : [];
       let firstAidNote: string;
+      let blockedReason: FirstAidResolution["blockedReason"] = null;
+      let healed = 0;
 
-      if (healedThisScene.includes(targetChar.name)) {
+      if (namedPc && locationGraph && locState && positionOf(locState, namedPc.id, locationGraph) !== actorNode) {
+        blockedReason = "target_absent";
+        firstAidNote = `${targetChar.name} 不在此處，無法進行急救。`;
+      } else if (targetChar.hp <= 0) {
+        blockedReason = "target_down";
+        firstAidNote = `${targetChar.name} 已倒下（HP 0），急救無法使其恢復行動。`;
+      } else if (healedThisScene.includes(targetChar.name)) {
+        blockedReason = "already_treated";
         firstAidNote = `${targetChar.name} 在這個場景已經接受過急救，這次沒有額外效果。`;
+      } else if (targetChar.hp >= maxHp) {
+        blockedReason = "full_hp";
+        firstAidNote = `${targetChar.name} 目前生命值已滿（HP ${targetChar.hp}/${maxHp}），這次沒有額外效果。`;
       } else {
-        const healAmount = rollFirstAidHeal(roll.outcome);
-        const maxHp = Math.floor((targetChar.con + targetChar.siz) / 10);
-        const newHp = Math.min(maxHp, targetChar.hp + healAmount);
+        const newHp = Math.min(maxHp, targetChar.hp + rollFirstAidHeal(roll.outcome));
+        healed = newHp - targetChar.hp;
         await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id).throwOnError();
         targetChar.hp = newHp;
 
@@ -857,9 +916,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           first_aid_log: { round: room.current_round, healed: [...healedThisScene, targetChar.name] },
         }).eq("id", roomId).throwOnError();
 
-        firstAidNote = `🩹 ${actingName2} 為 ${targetChar.name} 進行急救，恢復 ${healAmount} HP（${newHp}/${maxHp}）。`;
+        firstAidNote = `🩹 ${resolvedActor.name} 為 ${targetChar.name} 進行急救，恢復 ${healed} HP（${newHp}/${maxHp}）。`;
+        attackLedgerEntries.push({ turn: room.current_round, type: "event", character: resolvedActor.name,
+          fact: `為 ${targetChar.name} 急救，恢復 ${healed} HP` });
       }
-
+      firstAidResult = { targetName: targetChar.name, healed, newHp: targetChar.hp, maxHp, blockedReason };
+      roll.consequence_summary = firstAidNote;
       await admin.from("story_logs").insert({
         room_id: roomId,
         round_number: room.current_round,
@@ -1011,7 +1073,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
 
   const narrativeLogs = (logs ?? [])
     .reverse()
-    .filter((l: any) => l.entry_type === "action" || l.entry_type === "gm_response");
+    .filter((l: any) => l.entry_type === "action" || l.entry_type === "gm_response")
+    // Keep failed narration and its unverified request out of later judgments.
+    .filter((l, i, history) => {
+      const reply = l.entry_type === "action" ? history[i + 1] : l;
+      return reply?.entry_type !== "gm_response" || !fallbackNotice.test(reply.content);
+    });
   const fmtLog = (l: any) =>
     l.entry_type === "action" ? `[${l.characters?.name ?? "Player"}]: ${l.content}` : `[GM]: ${l.content}`;
   const storyLogSoFar = narrativeLogs.slice(-16).map(fmtLog);
@@ -1108,8 +1175,6 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
   }
   const updatedLedger = [...storyLedger, ...newLedgerEntries, ...attackLedgerEntries, ...locationLedgerEntries];
-  const earlyLocationCount = locationLedgerEntries.length;
-  const earlyCombatCount = attackLedgerEntries.length;
 
   // === OBJECTIVE STATUS (GM-only) ===
   // Tell the GM which objectives are already satisfied as of the start of this
@@ -1190,7 +1255,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           objProgress,
           npcRoster,
           sceneCtx,
-          movement.kind === "unresolvedTravel",
+          false,
           npcStateNow,
         )
       : null;
@@ -1366,11 +1431,14 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
                 skillLabel: attack.skill_label,
                 hit: attack.hit,
                 crit: attack.crit,
+                fumble: attack.fumble,
+                selfDamage: attackSelfDmg,
                 dodged: attack.dodged,
                 damage: attack.damage,
                 targetDied: attack.target_died ?? false,
               }
             : null,
+          firstAid: firstAidResult,
           socialImmune: immuneName ? { targetName: immuneName } : null,
         }
       : null,
@@ -1439,7 +1507,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // === STREAMING RESPONSE ===
   // Narration is streamed to the client token-by-token as the AI generates it
   // (the slow part of a turn); every OTHER piece of logic below — injury,
-  // items, move_to, npc_calmed, objectives, endings — is UNCHANGED from the
+  // items, npc_calmed, objectives, endings — is UNCHANGED from the
   // non-streaming version, it just runs after the stream finishes instead of
   // after a single blocking await. NDJSON over a plain streamed fetch body
   // (one JSON object per line) rather than SSE, since the client already does
@@ -1468,6 +1536,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         .order("created_at", { ascending: true });
       if (preludeRows && preludeRows.length) {
         send({ type: "prelude", rows: preludeRows });
+        // Include only this turn's authored text actually sent in the prelude.
+        for (const media of turnMedia) {
+          if (preludeRows.some(row => row.entry_type === "location_media" && row.content === media.text)) {
+            input.locationDirective += `\nTEXT JUST SHOWN TO PLAYER (${media.label}) — stay consistent with these details: ${media.text}`;
+          }
+        }
       }
     }
 
@@ -1476,21 +1550,27 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     });
 
     // Consume only markers included in this successful scene narration.
-    if (locState?.pending_beats) locState.pending_beats = locState.pending_beats.filter(p => p.node !== actorNode);
-    const approvedDestination = proposedDestination(movement, gmResponse.move_to, locationGraph, locState, actorNode);
+    if (!gmResponse.isFallback) {
+      if (locState?.pending_beats) locState.pending_beats = locState.pending_beats.filter(p => p.node !== actorNode);
+    } else if (locState && locationGraph && actorNode) {
+      // Visits and encounters already fired. Retry narration without replaying mechanics.
+      const node = actorNode;
+      const pending = (locState.pending_beats ??= []);
+      const queue = (beat: "entry" | number) => {
+        if (!pending.some(p => p.node === node && p.beat === beat)) pending.push({ node, beat });
+      };
+      if (travelDirective?.kind === "arrived" && travelDirective.firstVisit && travelDirective.node.on_enter) queue("entry");
+      for (const enc of locationFiredEncounters) {
+        const index = locationGraph.npc_encounters.indexOf(enc);
+        if (index >= 0) queue(index);
+      }
+    }
 
     // Enforce the suggested-action rules in CODE (strip character names, clamp
     // length, drop choices naming locked/hidden/unreachable places, backfill
-    // zh-TW defaults). Choices are for the NEXT turn's position — if the GM
-    // declared a move_to, validate against the anticipated destination so
-    // legitimate choices at the new location aren't dropped.
+    // zh-TW defaults). Validate against the next actor's own node.
     {
-      // Choices belong to the NEXT actor — validate against THEIR node. The
-      // actor's own move (deterministic or GM move_to) only shifts the choice
-      // scene when the next actor IS the actor (single-player rooms).
-      let choicesNode: string | null = nextActorNode ?? actorNode;
-      const nextIsActor = !nextActor || !resolvedActor || nextActor.id === resolvedActor.id;
-      if (nextIsActor && approvedDestination) choicesNode = approvedDestination.id;
+      const choicesNode = nextActorNode ?? actorNode;
       // SPLIT-PARTY CHOICES — scene isolation. When the next actor stands in a
       // DIFFERENT location, their 3 choices come from the parallel micro-call
       // that ONLY ever saw their scene (sceneChoicesPromise) — the narrating GM
@@ -1588,7 +1668,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // Horror text effect: the server decided this turn needs one (SAN check
     // fired); make sure the saved narration carries it, and log compliance so
     // "we never see the effects" is answerable from Vercel logs.
-    {
+    if (!gmResponse.isFallback) {
       const required = roll?.san_check ? horrorFxTag(roll.san_check.severity) : null;
       const fx = ensureHorrorFx(gmResponse.narration, required, roll?.san_check?.trigger_text ?? null);
       if (required || fx.emitted.length) {
@@ -1608,16 +1688,6 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       content: gmResponse.narration,
     }).throwOnError();
 
-    if (approvedDestination && locState) {
-      enterActor(approvedDestination, true);
-      const movedNpcStates = refreshMap(room.current_round, objProgress, "late");
-      await admin.from("rooms").update({
-        location_state: locState,
-        ...(movedNpcStates ? { npc_states: npcStateNow } : {}),
-      }).eq("id", roomId).throwOnError();
-      await publishMapRows();
-      await resolveSceneAggression();
-    }
     const finalKnown = sceneIdentities(true);
     if (gmResponse.npc_calmed && !corroboratesCalm(gmResponse.npc_calmed, authorizedCalm, finalKnown))
       console.info("[npc:calm] ignored unconfirmed proposal");
@@ -1725,8 +1795,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         if (!e.node) e.node = actorNode;
       }
     }
-    const lateCombat = attackLedgerEntries.slice(earlyCombatCount).map(e => ({ ...e, node: actorNode ?? undefined }));
-    const finalLedger = [...updatedLedger, ...locationLedgerEntries.slice(earlyLocationCount), ...lateCombat, ...injuryLedgerEntries, ...aiMemoryEntries];
+    const finalLedger = [...updatedLedger, ...injuryLedgerEntries, ...aiMemoryEntries];
     const recordedLocationCount = locationLedgerEntries.length;
 
     // === INVENTORY UPDATE (party-wide soft layer) ===
@@ -1774,7 +1843,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // cache-miss cost — an unbounded ledger is re-sent uncached every single turn.
     const LEDGER_STORE_LIMIT = 50;
     let finalSummary = storySummary;
-    if (nextRound !== room.current_round) {
+    if (!gmResponse.isFallback && nextRound !== room.current_round) {
       finalSummary = await raceWithTimeout<string | null>(
         refreshStorySummary(
           storySummary,
@@ -1832,6 +1901,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       scenario?.winning_targets,
       scenario?.each_player_targets
     );
+    let objectiveJudgeDeferred = false;
 
     if (!allDead && (resolvedObjectiveDefs.length > 0 || scenario?.ending_conditions)) {
       if (sharedObjectives.length === 0) {
@@ -1879,15 +1949,27 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           }
         }
 
-        const verdict = await checkObjectiveProgress(
-          incompleteObjectives(sharedObjectives, sharedProgress),
-          storyLogSoFar,
-          actionText,
-          actingName,
-          gmResponse.narration,
-          sharedProgress,
-          pendingTurns
-        );
+        const incompleteNow = incompleteObjectives(sharedObjectives, sharedProgress);
+        // Investigation summaries quote the player's request, not a verified discovery.
+        const deterministicTurnFacts = [...newLedgerEntries.filter(e => e.type !== "clue"), ...attackLedgerEntries, ...locationLedgerEntries]
+          .map((e) => e.fact)
+          .filter(Boolean);
+        const failedActionRoll =
+          !!roll?.requires_check && (roll.outcome === "failure" || roll.outcome === "critical_failure");
+        const verdict = gmResponse.isFallback
+          ? { completed: [] as string[], notes: {} as Record<string, string>, judged: false }
+          : await checkObjectiveProgress(
+              incompleteNow,
+              storyLogSoFar,
+              actionText,
+              actingName,
+              gmResponse.narration,
+              sharedProgress,
+              pendingTurns
+            );
+        if (!gmResponse.isFallback && verdict.judged === false && incompleteNow.length > 0) {
+          objectiveJudgeDeferred = true;
+        }
         // Note: completions recovered from `pendingTurns` are stamped with the
         // current turn's `actingName` and `room.current_round` rather than the
         // original unjudged turn's actor/round. Intentional: the judge returns
@@ -1927,12 +2009,17 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
 
         if (pendingTurnsSupported) {
           if (verdict.judged === false) {
-            const nextPending = appendPendingObjectiveTurn(pendingTurns, {
-              round: room.current_round,
-              actor: actingName,
-              action: actionText,
-              narration: gmResponse.narration,
-            });
+            const skipFallbackAppend = gmResponse.isFallback && (failedActionRoll || deterministicTurnFacts.length === 0);
+            const nextPending = skipFallbackAppend
+              ? pendingTurns
+              : appendPendingObjectiveTurn(pendingTurns, {
+                  round: room.current_round,
+                  actor: actingName,
+                  action: gmResponse.isFallback ? "系統結算" : actionText,
+                  narration: gmResponse.isFallback
+                    ? `（系統已確認事實：${deterministicTurnFacts.join("；")}）`
+                    : gmResponse.narration,
+                });
             try {
               const { error: pendingWriteErr } = await admin
                 .from("rooms")
@@ -2054,10 +2141,15 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
 
     // Turn limit defeat — evaluated AFTER objectives and endings so a winning
-    // action on the final allowed round succeeds, and fires only when the final
-    // round finishes wrapping without an ending (Finding 6).
+    // action on the final allowed round succeeds. A failed judge gets one
+    // catch-up turn, even when several players remain in the extra round.
+    const deferFinalTurnLimit =
+      objectiveJudgeDeferred &&
+      !!scenario?.failure_turn_limit &&
+      room.current_round <= scenario.failure_turn_limit;
     if (
       !ending.triggered &&
+      !deferFinalTurnLimit &&
       scenario?.failure_turn_limit &&
       nextRound > scenario.failure_turn_limit
     ) {

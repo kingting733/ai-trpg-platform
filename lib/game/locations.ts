@@ -986,13 +986,15 @@ export function prepareLocationTurn(graph: LocationGraph, raw: unknown, chars: r
   round: number, progress: ObjectiveProgressLike) {
   const fresh = !raw || (typeof raw === "object" && !Object.keys(raw).length);
   const state = fresh ? initLocationState(graph) : coerceLocationState(raw, graph);
+  // Legacy seeding cannot establish where a past narration happened.
+  const savedPositions = { ...state.positions };
   for (const c of chars) {
     const pos = positionOf(state, c.id, graph);
     if (pos) state.positions[c.id] = pos;
   }
   const discovered = fresh && state.current ? applyDiscovers(graph, state, state.current) : [];
   const { unlocked } = evaluateUnlocks(graph, state, round, progress);
-  return { state, fresh, discovered, unlocked };
+  return { state, fresh, discovered, unlocked, savedPositions };
 }
 
 export function refreshLocationProgress(graph: LocationGraph, state: LocationState, round: number,
@@ -1039,7 +1041,7 @@ export function entryNodeOf(graph: LocationGraph, containerId: string): Location
 /** Directed adjacency between PLACE nodes: edges (container endpoints resolved
  *  to their entry node) plus sibling links inside all_children_connected
  *  containers. Pure structure — lock status is applied by the callers. */
-function buildAdjacency(graph: LocationGraph): Map<string, Set<string>> {
+export function buildAdjacency(graph: LocationGraph): Map<string, Set<string>> {
   const adj = new Map<string, Set<string>>();
   const link = (a: string, b: string) => {
     if (!adj.has(a)) adj.set(a, new Set());
@@ -1072,7 +1074,7 @@ export interface ComputedExits {
 }
 
 /** The authoritative per-turn exit computation used by the GM directive, the
- *  travel matcher, GM move_to validation and the player panel.
+ *  travel matcher and the player panel.
  *  `fromNode` (split-party): the character's own node; omitted/null falls back
  *  to the legacy party position. */
 export function computeExits(graph: LocationGraph, state: LocationState, fromNode?: string | null): ComputedExits {
@@ -1447,9 +1449,10 @@ export function resolveMoveTarget(name: string, graph: LocationGraph, state: Loc
   return match && match !== "ambiguous" && computeExits(graph, state, origin).open.some(n => n.id === match.id) ? match : null;
 }
 
-export function proposedDestination(movement: Movement, proposal: string | null | undefined, graph: LocationGraph | null,
-  state: LocationState | null, origin: string | null): LocationNode | null {
-  return movement.kind === "unresolvedTravel" && proposal && graph && state ? resolveMoveTarget(proposal, graph, state, origin) : null;
+// Legacy callers cannot authorize travel after resolution.
+export function proposedDestination(_movement: Movement, _proposal: string | null | undefined, _graph: LocationGraph | null,
+  _state: LocationState | null, _origin: string | null): LocationNode | null {
+  return null;
 }
 
 export function permitsEvidence(movement: Movement, passed: boolean, arrived: string | null): boolean {
@@ -1675,7 +1678,7 @@ export function buildLocationBlock(
   objectiveProgress: ObjectiveProgressLike = {},
   npcRoster: NpcRef[] = [],
   scene?: SceneContext | null,
-  allowProposal = false,
+  _allowProposal = false,
   npcStates: Record<string, NpcAnchorLike> = {},
 ): string {
   const sceneNode = scene?.actorNode ?? state.current;
@@ -1685,7 +1688,7 @@ export function buildLocationBlock(
     const node = graph.nodes.find(n => n.id === id);
     return node ? locationLabel(node, graph, state, sceneNode) : "（未知）";
   };
-  const lines: string[] = ["LOCATION SYSTEM (server-authoritative — you MUST follow this; you cannot reveal hidden places yourself, and a character's position only changes via the move_to field below or a TRAVEL notice from the system):"];
+  const lines: string[] = ["LOCATION SYSTEM (server-authoritative — you MUST follow this; you cannot reveal hidden places yourself, and a character's position only changes when a TRAVEL THIS TURN notice from the system confirms it):"];
 
   if (current) {
     // Region breadcrumb (1404室 › 1404神位) so the GM narrates the right scale.
@@ -1771,9 +1774,7 @@ export function buildLocationBlock(
   }
   lines.push("Locations not listed above are UNKNOWN to the players — never name, confirm, or hint at their existence until the system announces them.");
   const mover = scene ? scene.actorName : "the party";
-  lines.push(allowProposal && !travel
-    ? `MOVING: resolve the indirect destination only if clear. Set move_to to its exact open exit name and narrate only ${mover} moving. Otherwise stay here and set move_to to null.`
-    : "Set move_to to null. Narrate only the server-confirmed position and travel outcome.");
+  lines.push("Positions are server-decided; narrate only the server-confirmed position and travel outcome below.");
 
   if (travel) {
     if (travel.kind === "arrived") {
@@ -1800,7 +1801,7 @@ export function buildLocationBlock(
           `OFF-GRAPH MOVEMENT (STRICT — this scenario's map is FIXED to the KNOWN LOCATIONS listed above; there is nothing beyond it):`,
           `the actor tried to leave to a place that is NOT on the map (e.g. "go outside", "leave this room", a street, a shop, "anywhere else"). Do NOT invent a new area, side-scene, exterior, or destination, and do NOT let anyone leave the map. Keep ${mover} at this scene's location.`,
           `Narrate briefly and in-world why they can't simply wander off that way (the exit is blocked/leads nowhere useful/there is no reason to leave), then point them at the real routes: name the 可前往 locations as the only ways onward.${discoveredLocked.length ? " Locked-but-known places exist too, but stay closed until their conditions are met." : ""}`,
-          `Set "move_to" to null. Award no evidence, confirm no hidden place, advance no unlock condition.`,
+          `Award no evidence, confirm no hidden place, advance no unlock condition.`,
         ].join(" ")
       );
     }
