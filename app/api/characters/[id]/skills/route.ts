@@ -4,10 +4,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { SKILL_ALLOC_CAP } from "@/lib/game/skills";
 
 // Base skill values (mirrors CardRollReveal.tsx SKILLS list).
-const SKILL_BASES: Record<string, number | "dex2" | "app2" | "inv_app"> = {
+const SKILL_BASES: Record<string, number | "dex3" | "app2" | "inv_app"> = {
   spot_hidden: 10, listen: 10, library_use: 10, psychology: 1,
   persuade: 5, fast_talk: 5, charm: "app2", intimidate: "inv_app",
-  dodge: "dex2", first_aid: 1, stealth: 1, lockpick: 1, drive_auto: 0,
+  dodge: "dex3", first_aid: 1, stealth: 1, lockpick: 1, drive_auto: 0,
   firearms: 20, occult: 5, fighting: 25,
 };
 
@@ -45,7 +45,7 @@ export async function PATCH(
   function floorFor(key: string): number {
     if (typeof seeded[key] === "number") return seeded[key];
     const rawBase = SKILL_BASES[key];
-    return rawBase === "dex2" ? Math.floor(dex / 2)
+    return rawBase === "dex3" ? Math.floor(dex / 3)
          : rawBase === "app2" ? Math.floor(app / 2)
          : rawBase === "inv_app" ? Math.floor((100 - app) / 5)
          : (rawBase ?? 0);

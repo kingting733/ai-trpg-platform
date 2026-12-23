@@ -183,7 +183,7 @@ const SKILL_ZH: Record<string, string> = {
 const SKILL_PICKER: { label: string; keys: string[] }[] = [
   { label: "調查 / 感知", keys: ["spot_hidden", "listen", "library_use", "occult"] },
   { label: "社交 / 心理", keys: ["persuade", "fast_talk", "charm", "intimidate", "psychology"] },
-  { label: "行動 / 風險", keys: ["dodge", "stealth", "lockpick", "drive_auto", "first_aid", "fighting", "firearms"] },
+  { label: "行動 / 風險", keys: ["stealth", "lockpick", "drive_auto", "first_aid", "fighting", "firearms"] },
 ];
 
 // Flavor lines shown while the GM is thinking, BEFORE the first narration token

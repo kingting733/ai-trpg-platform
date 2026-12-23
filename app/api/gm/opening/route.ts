@@ -17,6 +17,7 @@ import {
   coerceLocationGraph,
   coerceLocationState,
   initLocationState,
+  unshownClueObjects,
   applyDiscovers,
   evaluateUnlocks,
   locationShortName,
@@ -402,6 +403,10 @@ export async function POST(request: Request) {
     locationGraph,
     effectiveLocState,
     effectiveLocState?.current ?? null,
+    // Never offer an object the opening did not show.
+    locationGraph && effectiveLocState
+      ? unshownClueObjects(locationGraph, effectiveLocState, opening.scene)
+      : undefined,
   );
 
   // Guard 3: atomic claim on opening publication — only one concurrent request

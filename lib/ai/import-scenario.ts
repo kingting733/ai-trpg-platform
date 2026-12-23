@@ -168,6 +168,7 @@ function normalizeNpcs(v: unknown): NpcEntry[] {
         // Behavioural fields — previously dropped on import, which silently
         // discarded the whole NPC-knowledge system and every combat stance.
         ...(disposition ? { disposition } : {}),
+        ...(x.chase === "once" || x.chase === "always" ? { chase: x.chase } : {}),
         ...(x.social_immune === true ? { social_immune: true } : {}),
         ...(x.armed === true ? { armed: true } : {}),
         ...(knowledge ? { knowledge } : {}),

@@ -7,7 +7,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, InjurySeverity,
-  resolveAttack, dodgeValueOf, NPC_DEFAULT_DODGE, AttackResult,
+  resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
   detectAttackTypeForTargets, detectNamedStrike, resolveFuzzyNpcTarget, findNamedNonCandidate, isBareNameLike, resolveSanCheck,
   matchInjuredNpc,
   PLAYER_SKILL_LIST,
@@ -34,6 +34,10 @@ import {
   resolveTravelIntent,
   looksLikeTravel,
   matchEvidence,
+  performedClues,
+  unshownClueObjects,
+  startChases,
+  arriveChasers,
   applyDiscovers,
   positionOf,
   applyActorMove,
@@ -55,7 +59,7 @@ import {
 } from "@/lib/game/locations";
 import { type NpcRef, resolveNpc, npcStateKey, npcStateEntry, npcDisplayName } from "@/lib/game/npc";
 import { mythosSpellByKey, resolveMythosCast, rollShrivellingDamage, detectMythosCastIntent, MYTHOS_MP_COST } from "@/lib/game/mythos";
-import { npcAsAttacker, npcAttackType, coerceDisposition, isNpcHostile, fightsBack } from "@/lib/game/npc-combat";
+import { npcAsAttacker, npcAttackType, coerceDisposition, coerceChase, isNpcHostile, fightsBack } from "@/lib/game/npc-combat";
 import {
   coerceInventory,
   applyItemEvents,
@@ -242,6 +246,8 @@ export async function POST(request: Request) {
   // second charge for the same blow (playtest: 打陳婆婆 −5 by the NPC strike,
   // then −2 more from the GM's narration of it), so it is dropped.
   const combatSettled = new Set<string>();
+  // Clue ids this action obtains outright (see the solo-check branch).
+  let cluesPerformed: string[] = [];
   let actorDied = false;
   let actorBroke = false;
 
@@ -519,8 +525,8 @@ export async function POST(request: Request) {
     // ── Contested attack path ──
     const isNpc = !targetChar;
     const targetName: string = isNpc ? (targetNpcName as string) : targetChar.name;
-    // Defender 閃避: players use DEX/2 (or stored skill). For an NPC, use the
-    // declared sheet's DEX/2 when it has one, so a nimble NPC actually evades
+    // Defender 閃避: players use DEX/3 (or stored skill). For an NPC, use the
+    // declared sheet's DEX/3 when it has one, so a nimble NPC actually evades
     // better than a sluggish one; fall back to the flat default for stat-less,
     // GM-invented NPCs.
     let dodgeVal: number;
@@ -529,7 +535,7 @@ export async function POST(request: Request) {
     } else {
       const declaredNpc = resolveNpc(targetName, scenarioNpcs as any);
       const npcDex = declaredNpc && typeof (declaredNpc as any).dex === "number" ? (declaredNpc as any).dex : null;
-      dodgeVal = npcDex != null && npcDex > 0 ? Math.floor(npcDex / 2) : NPC_DEFAULT_DODGE;
+      dodgeVal = npcDex != null && npcDex > 0 ? dodgeFromDex(npcDex) : NPC_DEFAULT_DODGE;
     }
     attack = resolveAttack(resolvedActor, dodgeVal, attackType, targetName, isNpc);
     violence = { victim: targetName, victimIsNpc: isNpc, hurt: attack.damage > 0 };
@@ -749,7 +755,18 @@ export async function POST(request: Request) {
     };
   } else {
     // ── Normal solo action check ──
-    roll = resolvedActor ? resolveAction(actionText, resolvedActor, sceneContext, forcedSkill) : null;
+    // Doing exactly what a clue's 取得方式 asks for needs no dice: the player saw
+    // the thing and picked it up. (It used to be the reverse — an action that
+    // needed no check could never award a clue, so 「查看告示」 read the notice
+    // aloud and recorded nothing.) A non-search check — picking a lock, talking
+    // somebody round — still has to be passed.
+    if (resolvedActor && combatGraph && combatLocState && !looksLikeTravel(actionText) &&
+        checkKindOf(actionText, forcedSkill) !== "other") {
+      cluesPerformed = performedClues(actionText, combatGraph, combatLocState, combatActorNode).map((e) => e.id);
+    }
+    roll = resolvedActor
+      ? resolveAction(actionText, resolvedActor, sceneContext, forcedSkill, cluesPerformed.length > 0)
+      : null;
 
     // Total SAN change = action's own SAN change + horror SAN-check loss (separate roll).
     const sanCheckLoss = roll?.san_check?.san_loss ?? 0;
@@ -904,15 +921,56 @@ export async function POST(request: Request) {
   const isSearchAction =
     SEARCH_RE.test(actionText) || SEARCH_SKILLS.has(roll?.stat_used ?? "");
 
+  // === PURSUIT === facts for the GM, plus the one place a chase is started.
+  const chaseLines: string[] = [];
+  let pursuit = null as { from: string | null; to: string; npcs: string[] } | null;
+  const npcsStandingAt = (node: string | null): string[] =>
+    locationGraph && locState && node
+      ? evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, node, npcRoster)
+      : [];
+  const beginPursuit = async (from: string | null, to: string, npcs: string[]): Promise<void> => {
+    if (!locationGraph || !locState || !from || from === to || !resolvedActor) return;
+    // It has no reason to leave while somebody else is still in reach.
+    const othersThere = sortedByDex.some((c: any) =>
+      c.id !== resolvedActor.id && c.hp > 0 && c.san > 0 && positionOf(locState!, c.id, locationGraph) === from);
+    if (othersThere) return;
+    const off = startChases(locState, npcs, to, room.current_round, npcRoster, (ref) => {
+      const st = npcStateEntry(ref, npcRoster, npcStateNow);
+      const declared: any = resolveNpc(ref, scenarioNpcs);
+      return st?.alive !== false && isNpcHostile(st, coerceDisposition(declared?.disposition)) ? coerceChase(declared?.chase) : "none";
+    });
+    for (const ref of off) {
+      const name = npcDisplayName(ref, npcRoster);
+      chaseLines.push(`${name} is COMING AFTER ${resolvedActor.name} but has NOT arrived: show it only as distant pursuit (footsteps, a shape far behind). It cannot touch anyone this turn.`);
+      console.info(`[npc:chase] room=${roomId} round=${room.current_round} ${name} ${from} → ${to}`);
+      await admin.from("story_logs").insert({
+        room_id: roomId, round_number: room.current_round, entry_type: "system",
+        content: `👣 ${name} 正在追來。`,
+      });
+    }
+  };
+
   // Split-party: everything below is relative to the ACTING character's node.
   let actorNode: string | null = null;
   if (locationGraph && locState) {
     actorNode = resolvedActor ? positionOf(locState, resolvedActor.id, locationGraph) : locState.current;
+    // A pursuer whose round has come is here BEFORE the actor moves: leaving
+    // this turn still gets away from it, staying does not.
+    for (const a of arriveChasers(locationGraph, locState, room.current_round, objProgress, npcRoster)) {
+      chaseLines.push(`${npcDisplayName(a.npc, npcRoster)} has CAUGHT UP and is now at ${locationShortName(locationGraph.nodes.find((n) => n.id === a.at)?.name ?? a.at)}.`);
+      await admin.from("story_logs").insert({
+        room_id: roomId, round_number: room.current_round, entry_type: "system",
+        content: `👣 ${npcDisplayName(a.npc, npcRoster)} 追上來了。`,
+      });
+    }
     // A search that NAMES another location should relocate the ACTOR there
     // first, then search it — players expect "偵查 B" (while in A) to search B,
     // not A. Reuses the travel machinery below; if the named place is locked,
     // the normal soft-wall/unknown directives fire and nobody moves.
+    // Handling a clue that is right HERE is never travel, even when its wording
+    // resembles another place (「查看員工通道門上的告示」 → 員工休息室).
     const searchElsewhere =
+      cluesPerformed.length === 0 &&
       !looksLikeTravel(actionText) &&
       isSearchAction &&
       resolveTravelIntent(actionText, locationGraph, locState, actorNode) != null;
@@ -926,7 +984,7 @@ export async function POST(request: Request) {
     // punctuation, at most 4 chars may remain — mentioning a place mid-sentence
     // still never teleports.
     let bareNameTravel = false;
-    if (!looksLikeTravel(actionText) && !searchElsewhere) {
+    if (cluesPerformed.length === 0 && !looksLikeTravel(actionText) && !searchElsewhere) {
       const probe = resolveTravelIntent(actionText, locationGraph, locState, actorNode);
       if (probe) {
         let residue = actionText;
@@ -960,6 +1018,8 @@ export async function POST(request: Request) {
       if (intent) {
         if (intent.kind === "go") {
           const targetNode = intent.node;
+          const nodeBeforeMove = actorNode;
+          const npcsBeforeMove = npcsStandingAt(actorNode);
           // Moves ONLY the actor; first visit BY ANYONE fires discovers and
           // first-visit media (shared party knowledge).
           const moved = resolvedActor
@@ -980,6 +1040,7 @@ export async function POST(request: Request) {
           // a log message; only real unlocks announce (see the UNLOCKS pass —
           // a discover whose conditions already hold unlocks there this turn).
           travelDirective = { kind: "arrived", node: targetNode, firstVisit };
+          pursuit = { from: nodeBeforeMove, to: targetNode.id, npcs: npcsBeforeMove };
           locationProgress = true;
           await admin.from("story_logs").insert({
             room_id: roomId,
@@ -1020,15 +1081,24 @@ export async function POST(request: Request) {
       }
     }
 
+    if (pursuit) await beginPursuit(pursuit.from, pursuit.to, pursuit.npcs);
+
     // 2. EVIDENCE — a passed check can award clues at the current location. A
     //    generic search reveals search-obtainable clues; a specific action
     //    (e.g. 破壞電腦) reveals the clue whose 取得方式 it matches.
     const passedCheck =
       !!roll?.requires_check &&
       (roll.outcome === "success" || roll.outcome === "critical_success");
-    if (passedCheck) {
+    if (passedCheck || cluesPerformed.length > 0) {
       // Evidence lives where the ACTOR now stands (after any travel this turn).
-      const found = matchEvidence(actionText, locationGraph, locState, isSearchAction, actorNode);
+      const matched = passedCheck
+        ? [
+            ...matchEvidence(actionText, locationGraph, locState, isSearchAction, actorNode),
+            ...performedClues(actionText, locationGraph, locState, actorNode),
+          ]
+        : performedClues(actionText, locationGraph, locState, actorNode)
+            .filter((e) => cluesPerformed.includes(e.id));
+      const found = Array.from(new Map(matched.map((e) => [e.id, e])).values());
       for (const ev of found) {
         locState.evidence_found.push(ev.id);
         locationProgress = true;
@@ -1268,14 +1338,18 @@ export async function POST(request: Request) {
         npcAsAttacker(profile), dodgeValueOf(target), npcAttackType(profile), target.name, false,
       );
 
+      // The 閃避 the server rolled for the target — shown, so a player can see
+      // the reaction happened instead of wondering why they never got one.
+      const dodgeNote = result.crit ? "重擊，無法閃避，"
+        : result.dodge_roll != null ? `閃避 ${result.dodge_roll}／需 ${result.dodge_target} 以下，` : "";
       let logLine: string;
       if (result.damage > 0) {
         const newHp = Math.max(0, target.hp - result.damage);
         await admin.from("characters").update({ hp: newHp }).eq("id", target.id);
         target.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
         logLine = newHp > 0
-          ? `💢 ${target.name} 被 ${npcName} 的${result.skill_label}攻擊命中（−${result.damage} HP，剩餘 ${newHp}）`
-          : `☠ ${target.name} 被 ${npcName} 擊倒。`;
+          ? `💢 ${target.name} 被 ${npcName} 的${result.skill_label}攻擊命中（${dodgeNote}−${result.damage} HP，剩餘 ${newHp}）`
+          : `☠ ${target.name} 被 ${npcName} 擊倒（${dodgeNote}−${result.damage} HP）。`;
         npcActionLines.push(`${npcName} attacked ${target.name} and HIT for ${result.damage} damage${newHp <= 0 ? ` — ${target.name} is DOWN` : ""}.`);
         attackLedgerEntries.push({
           turn: room.current_round, type: newHp <= 0 ? "death" : "event", character: target.name,
@@ -1290,7 +1364,7 @@ export async function POST(request: Request) {
         npcActionLines.push(`${npcName} fumbled its attack and hurt itself.`);
       } else {
         logLine = result.dodged
-          ? `🌀 ${target.name} 閃避了 ${npcName} 的攻擊。`
+          ? `🌀 ${target.name} 閃避了 ${npcName} 的攻擊（閃避 ${result.dodge_roll}／需 ${result.dodge_target} 以下）。`
           : `✖ ${npcName} 的攻擊落空。`;
         npcActionLines.push(result.dodged
           ? `${npcName} attacked ${target.name}, who DODGED.`
@@ -1656,6 +1730,9 @@ export async function POST(request: Request) {
     objectiveDirective,
     locationDirective,
     inventoryDirective: buildInventoryBlock(inventory),
+    pursuitDirective: chaseLines.length
+      ? `PURSUIT (authoritative — narrate it):\n${chaseLines.map((l) => `- ${l}`).join("\n")}`
+      : null,
     npcActionDirective: npcActionLines.length
       ? `NPC ACTIONS THIS TURN — MANDATORY NARRATION BEATS. The system already rolled these hostile-NPC attacks and ALREADY APPLIED THE HP LOSS; the players have seen the damage lines on screen. You MUST narrate every one of them as it happened. Omitting one produces a scene where a player silently loses HP for no reason they can read. Do NOT invent different outcomes, extra attacks, or attacks that were not listed:\n${npcActionLines.map((l) => `- ${l}`).join("\n")}`
       : null,
@@ -1825,6 +1902,9 @@ export async function POST(request: Request) {
       // Choices belong to the NEXT actor — validate against THEIR node. The
       // actor's own move (deterministic or GM move_to) only shifts the choice
       // scene when the next actor IS the actor (single-player rooms).
+      // Everything the players have been told lately. An option may only name a
+      // clue's object once the story has shown it.
+      const shownText = [gmResponse.narration, ...narrativeLogs.slice(-16).filter((l: any) => l.entry_type === "gm_response").map((l: any) => l.content ?? "")].join("\n");
       let choicesNode: string | null = nextActorNode ?? actorNode;
       const nextIsActor = !nextActor || !resolvedActor || nextActor.id === resolvedActor.id;
       if (nextIsActor && locationGraph && locState && typeof gmResponse.move_to === "string" && gmResponse.move_to.trim()) {
@@ -1858,6 +1938,7 @@ export async function POST(request: Request) {
           locationGraph, locState, nextActorNode, room.current_round, objProgress, npcRoster,
           (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
           6,
+          shownText,
         );
         const sanitizedIso = sanitizeChoicesWithMeta(
           isolated,
@@ -1865,7 +1946,7 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           nextActorNode,
-          undefined,
+          unshownClueObjects(locationGraph, locState, shownText),
           sceneFallbacks,
         );
         if (sanitizedIso.kept > 0) {
@@ -1899,12 +1980,13 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           choicesNode,
-          undefined,
+          locationGraph && locState ? unshownClueObjects(locationGraph, locState, shownText) : undefined,
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
                 (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
                 6,
+                shownText,
               )
             : [],
         );
@@ -1959,6 +2041,7 @@ export async function POST(request: Request) {
     ) {
       const dest = resolveMoveTarget(gmResponse.move_to, locationGraph, locState, actorNode);
       if (dest) {
+        const npcsBeforeMove = npcsStandingAt(actorNode);
         // Moves ONLY the acting character (mirrors legacy current inside).
         const moved = resolvedActor
           ? applyActorMove(locationGraph, locState, resolvedActor.id, dest.id, room.current_round)
@@ -1972,6 +2055,7 @@ export async function POST(request: Request) {
               }
               return { firstVisit: false, discovered: [] };
             })();
+        const nodeBeforeMove = actorNode;
         actorNode = dest.id;
         const firstVisit = moved.firstVisit;
         if (firstVisit) {
@@ -1996,6 +2080,7 @@ export async function POST(request: Request) {
           entry_type: "system",
           content: `📍 ${resolvedActor?.name ?? "隊伍"} 前往：${locationShortName(dest.name)}`,
         });
+        await beginPursuit(nodeBeforeMove, dest.id, npcsBeforeMove);
         await admin.from("rooms").update({ location_state: locState }).eq("id", roomId);
       }
     }
@@ -2068,6 +2153,14 @@ export async function POST(request: Request) {
     }
     if (injury?.target && combatSettled.has(injury.is_npc ? npcStateKey(injury.target, npcRoster) : injury.target)) {
       console.info(`[injury] room=${roomId} round=${room.current_round} dropped GM-flagged injury on ${injury.target} (${injury.severity}): combat already settled their HP this turn`);
+      injury = undefined;
+    }
+    // Looking for something and not finding it does not hurt. The GM liked to
+    // add a scraped knuckle to every failed 偵查, which cost a 3-HP investigator
+    // a third of what they had left. A 大失敗 may still hurt.
+    if (injury?.target && !injury.is_npc && injury.target === resolvedActor?.name &&
+        SEARCH_SKILLS.has(roll?.stat_used ?? "") && roll?.outcome !== "critical_failure") {
+      console.info(`[injury] room=${roomId} round=${room.current_round} dropped GM-flagged injury on ${injury.target} (${injury.severity}): the turn was an ordinary search`);
       injury = undefined;
     }
     if (injury && injury.target && injury.severity) {
@@ -2154,6 +2247,24 @@ export async function POST(request: Request) {
             undefined,
             newFallbacks,
           ).choices;
+    }
+
+    // === ESCAPE OPTION === An enemy in the room and a way out: always offer it.
+    // Server-written, because the sanitizer discards every movement the GM
+    // suggests (移動 has its own button) — including 「往湖邊跑」 when something is
+    // killing the player.
+    const escapeNode = locationGraph && locState && nextActor ? positionOf(locState, nextActor.id, locationGraph) : null;
+    if (locationGraph && locState && escapeNode && gmResponse.choices.length) {
+      const enemyHere = evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, escapeNode, npcRoster)
+        .some((ref) => {
+          const st = npcStateEntry(ref, npcRoster, npcStateNow);
+          return st?.alive !== false && isNpcHostile(st, coerceDisposition((resolveNpc(ref, scenarioNpcs) as any)?.disposition));
+        });
+      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, locState, escapeNode).open, locState);
+      const way = fresh[0] ?? seen[0];
+      if (enemyHere && way) {
+        gmResponse.choices = [`逃往${locationShortName(way.name)}`, ...gmResponse.choices].slice(0, CHOICE_COUNT);
+      }
     }
 
     // === MEMORY UPDATE ===
