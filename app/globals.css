@@ -698,3 +698,50 @@ body {
 }
 @keyframes gacha-stamp-puff { 0% { transform: rotate(-14deg) scale(.9); opacity: .9; } 100% { transform: rotate(-14deg) scale(1.7); opacity: 0; } }
 .gacha-fade-up { animation: gacha-fade-up .5s ease-out .25s both; }
+
+/* ─── Investigator card (components/InvestigatorCard.tsx). The frame is the
+   padding; how bright its metal is says how rare the card is. ─── */
+.gtap { display: block; width: 100%; text-align: left; transition: transform .18s ease-out; -webkit-tap-highlight-color: transparent; }
+.gtap:focus-visible, .icon-btn:focus-visible { outline: 2px solid #d4b87a; outline-offset: 3px; border-radius: 12px; }
+@media (hover: hover) { .gtap:not(:disabled):hover { transform: translateY(-4px); } }
+.gtap:not(:disabled):active { transform: scale(.97); }
+.gtap:disabled { cursor: not-allowed; }
+.gcard { display: block; position: relative; aspect-ratio: 5/7; border-radius: 12px; padding: 3px; background: #3a3020; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+.gcard-in { display: block; position: relative; height: 100%; border-radius: 9px; overflow: hidden; background: #14110c; }
+.gcard-art { position: absolute; left: 50%; top: -7%; height: 92%; width: auto; max-width: none; transform: translateX(-50%) scale(1.08); }
+.gcard-shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(12,10,7,0) 45%, rgba(12,10,7,.88) 68%, #0c0a07 82%); }
+.gcard-line { position: absolute; inset: 6px; border: 1px solid rgba(201,169,110,.22); border-radius: 5px; pointer-events: none; }
+.gcard-big .gcard-line { inset: 9px; }
+.t-Common .gcard-art { filter: saturate(.45) brightness(.82); }
+.t-Rare { background: linear-gradient(160deg,#8f7747,#4c3d22 55%,#7d673b); }
+.t-Epic { padding: 4px; background: linear-gradient(150deg,#d4b87a,#6d5830 38%,#b7985c 62%,#5c4925); box-shadow: 0 6px 18px rgba(0,0,0,.5), 0 0 18px rgba(201,169,110,.16); }
+.t-Epic .gcard-line { border-color: rgba(201,169,110,.45); }
+.t-Legendary { padding: 5px; background: linear-gradient(145deg,#fff0c4,#c9a96e 22%,#7a6030 45%,#f0d99c 64%,#a8884f 82%,#fff0c4); box-shadow: 0 6px 18px rgba(0,0,0,.5), 0 0 30px rgba(212,184,122,.36); }
+.t-Legendary .gcard-line { border: 3px double rgba(233,213,163,.75); }
+.t-Legendary .gcard-art { filter: brightness(1.18); }
+.gcard.is-selected { outline: 3px solid #d4b87a; outline-offset: 3px; }
+.gcard-back { background: linear-gradient(160deg,#4a3c22,#2a2214); }
+.gcard-back .gcard-in { display: grid; place-items: center; background: repeating-linear-gradient(45deg,#1a150e 0 9px,#15110b 9px 18px); }
+.gcard-sheen { position: absolute; inset: -20% -60%; background: linear-gradient(105deg, transparent 42%, rgba(255,240,200,.24) 50%, transparent 58%); transform: translateX(-60%); animation: gcard-sheen 6s ease-in-out infinite; }
+.t-Epic .gcard-sheen { opacity: .5; animation-delay: 1.4s; }
+@keyframes gcard-sheen { 0%, 62% { transform: translateX(-60%); } 100% { transform: translateX(60%); } }
+.gbadge { display: grid; place-items: center; height: 28px; width: 28px; border-radius: 50%; background: rgba(12,10,7,.86); border: 1px solid rgba(201,169,110,.45); }
+.icon-btn { display: grid; place-items: center; flex-shrink: 0; height: 44px; width: 44px; border-radius: 10px; border: 1px solid #2e2416; background: #15110b; color: #d4d4d8; }
+.icon-btn:hover { color: #d4b87a; }
+/* Card detail: full screen on a phone, centred panel on a computer. */
+.card-detail { margin: 0; padding: 0; border: 0; width: 100%; max-width: none; height: 100vh; height: 100dvh; max-height: none; background: #100d09; color: inherit; overflow-y: auto; overscroll-behavior: contain; }
+.card-detail::backdrop { background: rgba(5,4,2,.82); }
+.card-detail[open] { animation: card-detail-in .24s cubic-bezier(.2,.8,.3,1); }
+.card-detail-body { position: relative; padding: 20px 18px 32px; display: grid; gap: 20px; }
+.card-detail-face { width: min(52vw,210px); animation: card-detail-deal .3s cubic-bezier(.2,.8,.3,1); }
+@media (min-width: 768px) {
+  .card-detail { margin: auto; width: min(860px, calc(100vw - 48px)); height: fit-content; max-height: calc(100vh - 32px); border: 1px solid #3a2f1c; border-radius: 16px; }
+  .card-detail-body { grid-template-columns: auto minmax(0,1fr); gap: 28px; padding: 28px; }
+  .card-detail-face { width: 250px; }
+}
+@keyframes card-detail-in { from { opacity: 0; transform: translateY(24px); } }
+@keyframes card-detail-deal { from { opacity: 0; transform: rotateY(35deg) scale(.94); } }
+@media (prefers-reduced-motion: reduce) {
+  .gcard-sheen, .card-detail[open], .card-detail-face { animation: none; }
+  .gtap { transition: none; }
+}

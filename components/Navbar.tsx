@@ -32,7 +32,7 @@ export async function Navbar() {
         </Link>
 
         {/* Right group: nav links + user section */}
-        <div className="flex items-center gap-3 sm:gap-8 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-8 shrink-0">
           <NavbarLinks isAdmin={isAdmin} isLoggedIn={!!user} />
           <NavbarClient user={user ? { username } : null} />
         </div>
