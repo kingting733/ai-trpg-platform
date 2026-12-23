@@ -18,6 +18,8 @@ import {
   coerceLocationState,
   initLocationState,
   unshownClueObjects,
+  describeMissedSights,
+  evaluateNpcPlacements,
   applyDiscovers,
   evaluateUnlocks,
   locationShortName,
@@ -397,6 +399,21 @@ export async function POST(request: Request) {
   }
 
   const effectiveLocState = existingLocState ?? seededLocationState;
+  // Whatever stands in plain sight at the starting place must be in the text,
+  // whether or not the AI wrote it (see describeMissedSights). The shown marks
+  // are not saved here — this route never overwrites location_state — so the
+  // first turn reads them back from the opening text.
+  if (locationGraph && effectiveLocState?.current) {
+    const roster = structuredNpcs.map((n) => ({ id: n.id, name: n.name }));
+    const missed = describeMissedSights(
+      locationGraph, effectiveLocState, effectiveLocState.current, 1, opening.scene, roster,
+      evaluateNpcPlacements(locationGraph, effectiveLocState, 1, {}, effectiveLocState.current, roster),
+    );
+    if (missed) {
+      console.info(`[sights] opening room=${roomId} GM left out visible objects; added: ${missed}`);
+      opening.scene = `${opening.scene.trimEnd()}\n\n${missed}`;
+    }
+  }
   const sanitizedChoices = sanitizeChoices(
     opening.choices,
     party.map((p) => p.name),
@@ -405,7 +422,7 @@ export async function POST(request: Request) {
     effectiveLocState?.current ?? null,
     // Never offer an object the opening did not show.
     locationGraph && effectiveLocState
-      ? unshownClueObjects(locationGraph, effectiveLocState, opening.scene)
+      ? unshownClueObjects(locationGraph, effectiveLocState, effectiveLocState.current, opening.scene)
       : undefined,
   );
 

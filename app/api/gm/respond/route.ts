@@ -36,6 +36,8 @@ import {
   matchEvidence,
   performedClues,
   unshownClueObjects,
+  markCluesShown,
+  describeMissedSights,
   startChases,
   arriveChasers,
   applyDiscovers,
@@ -1423,6 +1425,18 @@ export async function POST(request: Request) {
     l.entry_type === "action" ? `[${l.characters?.name ?? "Player"}]: ${l.content}` : `[GM]: ${l.content}`;
   const storyLogSoFar = narrativeLogs.slice(-16).map(fmtLog);
 
+  // What the players had already been shown before this turn. The opening is
+  // written by its own route, which must not touch location_state, so it is
+  // read back here; a room older than clues_shown is caught up from its log.
+  if (locationGraph && locState && (logs ?? []).length < 40) {
+    const firstAction = narrativeLogs.findIndex((l: any) => l.entry_type === "action");
+    const openingText = narrativeLogs.slice(0, firstAction < 0 ? undefined : firstAction).map((l: any) => l.content ?? "").join("\n");
+    markCluesShown(locationGraph, locState, locState.visited[0], openingText);
+  }
+  if (locationGraph && locState && room.location_state && !Array.isArray((room.location_state as any).clues_shown)) {
+    markCluesShown(locationGraph, locState, actorNode, narrativeLogs.map((l: any) => l.entry_type === "gm_response" ? l.content ?? "" : "").join("\n"));
+  }
+
   // Split-party continuity guarantee: with 5+ players (or long narrations) the
   // acting character's own previous turn can slide out of the prompt's RECENT
   // TURNS window while OTHER scenes fill it. If so, pass their last
@@ -1893,6 +1907,31 @@ export async function POST(request: Request) {
       send({ type: "delta", text: deltaText });
     });
 
+    // === VISIBLE OBJECTS === The prompt asks the GM to show every clue object
+    // that is in plain sight; this makes it true when the GM forgets. Runs before
+    // the choices are checked, because a button may only name what was shown.
+    if (locationGraph && locState) {
+      const narratedNode =
+        (travelDirective?.kind !== "arrived" && typeof gmResponse.move_to === "string" && gmResponse.move_to.trim()
+          ? resolveMoveTarget(gmResponse.move_to, locationGraph, locState, actorNode)?.id
+          : null) ?? actorNode;
+      const actorStanding = !resolvedActor || (resolvedActor.hp > 0 && resolvedActor.san > 0 && !actorDied && !actorBroke);
+      if (npcActionLines.length === 0 && actorStanding) {
+        const missed = describeMissedSights(
+          locationGraph, locState, narratedNode, room.current_round, gmResponse.narration, npcRoster,
+          evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, narratedNode, npcRoster),
+        );
+        if (missed) {
+          console.info(`[sights] room=${roomId} round=${room.current_round} node=${narratedNode} GM left out visible objects; added: ${missed}`);
+          gmResponse.narration = `${gmResponse.narration.trimEnd()}\n\n${missed}`;
+          send({ type: "delta", text: `\n\n${missed}` });
+        }
+      } else {
+        // Mid-attack is no moment for scenery: only record what was shown.
+        markCluesShown(locationGraph, locState, narratedNode, gmResponse.narration);
+      }
+    }
+
     // Enforce the suggested-action rules in CODE (strip character names, clamp
     // length, drop choices naming locked/hidden/unreachable places, backfill
     // zh-TW defaults). Choices are for the NEXT turn's position — if the GM
@@ -1938,7 +1977,6 @@ export async function POST(request: Request) {
           locationGraph, locState, nextActorNode, room.current_round, objProgress, npcRoster,
           (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
           6,
-          shownText,
         );
         const sanitizedIso = sanitizeChoicesWithMeta(
           isolated,
@@ -1946,7 +1984,7 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           nextActorNode,
-          unshownClueObjects(locationGraph, locState, shownText),
+          unshownClueObjects(locationGraph, locState, nextActorNode, shownText),
           sceneFallbacks,
         );
         if (sanitizedIso.kept > 0) {
@@ -1980,13 +2018,12 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           choicesNode,
-          locationGraph && locState ? unshownClueObjects(locationGraph, locState, shownText) : undefined,
+          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText) : undefined,
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
                 (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false,
                 6,
-                shownText,
               )
             : [],
         );
@@ -2244,7 +2281,7 @@ export async function POST(request: Request) {
             locationGraph,
             locState,
             newNextNode,
-            undefined,
+            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration) : undefined,
             newFallbacks,
           ).choices;
     }
@@ -2265,6 +2302,18 @@ export async function POST(request: Request) {
       if (enemyHere && way) {
         gmResponse.choices = [`逃往${locationShortName(way.name)}`, ...gmResponse.choices].slice(0, CHOICE_COUNT);
       }
+    }
+
+    // A button that simply DOES a clue's 取得方式 never rolls, so it must not wear
+    // a skill tag — the UI prints 「偵查 10」 beside it and the player reads a 10%
+    // chance that does not exist.
+    if (locationGraph && locState && nextActor) {
+      const at = positionOf(locState, nextActor.id, locationGraph);
+      gmResponse.choices = gmResponse.choices.map((choice) => {
+        const body = choice.replace(/^\s*[\[【][^\]】]*[\]】]\s*/, "");
+        return body !== choice && checkKindOf(body, null) !== "other" && !looksLikeTravel(body) &&
+          performedClues(body, locationGraph, locState!, at).length > 0 ? body : choice;
+      });
     }
 
     // === MEMORY UPDATE ===
@@ -2687,6 +2736,8 @@ export async function POST(request: Request) {
       current_turn_player_id: nextPlayerId,
       current_round: nextRound,
       current_choices: gmResponse.choices,
+      // clues_shown is only known after the narration.
+      ...(locationGraph && locState ? { location_state: locState } : {}),
       current_choices_for_player_id: nextPlayerId,
       ...(turnLockAcquired ? { turn_lock_until: null } : {}),
     }).eq("id", roomId);
