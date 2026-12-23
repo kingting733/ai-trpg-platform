@@ -13,6 +13,15 @@ import {
 
 export type NpcDisposition = "hostile" | "neutral" | "friendly";
 
+/** Does a hostile NPC come after an investigator who leaves the place it is in?
+ *  "none" (default) stays put; "once" follows to ONE further place and then
+ *  gives up; "always" keeps following. See startChases in lib/game/locations. */
+export type NpcChase = "none" | "once" | "always";
+
+export function coerceChase(v: unknown): NpcChase {
+  return v === "once" || v === "always" ? v : "none";
+}
+
 /** Combat-relevant runtime state, stored per NPC in rooms.npc_states. */
 export interface NpcRuntimeState {
   hp: number;

@@ -209,6 +209,20 @@ export function NpcRosterEditor({
                   <option value="friendly">友善（從不攻擊）</option>
                 </select>
               </label>
+              {npc.disposition !== "friendly" && (
+                <label className="flex items-center gap-2" title="此 NPC 敵對時，玩家離開後他會不會追。追趕需時：玩家到達新地點後有一回合可以行動，之後他才追到。只對有設定「NPC 位置」的 NPC 有效。">
+                  <span className="text-xs text-slate-400">玩家逃走時</span>
+                  <select
+                    value={npc.chase ?? "none"}
+                    onChange={(e) => update(i, { chase: e.target.value as NpcEntry["chase"] })}
+                    className="bg-slate-900 border border-slate-600 rounded-lg px-2 py-1 text-white text-xs focus:outline-none focus:border-zinc-500"
+                  >
+                    <option value="none">不追</option>
+                    <option value="once">追到下一個地點</option>
+                    <option value="always">一直追</option>
+                  </select>
+                </label>
+              )}
               <label className="flex items-center gap-2 cursor-pointer select-none" title="持有槍械等遠程武器：攻擊改用射擊，較難閃避">
                 <input
                   type="checkbox"

@@ -50,6 +50,12 @@ interface SkillRule {
   keywords:     string[];
 }
 
+/** Skills the server rolls BY ITSELF and a player can never spend a turn on.
+ *  閃避 is a reaction: resolveAttack rolls it after an attack connects. A turn
+ *  spent on 「閃避」 used to roll its own d100 that nothing read — a player saw
+ *  「成功 — 及時避開了危險」 and was killed by the same enemy a line later. */
+export const PASSIVE_SKILLS: ReadonlySet<string> = new Set(["dodge"]);
+
 const SKILL_RULES: SkillRule[] = [
   {
     skillKey: "spot_hidden", displayName: "偵查", category: "mental",
@@ -119,7 +125,7 @@ const SKILL_RULES: SkillRule[] = [
   },
   {
     skillKey: "dodge", displayName: "閃避", category: "physical",
-    baseValue: (c) => Math.floor((c.dex ?? 50) / 2),
+    baseValue: (c) => dodgeFromDex(c.dex),
     keywords: [
       "dodge", "evade", "duck", "sidestep",
       "閃避", "躲避", "閃開",
@@ -268,7 +274,13 @@ export function rollInjuryDamage(severity: InjurySeverity): { amount: number; la
 export type AttackType = "str" | "fighting" | "ranged";
 
 /** Default 閃避 value for NPCs/monsters that have no character sheet. */
-export const NPC_DEFAULT_DODGE = 25;
+export const NPC_DEFAULT_DODGE = 16;
+
+/** Untrained 閃避 = DEX ÷ 3. The one place this ratio is written for the engine
+ *  (lib/game/skills.ts "dex3" is the character-card mirror). */
+export function dodgeFromDex(dex: number | null | undefined): number {
+  return Math.floor((dex ?? 50) / 3);
+}
 
 // Ranged / firearm verbs → roll 射擊. Checked FIRST (most specific). Guns are
 // modelled separately from melee: they use the firearms skill, gain NO strength
@@ -576,10 +588,10 @@ function attackSkillValue(type: AttackType, char: CheckCharacter): number {
   return Math.min(99, char.str);
 }
 
-/** A character's 閃避 value (stored skill, else DEX÷2). */
+/** A character's 閃避 value (stored skill, else DEX÷3). */
 export function dodgeValueOf(char: CheckCharacter): number {
   const stored = (char.skills ?? {}).dodge as number | undefined;
-  return Math.min(99, stored != null && stored > 0 ? stored : Math.floor((char.dex ?? 50) / 2));
+  return Math.min(99, stored != null && stored > 0 ? stored : dodgeFromDex(char.dex));
 }
 
 /** Base weapon damage before any damage bonus (DB). */
@@ -928,12 +940,23 @@ function hasPerformedCombatKeyword(spoken: string, kw: string): boolean {
   return false;
 }
 
+/** Skills whose check means "did I spot / read it". */
+export const SEARCH_SKILL_KEYS: ReadonlySet<string> = new Set(["spot_hidden", "listen", "library_use"]);
+
+/** What kind of check an action would roll, without rolling it. */
+export function checkKindOf(actionText: string, forcedSkill?: string | null): "none" | "search" | "other" {
+  const rule = (forcedSkill ? skillRuleByKey(forcedSkill) : null) ?? matchSkill(actionText);
+  if (rule) return SEARCH_SKILL_KEYS.has(rule.skillKey) ? "search" : "other";
+  return matchStat(actionText) ? "other" : "none";
+}
+
 function matchSkill(text: string): SkillRule | null {
   const t = text.toLowerCase();
   // Only fight words are ignored inside quotes; players often type persuasion as speech.
   const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: SkillRule; score: number } | null = null;
   for (const rule of SKILL_RULES) {
+    if (PASSIVE_SKILLS.has(rule.skillKey)) continue;
     const isCombatSkill = rule.skillKey === "firearms" || rule.skillKey === "fighting";
     let score = 0;
     for (const kw of rule.keywords) {
@@ -949,12 +972,13 @@ function matchSkill(text: string): SkillRule | null {
 /** Look up a skill rule by its stored key (e.g. "spot_hidden") — used when the
  *  player explicitly picks a skill instead of relying on keyword detection. */
 function skillRuleByKey(key: string): SkillRule | null {
+  if (PASSIVE_SKILLS.has(key)) return null;
   return SKILL_RULES.find((r) => r.skillKey === key) ?? null;
 }
 
 /** Player-facing skill list (key + display name + category) for the picker UI. */
 export const PLAYER_SKILL_LIST: { key: string; zh: string; category: Category }[] =
-  SKILL_RULES.map((r) => ({ key: r.skillKey, zh: r.displayName, category: r.category }));
+  SKILL_RULES.filter((r) => !PASSIVE_SKILLS.has(r.skillKey)).map((r) => ({ key: r.skillKey, zh: r.displayName, category: r.category }));
 
 function matchStat(text: string): StatRule | null {
   const t = text.toLowerCase();
@@ -1104,6 +1128,9 @@ export function resolveAction(
   char: CheckCharacter,
   sceneContext = "",
   forcedSkill?: string | null,
+  /** The action already succeeds on its own (it performs a clue's 取得方式): roll
+   *  no action check, only the scene's SAN check. */
+  skipCheck = false,
 ): RollResult {
   // SAN check runs independently and STACKS on top of any action check.
   // SAN check is a SEPARATE roll. Its loss lives ONLY in `san_check` (not folded
@@ -1115,7 +1142,7 @@ export function resolveAction(
   const sanCheck = resolveSanCheck(sceneContext, char);
 
   // 1. Try skill-first match. A player-chosen skill overrides keyword detection.
-  const skillRule = (forcedSkill ? skillRuleByKey(forcedSkill) : null) ?? matchSkill(actionText);
+  const skillRule = skipCheck ? null : (forcedSkill ? skillRuleByKey(forcedSkill) : null) ?? matchSkill(actionText);
   if (skillRule) {
     const target  = skillTarget(skillRule, char);
     const roll    = rollD100();
@@ -1134,7 +1161,7 @@ export function resolveAction(
   }
 
   // 2. Fallback to raw stat
-  const statRule = matchStat(actionText);
+  const statRule = skipCheck ? null : matchStat(actionText);
   if (statRule) {
     const target  = Math.min(99, char[statRule.stat as keyof CheckCharacter] as number);
     const roll    = rollD100();

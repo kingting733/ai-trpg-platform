@@ -63,7 +63,7 @@ const PANEL = {
 
 // ─── Skill system ─────────────────────────────────────────────────────────────
 
-const SKILLS: { key: SkillKey; zh: string; base: number | "dex2" | "app2" | "inv_app" }[] = [
+const SKILLS: { key: SkillKey; zh: string; base: number | "dex3" | "app2" | "inv_app" }[] = [
   { key: "spot_hidden",  zh: "偵查",      base: 10 },
   { key: "listen",       zh: "聆聽",      base: 10 },
   { key: "library_use",  zh: "圖書館使用", base: 10 },
@@ -72,7 +72,7 @@ const SKILLS: { key: SkillKey; zh: string; base: number | "dex2" | "app2" | "inv
   { key: "fast_talk",    zh: "話術",      base:  5 },
   { key: "charm",        zh: "魅惑",      base: "app2" },
   { key: "intimidate",   zh: "恐嚇",      base: "inv_app" },
-  { key: "dodge",        zh: "閃避",      base: "dex2" },
+  { key: "dodge",        zh: "閃避",      base: "dex3" },
   { key: "first_aid",    zh: "急救",      base:  1 },
   { key: "stealth",      zh: "潛行",      base:  1 },
   { key: "lockpick",     zh: "開鎖",      base:  1 },
@@ -83,7 +83,7 @@ const SKILLS: { key: SkillKey; zh: string; base: number | "dex2" | "app2" | "inv
 ];
 
 function baseForSkill(s: typeof SKILLS[number], dex: number, app: number = 50): number {
-  if (s.base === "dex2")    return Math.floor(dex / 2);
+  if (s.base === "dex3")    return Math.floor(dex / 3);
   if (s.base === "app2")    return Math.floor(app / 2);
   if (s.base === "inv_app") return Math.floor((100 - app) / 5);
   return s.base;

@@ -179,6 +179,13 @@ export interface LocationState {
   npc_moves: Record<string, { at: string; row: number }>;
   /** Scene-bound references to authored beats that became due after narration. */
   pending_beats?: { node: string; beat: "entry" | number }[];
+  /** Pursuits, keyed by npcStateKey. `to`/`due` = where a chasing NPC is
+   *  heading and the round it gets there (null = not chasing right now);
+   *  `used` = pursuits started so far, which is what ends a "once" chase. */
+  npc_chases: Record<string, { to: string | null; due: number | null; used: number }>;
+  /** Evidence ids whose OBJECT the story has physically shown at its own place
+   *  (「湖邊有一張殘頁」). Only these may appear on a suggested action. */
+  clues_shown: string[];
 }
 
 // ── Coercion / validation ─────────────────────────────────────────────────────
@@ -523,7 +530,7 @@ export function initLocationState(graph: LocationGraph): LocationState {
     stuck_counter: 0,
     encounters_fired: [],
     encounters_armed: {},
-    npc_moves: {},
+    npc_moves: {}, npc_chases: {}, clues_shown: [],
   };
 }
 
@@ -575,6 +582,18 @@ export function coerceLocationState(raw: any, graph: LocationGraph): LocationSta
             Object.entries(raw.npc_moves as Record<string, any>)
               .filter(([, v]) => v && typeof v.at === "string" && status[v.at] !== undefined && Number.isInteger(v.row))
               .map(([k, v]) => [k, { at: v.at as string, row: v.row as number }])
+          )
+        : {},
+    clues_shown: Array.isArray(raw.clues_shown) ? raw.clues_shown.filter((x: unknown): x is string => typeof x === "string") : [],
+    npc_chases:
+      raw.npc_chases && typeof raw.npc_chases === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.npc_chases as Record<string, any>)
+              .filter(([, v]) => v && Number.isInteger(v.used))
+              .map(([k, v]) => {
+                const live = typeof v.to === "string" && status[v.to] !== undefined && Number.isInteger(v.due);
+                return [k, { to: live ? (v.to as string) : null, due: live ? (v.due as number) : null, used: v.used as number }];
+              })
           )
         : {},
   };
@@ -634,7 +653,7 @@ function condSatisfied(
 // default for a scenario that gates on evidence it has no location system for.
 const EMPTY_LOCATION_STATE: LocationState = {
   current: null, positions: {}, status: {}, visited: [], entered_round: {}, evidence_found: [],
-  stuck_counter: 0, encounters_fired: [], encounters_armed: {}, npc_moves: {},
+  stuck_counter: 0, encounters_fired: [], encounters_armed: {}, npc_moves: {}, npc_chases: {}, clues_shown: [],
 };
 const EMPTY_LOCATION_GRAPH: LocationGraph = {
   version: 2, travel_mode: "free", containers: [], nodes: [], edges: [],
@@ -1518,6 +1537,212 @@ function howIsGenericSearch(how?: string): boolean {
   return h === "" || HOW_SEARCH_RE.test(h);
 }
 
+// ── Clue objects ─────────────────────────────────────────────────────────────
+// A 取得方式 is "verb + object" (「撿起湖邊的殘頁」). The OBJECT is what the
+// narration has to show and what the player will name back in their own words
+// (「查看地上的殘頁」) — matching the whole phrase never recognised those.
+
+const CLUE_VERB_RE = /^(?:用手電筒|仔細|小心|認真)*(?:查看|翻看|翻查|搜查|檢查|觀察|閱讀|撿起|拾起|拿起|拿走|拿取|取下|取走|取得|撬開|打開|掀開|向|照|翻|看|讀|搜|撿|拿|取|撬|查)+/;
+const CLUE_PLACE_RE = /^.{1,4}?[上下旁邊後前裡內中](?=.{2,}$)/;
+const CLUE_TOUCH_RE = /撿|拾|拿|取|執|攞|看|睇|望|查|翻|讀|閱|照|搜|撬|打開|掀|摸|檢|觀察|研究|收起|帶走|抄|拍|pick|take|grab|read|look|examin|inspect|search|open/i;
+const CLUE_NOT_ME_RE = /不要|不去|不想|不看|不拿|不碰|不理|別|唔好|唔去|唔理|問|叫|請|告訴|說|講|談/;
+
+/** The thing a clue's 取得方式 acts on, e.g. 撿起湖邊的殘頁 → 殘頁. "" if none. */
+export function clueObject(how: string): string {
+  const h = (how ?? "").trim();
+  if (!h) return "";
+  const tail = h.split(/[的之]/).pop()!.trim();
+  const noVerb = (tail === h ? h.replace(CLUE_VERB_RE, "") : tail).trim();
+  const noPlace = noVerb.replace(CLUE_PLACE_RE, "").trim();
+  const obj = noPlace.length >= 2 ? noPlace : noVerb;
+  return obj.length >= 2 ? obj : "";
+}
+
+/** Does the text name this object — in full, or by the tail of a long name
+ *  (「工具箱」 for 維修工具箱)? */
+function namesObject(text: string, obj: string): boolean {
+  if (!obj) return false;
+  return text.includes(obj) || (obj.length >= 4 && (text.includes(obj.slice(-3)) || text.includes(obj.slice(-2))));
+}
+
+/** Clues whose 取得方式 this action PERFORMS: the player handles the very object
+ *  the creator named. Those need no dice. Conservative — a negation, a question
+ *  to somebody, or an object shared by two unfound clues matches nothing. */
+export function performedClues(
+  actionText: string,
+  graph: LocationGraph,
+  state: LocationState,
+  atNode: string | null | undefined,
+): EvidenceDef[] {
+  const node = graph.nodes.find((n) => n.id === atNode);
+  const text = actionText.trim();
+  if (!node || !text) return [];
+  const unfound = node.evidence.filter((e) => e.how?.trim() && !state.evidence_found.includes(e.id));
+  const exact = unfound.filter((e) => text.includes(e.how.trim()));
+  if (exact.length) return exact;
+  if (!CLUE_TOUCH_RE.test(text) || CLUE_NOT_ME_RE.test(text)) return [];
+  const hits = unfound.filter((e) => namesObject(text, clueObject(e.how)));
+  return hits.length === 1 ? hits : [];
+}
+
+// ── What the players can SEE of a clue ───────────────────────────────────────
+// Three different facts used to be one: the clue exists (GM-internal), its
+// object is physically in the room (visible), and what it says (earned). Mixing
+// them made the GM hide the page while a button said 「撿起殘頁」.
+
+/** Inside, under or behind something, or only found by looking for it: the
+ *  object is NOT in plain sight and must never be volunteered. */
+const CLUE_HIDDEN_RE = /(?:地板|床|毯|枕|石|櫃|土)下|找到|找出|搜出|尋找|發現|得知|(?:裡|裏|內|底下|下面|背後|夾層|暗格|縫隙)面?的/;
+/** In somebody's possession — only their being here and showing it reveals it. */
+const CLUE_HELD_RE = /^(?:向|跟|同|從|問|請|叫|說服).+?(?:拿|要|取|借|討|問|說|交)/;
+const CLUE_SPOT_RE = /[底下後裡內旁]$/;
+
+interface ClueSight { id: string; object: string; phrase: string; spot: boolean }
+
+function clueSight(e: EvidenceDef): ClueSight | null {
+  const how = (e.how ?? "").trim();
+  const object = clueObject(how);
+  if (!object || CLUE_HIDDEN_RE.test(how) || CLUE_HELD_RE.test(how)) return null;
+  const phrase = how.replace(CLUE_VERB_RE, "").trim();
+  if (!phrase || phrase.length > 20) return null;
+  return { id: e.id, object, phrase, spot: CLUE_SPOT_RE.test(object) };
+}
+
+/** Clue objects standing in plain sight at a node that its story has not shown
+ *  yet. Skips something carried by a roster NPC who is not here. */
+export function undescribedSights(
+  graph: LocationGraph,
+  state: LocationState,
+  nodeId: string | null | undefined,
+  npcRoster: NpcRef[] = [],
+  npcsHere: string[] = [],
+): ClueSight[] {
+  const node = graph.nodes.find((n) => n.id === nodeId);
+  if (!node) return [];
+  const here = new Set(npcsHere.map((ref) => npcDisplayName(ref, npcRoster)));
+  return node.evidence
+    .filter((e) => !state.evidence_found.includes(e.id) && !state.clues_shown.includes(e.id))
+    .map(clueSight)
+    .filter((s): s is ClueSight => !!s && !npcRoster.some((n) => n.name && s.phrase.includes(n.name) && !here.has(n.name)));
+}
+
+/** Record which clue objects at this node the text has now shown. */
+export function markCluesShown(graph: LocationGraph, state: LocationState, nodeId: string | null | undefined, text: string): void {
+  const node = graph.nodes.find((n) => n.id === nodeId);
+  for (const e of node?.evidence ?? []) {
+    if (!state.clues_shown.includes(e.id) && namesObject(text, clueObject(e.how))) state.clues_shown.push(e.id);
+  }
+}
+
+/** The guarantee behind the prompt: after the GM has narrated a scene, name
+ *  whatever visible object it left out. Returns "" when nothing is missing, and
+ *  marks what it names. An object the creator scripted into the first-visit beat
+ *  is left alone at first — it may only appear as that plays out. */
+export function describeMissedSights(
+  graph: LocationGraph,
+  state: LocationState,
+  nodeId: string | null | undefined,
+  currentRound: number,
+  narration: string,
+  npcRoster: NpcRef[] = [],
+  npcsHere: string[] = [],
+): string {
+  markCluesShown(graph, state, nodeId, narration);
+  const node = graph.nodes.find((n) => n.id === nodeId);
+  if (!node) return "";
+  // Give the GM two turns to play a scripted appearance out first.
+  const playingOut = currentRound < (state.entered_round[node.id] ?? 0) + 2;
+  const missed = undescribedSights(graph, state, nodeId, npcRoster, npcsHere)
+    .filter((s) => !(playingOut && namesObject(node.on_enter, s.object) && !namesObject(node.desc, s.object)))
+    .slice(0, 3);
+  if (!missed.length) return "";
+  for (const s of missed) state.clues_shown.push(s.id);
+  const things = missed.filter((s) => !s.spot).map((s) => s.phrase);
+  const spots = missed.filter((s) => s.spot).map((s) => s.phrase);
+  return [
+    things.length ? `視線所及，還有${things.length > 1 ? `${things.slice(0, -1).join("、")}，以及${things[things.length - 1]}` : things[0]}。` : "",
+    spots.length ? `${spots.join("、")}還沒有人看過。` : "",
+  ].join("");
+}
+
+/** Objects a suggested action must not name: an unfound clue in THIS room that
+ *  its story has not shown, or one from another room the text never mentioned.
+ *  Per room, because 「告示」 at the gate says nothing about the notice on the
+ *  aquarium door. */
+export function unshownClueObjects(
+  graph: LocationGraph,
+  state: LocationState,
+  nodeId: string | null | undefined,
+  shownText: string,
+): string[] {
+  const known = (e: EvidenceDef) => state.evidence_found.includes(e.id) || state.clues_shown.includes(e.id);
+  const here = graph.nodes.find((n) => n.id === nodeId)?.evidence ?? [];
+  const visibleHere = here.filter(known).map((e) => clueObject(e.how)).filter(Boolean);
+  const objects = [
+    ...here.filter((e) => !known(e)).map((e) => clueObject(e.how)),
+    ...graph.nodes.filter((n) => n.id !== nodeId).flatMap((n) => n.evidence)
+      .filter((e) => !state.evidence_found.includes(e.id))
+      .map((e) => clueObject(e.how))
+      .filter((obj) => !namesObject(shownText, obj)),
+  ];
+  return Array.from(new Set(objects.filter((obj) => obj && !visibleHere.some((v) => v.includes(obj)))));
+}
+
+// ── Pursuit ──────────────────────────────────────────────────────────────────
+
+/** Rounds between the investigator leaving and a chaser arriving: they get one
+ *  full turn in the new place before it is on them. */
+const CHASE_ROUNDS = 2;
+
+/** An investigator just walked away to `to`. The NPCs in `standingThere` — who
+ *  shared the place they left, listed BEFORE the move, because arriving somewhere
+ *  can itself flip the creator's schedule — set off after them if their chase
+ *  setting allows it. `modeOf` returns "none" for an
+ *  NPC that is dead, calm or told to stay. Returns the refs that set off. */
+export function startChases(
+  state: LocationState,
+  standingThere: string[],
+  to: string,
+  currentRound: number,
+  roster: NpcRef[],
+  modeOf: (ref: string) => "none" | "once" | "always",
+): string[] {
+  const off: string[] = [];
+  for (const ref of standingThere) {
+    const mode = modeOf(ref);
+    if (mode === "none") continue;
+    const key = npcStateKey(ref, roster);
+    const used = state.npc_chases[key]?.used ?? 0;
+    if (mode === "once" && used >= 1) continue;
+    state.npc_chases[key] = { to, due: currentRound + CHASE_ROUNDS, used: used + 1 };
+    off.push(ref);
+  }
+  return off;
+}
+
+/** Bring in every chaser whose arrival round has come. Uses npc_moves, so a
+ *  later change in the creator's own schedule still takes the NPC back. */
+export function arriveChasers(
+  graph: LocationGraph,
+  state: LocationState,
+  currentRound: number,
+  objectiveProgress: ObjectiveProgressLike,
+  roster: NpcRef[],
+): { npc: string; at: string }[] {
+  const arrived: { npc: string; at: string }[] = [];
+  const rowsByNpc = placementRowsByNpc(graph, roster);
+  for (const [key, chase] of Object.entries(state.npc_chases)) {
+    if (chase.to === null || chase.due === null || chase.due > currentRound) continue;
+    const rows = rowsByNpc.get(key);
+    if (rows) {
+      state.npc_moves[key] = { at: chase.to, row: lastSatisfiedRow(rows, graph, state, currentRound, objectiveProgress) };
+      arrived.push({ npc: graph.npc_placements[rows[0]].npc, at: chase.to });
+    }
+    state.npc_chases[key] = { to: null, due: null, used: chase.used };
+  }
+  return arrived;
+}
+
 /**
  * Evidence to award at the current location for a successful action. A clue is
  * awarded when the action MATCHES it — either it names the clue / performs its
@@ -1604,8 +1829,9 @@ export function composeSceneChoices(
 
   // 1. Investigate — the creator's own 取得方式 for EVERY clue still hidden
   //    here, not just the first: two unsearched clues means two real options.
+  //    Only once the story has shown its object (see clues_shown).
   for (const how of (node?.evidence ?? [])
-    .filter((e) => !state.evidence_found.includes(e.id))
+    .filter((e) => !state.evidence_found.includes(e.id) && state.clues_shown.includes(e.id))
     .map((e) => e.how.trim())
     .filter(Boolean)) {
     out.push(`[偵查] ${clip(how)}`);
@@ -1702,10 +1928,17 @@ export function buildLocationBlock(
     const unfound = current.evidence.filter((e) => !state.evidence_found.includes(e.id));
     if (unfound.length) {
       lines.push(
-        `EVIDENCE OBTAINABLE HERE (lock behind successful checks; do NOT volunteer): ${unfound
+        `EVIDENCE OBTAINABLE HERE (GM-internal; do NOT volunteer what any of it says or means — the system awards it): ${unfound
           .map((e) => `${e.name}${e.how ? `（${e.how}）` : ""}`)
           .join("、")}`
       );
+      const npcsHere = evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, current.id, npcRoster);
+      const sights = undescribedSights(graph, state, current.id, npcRoster, npcsHere);
+      if (sights.length) {
+        lines.push(
+          `THINGS IN PLAIN SIGHT HERE, NOT YET SHOWN: ${sights.map((s) => s.phrase).join("、")}. REQUIRED this turn: name each one physically, using exactly these words, as an ordinary part of the scene (if the FIRST-VISIT BEAT says when something appears, follow that). This is what anyone standing here sees, NOT a clue reveal, so no check is needed. What it says, means or contains stays locked: describe position and appearance only, and never hint to take it.`
+        );
+      }
     }
   }
 

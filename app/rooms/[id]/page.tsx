@@ -70,7 +70,7 @@ function GmText({ content }: { content: string }) {
 const SKILL_PICKER: { label: string; keys: string[] }[] = [
   { label: "調查和感知", keys: ["spot_hidden", "listen", "library_use", "occult"] },
   { label: "說話和看人", keys: ["persuade", "fast_talk", "charm", "intimidate", "psychology"] },
-  { label: "行動和冒險", keys: ["dodge", "stealth", "lockpick", "drive_auto", "first_aid", "fighting", "firearms"] },
+  { label: "行動和冒險", keys: ["stealth", "lockpick", "drive_auto", "first_aid", "fighting", "firearms"] },
 ];
 
 // Flavor lines shown while the GM is thinking, BEFORE the first narration token

@@ -7,7 +7,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
-  resolveAttack, dodgeValueOf, NPC_DEFAULT_DODGE, AttackResult,
+  resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
   parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey, type TargetResult,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
@@ -37,6 +37,7 @@ import {
   type LocationState,
   prepareLocationTurn, classifyMovement, permitsEvidence,
   matchEvidence, enterLocation, refreshLocationProgress, locationLabel, type LocationNode,
+  evaluateNpcPlacements, performedClues, unshownClueObjects, markCluesShown, describeMissedSights, startChases, arriveChasers,
   positionOf,
   composeSceneChoices,
   partitionExitsByNovelty,
@@ -53,7 +54,7 @@ import {
 } from "@/lib/game/locations";
 import { type NpcRef, resolveNpc, npcStateKey, npcStateEntry, npcDisplayName } from "@/lib/game/npc";
 import { mythosSpellByKey, resolveMythosCast, rollShrivellingDamage, detectMythosCastIntent, MYTHOS_MP_COST } from "@/lib/game/mythos";
-import { npcAsAttacker, npcAttackType, coerceDisposition, isNpcHostile, fightsBack,
+import { npcAsAttacker, npcAttackType, coerceDisposition, coerceChase, isNpcHostile, fightsBack,
   resolveSocialAddressee, applyInfluenceImmunity, canCalm, corroboratesCalm, validateInjuryProposal,
   type InjuryPermit, type NpcRuntimeState } from "@/lib/game/npc-combat";
 import {
@@ -264,8 +265,19 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const locState = prepared?.state ?? null;
   const origin = locationGraph && locState ? positionOf(locState, resolvedActor.id, locationGraph) : null;
   let actorNode = origin;
-  const movement = classifyMovement(typeof actionText === "string" ? actionText : "", locationGraph, locState, origin,
+  const classified = classifyMovement(typeof actionText === "string" ? actionText : "", locationGraph, locState, origin,
     forcedSkill, moveToNodeId, sortedByDex.filter(c => c.id !== resolvedActor.id));
+  // Clue ids this action obtains outright. Doing exactly what a clue's 取得方式
+  // asks for needs no dice: the player saw the thing and picked it up. A
+  // non-search check — picking a lock, talking somebody round — still has to be
+  // passed. Handling a clue that is right HERE is never travel, even when its
+  // wording resembles another place (「查看員工通道門上的告示」 → 員工休息室).
+  const cluesPerformed: string[] =
+    locationGraph && locState && moveToNodeId === undefined && typeof actionText === "string" &&
+    classified.kind !== "walk" && classified.kind !== "leaveMap" && checkKindOf(actionText, forcedSkill) !== "other"
+      ? performedClues(actionText, locationGraph, locState, origin).map((e) => e.id)
+      : [];
+  const movement: typeof classified = cluesPerformed.length ? { kind: "local", search: true } : classified;
   const label = (node: LocationNode) => locationLabel(node, locationGraph!, locState!, actorNode);
   if (moveToNodeId !== undefined) {
     if (forcedSkill != null || movement.kind !== "walk") {
@@ -482,8 +494,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // ── Contested attack path ──
     const isNpc = !targetChar;
     const targetName: string = isNpc ? (targetNpcName as string) : targetChar.name;
-    // Defender 閃避: players use DEX/2 (or stored skill). For an NPC, use the
-    // declared sheet's DEX/2 when it has one, so a nimble NPC actually evades
+    // Defender 閃避: players use DEX/3 (or stored skill). For an NPC, use the
+    // declared sheet's DEX/3 when it has one, so a nimble NPC actually evades
     // better than a sluggish one; fall back to the flat default for stat-less,
     // GM-invented NPCs.
     let dodgeVal: number;
@@ -492,7 +504,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     } else {
       const declaredNpc = resolveNpc(targetNpcKey!, scenarioNpcs as any);
       const npcDex = declaredNpc && typeof (declaredNpc as any).dex === "number" ? (declaredNpc as any).dex : null;
-      dodgeVal = npcDex != null && npcDex > 0 ? Math.floor(npcDex / 2) : NPC_DEFAULT_DODGE;
+      dodgeVal = npcDex != null && npcDex > 0 ? dodgeFromDex(npcDex) : NPC_DEFAULT_DODGE;
     }
     attack = resolveAttack(resolvedActor, dodgeVal, attackType, targetName, isNpc);
     violence = { victim: targetName, victimIsNpc: isNpc, hurt: attack.damage > 0 };
@@ -722,7 +734,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     };
   } else {
     const rawRoll = resolveAction(pureWalk ? "" : actionText, resolvedActor, sceneContext,
-      forcedSkill ?? (movement.kind === "searchAt" ? "spot_hidden" : null));
+      forcedSkill ?? (movement.kind === "searchAt" ? "spot_hidden" : null), cluesPerformed.length > 0);
     roll = applyInfluenceImmunity(rawRoll, addressed);
     if (roll !== rawRoll) immuneName = addressed!.name;
 
@@ -844,8 +856,45 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   let inventory: InventoryItem[] = coerceInventory((room as any).inventory);
   const evidenceAwardedThisTurn: { name: string; id: string }[] = [];
 
+  // === PURSUIT === facts for the GM, plus the one place a chase is started.
+  const chaseLines: string[] = [];
+  const npcsStandingAt = (node: string | null): string[] =>
+    locationGraph && locState && node
+      ? evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, node, npcRoster)
+      : [];
+  const beginPursuit = (from: string | null, to: string, npcs: string[]): void => {
+    if (!locationGraph || !locState || !from || from === to) return;
+    // It has no reason to leave while somebody else is still in reach.
+    const othersThere = sortedByDex.some((c: any) =>
+      c.id !== resolvedActor.id && c.hp > 0 && c.san > 0 && positionOf(locState!, c.id, locationGraph) === from);
+    if (othersThere) return;
+    const off = startChases(locState, npcs, to, room.current_round, npcRoster, (ref) => {
+      const declared: any = resolveNpc(ref, scenarioNpcs);
+      return !isNpcDead(ref, npcRoster, npcStateNow) && isNpcHostile(npcStateEntry(ref, npcRoster, npcStateNow), coerceDisposition(declared?.disposition)) ? coerceChase(declared?.chase) : "none";
+    });
+    for (const ref of off) {
+      const name = npcDisplayName(ref, npcRoster);
+      chaseLines.push(`${name} is COMING AFTER ${resolvedActor.name} but has NOT arrived: show it only as distant pursuit (footsteps, a shape far behind). It cannot touch anyone this turn.`);
+      console.info(`[npc:chase] room=${roomId} round=${room.current_round} ${name} ${from} → ${to}`);
+      mapEvent(`👣 ${name} 正在追來。`);
+    }
+  };
+
   if (locationGraph && locState) {
-    if (movement.kind === "walk" || movement.kind === "searchAt") travelDirective = enterActor(movement.node);
+    // A pursuer whose round has come is here BEFORE the actor moves: leaving
+    // this turn still gets away from it, staying does not.
+    for (const a of arriveChasers(locationGraph, locState, room.current_round, objProgress, npcRoster)) {
+      if (isNpcDead(a.npc, npcRoster, npcStateNow)) continue;
+      const place = locationGraph.nodes.find((n) => n.id === a.at);
+      chaseLines.push(`${npcDisplayName(a.npc, npcRoster)} has CAUGHT UP and is now at ${place ? label(place) : a.at}.`);
+      mapEvent(`👣 ${npcDisplayName(a.npc, npcRoster)} 追上來了。`);
+    }
+    // Listed before the move: arriving can flip the creator's schedule.
+    const npcsBeforeMove = npcsStandingAt(origin);
+    if (movement.kind === "walk" || movement.kind === "searchAt") {
+      travelDirective = enterActor(movement.node);
+      beginPursuit(origin, movement.node.id, npcsBeforeMove);
+    }
     else if (movement.kind === "declined") travelDirective = movement.wall ?? { kind: "refused" };
     else if (movement.kind === "leaveMap") travelDirective = { kind: "off_graph" };
 
@@ -855,9 +904,14 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const passedCheck =
       !!roll?.requires_check &&
       (roll.outcome === "success" || roll.outcome === "critical_success");
-    if (!attackIntent && !mythosCast && permitsEvidence(movement, passedCheck, travelDirective?.kind === "arrived" ? actorNode : null)) {
+    const checkPermits = permitsEvidence(movement, passedCheck, travelDirective?.kind === "arrived" ? actorNode : null);
+    if (!attackIntent && !mythosCast && (checkPermits || cluesPerformed.length > 0)) {
       const isSearch = movement.kind === "searchAt" || (movement.kind === "local" && movement.search);
-      const found = matchEvidence(actionText, locationGraph, locState, isSearch, actorNode);
+      const performed = performedClues(actionText, locationGraph, locState, actorNode);
+      const matched = checkPermits
+        ? [...matchEvidence(actionText, locationGraph, locState, isSearch, actorNode), ...performed]
+        : performed.filter((e) => cluesPerformed.includes(e.id));
+      const found = Array.from(new Map(matched.map((e) => [e.id, e])).values());
       for (const ev of found) {
         locState.evidence_found.push(ev.id);
         locationProgress = true;
@@ -1010,14 +1064,18 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         npcAsAttacker(profile), dodgeValueOf(target), npcAttackType(profile), target.name, false,
       );
 
+      // The 閃避 the server rolled for the target — shown, so a player can see
+      // the reaction happened instead of wondering why they never got one.
+      const dodgeNote = result.crit ? "重擊，無法閃避，"
+        : result.dodge_roll != null ? `閃避 ${result.dodge_roll}／需 ${result.dodge_target} 以下，` : "";
       let logLine: string;
       if (result.damage > 0) {
         const newHp = Math.max(0, target.hp - result.damage);
         await admin.from("characters").update({ hp: newHp }).eq("id", target.id).throwOnError();
         target.hp = newHp; // keep roster in sync for turn-advance & all-dead checks
         logLine = newHp > 0
-          ? `💢 ${target.name} 被 ${npcName} 的${result.skill_label}攻擊命中（−${result.damage} HP，剩餘 ${newHp}）`
-          : `☠ ${target.name} 被 ${npcName} 擊倒。`;
+          ? `💢 ${target.name} 被 ${npcName} 的${result.skill_label}攻擊命中（${dodgeNote}−${result.damage} HP，剩餘 ${newHp}）`
+          : `☠ ${target.name} 被 ${npcName} 擊倒（${dodgeNote}−${result.damage} HP）。`;
         npcActionLines.push(`${npcName} attacked ${target.name} and HIT for ${result.damage} damage${newHp <= 0 ? ` — ${target.name} is DOWN` : ""}.`);
         attackLedgerEntries.push({
           turn: room.current_round, type: newHp <= 0 ? "death" : "event", character: target.name,
@@ -1032,7 +1090,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         npcActionLines.push(`${npcName} fumbled its attack and hurt itself.`);
       } else {
         logLine = result.dodged
-          ? `🌀 ${target.name} 閃避了 ${npcName} 的攻擊。`
+          ? `🌀 ${target.name} 閃避了 ${npcName} 的攻擊（閃避 ${result.dodge_roll}／需 ${result.dodge_target} 以下）。`
           : `✖ ${npcName} 的攻擊落空。`;
         npcActionLines.push(result.dodged
           ? `${npcName} attacked ${target.name}, who DODGED.`
@@ -1094,6 +1152,18 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const fmtLog = (l: any) =>
     l.entry_type === "action" ? `[${l.characters?.name ?? "Player"}]: ${l.content}` : `[GM]: ${l.content}`;
   const storyLogSoFar = narrativeLogs.slice(-16).map(fmtLog);
+
+  // What the players had already been shown before this turn. The opening is
+  // written by its own route, which must not touch location_state, so it is
+  // read back here; a room older than clues_shown is caught up from its log.
+  if (locationGraph && locState && (logs ?? []).length < 40) {
+    const firstAction = narrativeLogs.findIndex((l: any) => l.entry_type === "action");
+    const openingText = narrativeLogs.slice(0, firstAction < 0 ? undefined : firstAction).map((l: any) => l.content ?? "").join("\n");
+    markCluesShown(locationGraph, locState, locState.visited[0], openingText);
+  }
+  if (locationGraph && locState && room.location_state && !Array.isArray((room.location_state as any).clues_shown)) {
+    markCluesShown(locationGraph, locState, actorNode, narrativeLogs.map((l: any) => l.entry_type === "gm_response" ? l.content ?? "" : "").join("\n"));
+  }
 
   // Split-party continuity guarantee: with 5+ players (or long narrations) the
   // acting character's own previous turn can slide out of the prompt's RECENT
@@ -1417,6 +1487,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     objectiveDirective,
     locationDirective,
     inventoryDirective: buildInventoryBlock(inventory),
+    pursuitDirective: chaseLines.length
+      ? `PURSUIT (authoritative — narrate it):\n${chaseLines.map((l) => `- ${l}`).join("\n")}`
+      : null,
     npcActionDirective: [
       ...(authorizedCalm ? [`SERVER CONFIRMED CALM: ${npcDisplayName(authorizedCalm.slice(4), npcRoster)} has ceased hostility. Narrate this outcome.`] : []),
       ...(npcActionLines.length
@@ -1604,11 +1677,35 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       }
     }
 
+    // === VISIBLE OBJECTS === The prompt asks the GM to show every clue object
+    // that is in plain sight; this makes it true when the GM forgets. Runs before
+    // the choices are checked, because a button may only name what was shown.
+    if (locationGraph && locState && !gmResponse.isFallback) {
+      const actorStanding = resolvedActor.hp > 0 && resolvedActor.san > 0 && !actorDied && !actorBroke;
+      if (npcActionLines.length === 0 && actorStanding) {
+        const missed = describeMissedSights(
+          locationGraph, locState, actorNode, room.current_round, gmResponse.narration, npcRoster,
+          npcsPresentAt(locationGraph, locState, room.current_round, objProgress, actorNode, npcRoster, npcStateNow),
+        );
+        if (missed) {
+          console.info(`[sights] room=${roomId} round=${room.current_round} node=${actorNode} GM left out visible objects; added: ${missed}`);
+          gmResponse.narration = `${gmResponse.narration.trimEnd()}\n\n${missed}`;
+          send({ type: "delta", text: `\n\n${missed}` });
+        }
+      } else {
+        // Mid-attack is no moment for scenery: only record what was shown.
+        markCluesShown(locationGraph, locState, actorNode, gmResponse.narration);
+      }
+    }
+
     // Enforce the suggested-action rules in CODE (strip character names, clamp
     // length, drop choices naming locked/hidden/unreachable places, backfill
     // zh-TW defaults). Validate against the next actor's own node.
     {
       const choicesNode = nextActorNode ?? actorNode;
+      // Everything the players have been told lately. An option may only name a
+      // clue's object once the story has shown it.
+      const shownText = [gmResponse.narration, ...narrativeLogs.slice(-16).filter((l: any) => l.entry_type === "gm_response").map((l: any) => l.content ?? "")].join("\n");
       // SPLIT-PARTY CHOICES — scene isolation. When the next actor stands in a
       // DIFFERENT location, their 3 choices come from the parallel micro-call
       // that ONLY ever saw their scene (sceneChoicesPromise) — the narrating GM
@@ -1644,7 +1741,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locationGraph,
           locState,
           nextActorNode,
-          undefined,
+          unshownClueObjects(locationGraph, locState, nextActorNode, shownText),
           sceneFallbacks,
         );
         if (sanitizedIso.kept > 0) {
@@ -1678,7 +1775,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locationGraph,
           locState,
           choicesNode,
-          undefined,
+          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText) : undefined,
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
@@ -1814,9 +1911,37 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
             locationGraph,
             locState,
             newNextNode,
-            undefined,
+            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration) : undefined,
             newFallbacks,
           ).choices;
+    }
+
+    // === ESCAPE OPTION === An enemy in the room and a way out: always offer it.
+    // Server-written, because the sanitizer discards every movement the GM
+    // suggests (移動 has its own button) — including 「往湖邊跑」 when something is
+    // killing the player.
+    const escapeNode = locationGraph && locState && nextActor ? positionOf(locState, nextActor.id, locationGraph) : null;
+    if (locationGraph && locState && escapeNode && gmResponse.choices.length) {
+      const enemyHere = npcsPresentAt(locationGraph, locState, room.current_round, objProgress, escapeNode, npcRoster, npcStateNow)
+        .some((ref) => !isNpcDead(ref, npcRoster, npcStateNow) &&
+          isNpcHostile(npcStateEntry(ref, npcRoster, npcStateNow), coerceDisposition((resolveNpc(ref, scenarioNpcs) as any)?.disposition)));
+      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, locState, escapeNode).open, locState);
+      const way = fresh[0] ?? seen[0];
+      if (enemyHere && way) {
+        gmResponse.choices = [`逃往${label(way)}`, ...gmResponse.choices].slice(0, CHOICE_COUNT);
+      }
+    }
+
+    // A button that simply DOES a clue's 取得方式 never rolls, so it must not wear
+    // a skill tag — the UI prints 「偵查 10」 beside it and the player reads a 10%
+    // chance that does not exist.
+    if (locationGraph && locState && nextActor) {
+      const at = positionOf(locState, nextActor.id, locationGraph);
+      gmResponse.choices = gmResponse.choices.map((choice) => {
+        const body = choice.replace(/^\s*[\[【][^\]】]*[\]】]\s*/, "");
+        return body !== choice && checkKindOf(body, null) !== "other" && classifyMovement(body, locationGraph, locState, at).kind === "local" &&
+          performedClues(body, locationGraph, locState!, at).length > 0 ? body : choice;
+      });
     }
 
     // === MEMORY UPDATE ===
@@ -2309,6 +2434,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       current_turn_player_id: nextPlayerId,
       current_round: nextRound,
       current_choices: gmResponse.choices,
+      // clues_shown is only known after the narration.
+      ...(locationGraph && locState ? { location_state: locState } : {}),
       current_choices_for_player_id: nextPlayerId,
       ...(turnLockAcquired ? { turn_lock_until: null } : {}),
     }).eq("id", roomId).eq("current_round", room.current_round).eq("current_turn_player_id", user.id);

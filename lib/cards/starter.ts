@@ -21,7 +21,7 @@ export const STARTER_STAT = 50;
  * character_cards.skills is stored everywhere else.
  *
  * Reference bases for an all-50 card (lib/game/skills.ts): 偵查 10, 聆聽 10,
- * 圖書館使用 10, 心理學 1, 說服 5, 閃避 25 (DEX/2), 急救 1, 潛行 1,
+ * 圖書館使用 10, 心理學 1, 說服 5, 閃避 16 (DEX/3), 急救 1, 潛行 1,
  * 搏鬥 25, 神秘學 5. So this is a real but modest investment — roughly the
  * shape of a starting CoC investigator, well short of what a good roll plus
  * full point allocation can reach.

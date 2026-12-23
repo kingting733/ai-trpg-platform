@@ -2,7 +2,7 @@
 // display name, and base-value rule. Mirrors lib/game/resolution.ts SKILL_RULES
 // and app/api/characters/[id]/skills/route.ts SKILL_BASES.
 
-export type SkillBaseSpec = number | "dex2" | "app2" | "inv_app";
+export type SkillBaseSpec = number | "dex3" | "app2" | "inv_app";
 
 export interface SkillMeta {
   key: string;
@@ -19,7 +19,7 @@ export const SKILL_CATALOGUE: SkillMeta[] = [
   { key: "fast_talk",   zh: "話術",       base: 5 },
   { key: "charm",       zh: "魅惑",       base: "app2" },
   { key: "intimidate",  zh: "恐嚇",       base: "inv_app" },
-  { key: "dodge",       zh: "閃避",       base: "dex2" },
+  { key: "dodge",       zh: "閃避",       base: "dex3" },
   { key: "first_aid",   zh: "急救",       base: 1 },
   { key: "stealth",     zh: "潛行",       base: 1 },
   { key: "lockpick",    zh: "開鎖",       base: 1 },
@@ -51,7 +51,7 @@ export function skillBase(
 ): number {
   const dex = attrs.dex ?? 50;
   const app = attrs.app ?? 50;
-  if (spec === "dex2") return Math.floor(dex / 2);
+  if (spec === "dex3") return Math.floor(dex / 3);
   if (spec === "app2") return Math.floor(app / 2);
   if (spec === "inv_app") return Math.floor((100 - app) / 5);
   return spec;

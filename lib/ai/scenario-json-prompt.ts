@@ -253,7 +253,8 @@ ${terms}
 - difficulty: ${IMPORT_DIFFICULTIES.join(" / ")}
 - 地點 initial: unlocked（開放）/ discovered（已知但進不去）/ hidden（玩家還不知道它存在）
 - 結局 type: victory / failure / neutral
-- NPC disposition: friendly（從不攻擊，被打也不還手）/ neutral（被攻擊才反擊，預設）/ hostile（登場即攻擊隊伍）
+- NPC disposition: friendly（從不攻擊，被打也不還手）/ neutral（被攻擊才反擊，預設）/ hostile（登場即攻擊隊伍；只要他在場就會攻擊，寫「先不動手」沒有用——要讓玩家有機會逃，就讓下一個地點在他出場之前已經解鎖）
+- NPC chase（選填，只對敵對的 NPC 有效）: none（玩家離開就不追，預設）/ once（只追到下一個地點）/ always（一直追）
 - travel_mode: free（任何已解鎖地點都能直接去）/ edges（只能沿著 edges 走，較有地圖感）
 
 【數量上限（超過的部分會被系統丟棄）】
