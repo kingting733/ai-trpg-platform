@@ -35,7 +35,8 @@ export function StoryTestRun({ index, actions, onActions, onAddRoom }: Props) {
   const items = here?.items.filter(i => !i.found) ?? [];
   const people = view.people.filter(p => !p.dead && (p.loose || (here && p.node === here.id)));
   const waiting = goals.filter(g => g.askable);
-  const held = goals.filter(g => !g.done && !g.askable);
+  const held = goals.filter(g => !g.done && !g.askable && !g.kept);
+  const lasting = goals.filter(g => g.kept);
 
   return <div className="space-y-6 text-sm text-slate-200">
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
@@ -78,6 +79,11 @@ export function StoryTestRun({ index, actions, onActions, onAddRoom }: Props) {
           {!!held.length && <details><summary className={focus + " cursor-pointer py-1 text-slate-300"}>條件還沒符合的目標（{held.length}）</summary>
             <div className="mt-1 grid gap-2 sm:grid-cols-2">{held.map(g => <div key={g.goal.key} className="rounded-lg bg-surface-dark p-2">
               <p className="mb-1">{g.goal.name}</p><GoalRule goal={g} /></div>)}</div></details>}
+          {!!lasting.length && <div>
+            <p className={label}>必須維持到最後的目標</p>
+            <div className="grid gap-2 sm:grid-cols-2">{lasting.map(g => <div key={g.goal.key} className="rounded-lg bg-surface-dark p-2">
+              <p className="mb-1">{g.goal.name}</p><GoalRule goal={g} /></div>)}</div>
+          </div>}
           <div className="flex flex-wrap items-center gap-2 border-t border-surface-border pt-4">
             <button type="button" className={choice} onClick={() => go({ type: "look" })}>留在這裡做別的事</button>
             <button type="button" className={button + "bg-gold font-medium text-surface-dark hover:bg-gold-light"} onClick={() => go({ type: "round" })}>下一回合<ArrowRight size={15} /></button>

@@ -28,7 +28,7 @@ import {
 } from "@/lib/ai/objectives";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import {
-  goalJudge, goalReady, judgeableGoals, settleGoals, withGoalRules, withoutGoalRules, type GoalContext,
+  defaultVictoryIds, endingProgress, goalJudge, goalLost, goalReady, judgeableGoals, settleGoals, withGoalRules, withoutGoalRules, type GoalContext,
 } from "@/lib/game/objective-rules";
 import {
   coerceLocationGraph,
@@ -1208,9 +1208,13 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const settled = settleGoals(objList, objProgress, goalContext());
     const known: ObjectiveProgress = { ...objProgress };
     for (const id of settled) known[id] = { done: true, round: room.current_round, character: null };
-    let held = false;
+    let held = false, kept = false;
     const lines = objList.map((o) => {
       const entry = known[o.id];
+      if (goalJudge(o) === "keep") {
+        kept = true;
+        return `- [${goalLost(o, known, goalContext()) ? "已失敗" : "必須維持到最後"}] ${o.text}`;
+      }
       if (entry?.done) return `- [已完成] ${o.text}`;
       const judge = goalJudge(o);
       const blocked = judge === "auto" || (judge === "gate" && !goalReady(o, known, goalContext()));
@@ -1220,7 +1224,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     objectiveDirective =
       `OBJECTIVE TRACKER (GM-internal, see OBJECTIVE RULE):\n${lines.join("\n")}\n` +
       `Treat "已完成" goals as DONE: do not re-introduce them, hint they are unmet, or make players redo them. Treat recorded 進度 as having happened. Steer the unfinished ones only through natural play.` +
-      (held ? ` A goal marked "條件未齊" CANNOT be achieved this turn: if the player attempts it, narrate the attempt falling short for a reason inside the scene, never as accomplished, and never mention conditions or rules.` : "");
+      (held ? ` A goal marked "條件未齊" CANNOT be achieved this turn: if the player attempts it, narrate the attempt falling short for a reason inside the scene, never as accomplished, and never mention conditions or rules.` : "") +
+      (kept ? ` A goal marked "必須維持到最後" is never accomplished by an action; it only has to still be true at the end. "已失敗" is lost for good: let the story carry that loss, never offer to undo it or call it a failed goal.` : "");
   }
 
   // Location directive — authoritative state + travel/stuck narration orders.
@@ -2157,7 +2162,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const hasCreatorVictory = scenarioEndings.some(
         (e) => e.type === "victory" && e.condition.length > 0
       );
-      const requiredObjIds = sharedObjectives.filter((o) => o.required).map((o) => o.id);
+      const ruledObjectives = withGoalRules(sharedObjectives, objectiveDefs);
+      const requiredObjIds = defaultVictoryIds(ruledObjectives);
       const defaultVictory: ScenarioEnding | null =
         !hasCreatorVictory && requiredObjIds.length > 0
           ? {
@@ -2182,7 +2188,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locState,
           locationGraph,
           npcStateNow as Record<string, { alive: boolean }>,
-          sharedProgress as Record<string, { done?: boolean }>,
+          endingProgress(ruledObjectives, sharedProgress as Record<string, { done?: boolean }>, goalContext()),
           room.current_round,
           npcRoster,
         );
@@ -2256,6 +2262,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         ending_type: ending.type,
         ending_title: ending.title,
         ending_summary: ending.summary,
+        // Kept objectives get their final verdict only now, with the story over.
+        ...(objectiveDefs.some((o) => goalJudge(o) === "keep")
+          ? { objective_progress: endingProgress(objectiveDefs, sharedProgress, goalContext()) } : {}),
         current_turn_player_id: null,
         current_choices: [],
         current_choices_for_player_id: null,

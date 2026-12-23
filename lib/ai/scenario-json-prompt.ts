@@ -15,7 +15,7 @@ import { IMPORT_GENRES, IMPORT_DIFFICULTIES } from "@/lib/ai/import-scenario";
 
 /** Bump when the prompt's contract changes materially. Shown to creators so a
  *  stale copy in someone's chat history is identifiable. */
-export const PROMPT_VERSION = "1.1";
+export const PROMPT_VERSION = "1.2";
 
 /** The six unlock terms evalTerm() actually supports (lib/game/locations.ts).
  *  An LLM inventing a seventh is the single most common import failure. */
@@ -280,7 +280,9 @@ ${terms}
 - 目標可以加 judge 決定誰來判定（不加 = 由 AI 讀敘事判斷）：
   "auto" = when 的條件達成就自動完成，適合「取得某件證物」「到達某個地點」；
   "gate" = 條件符合後才讓 AI 判斷，適合「在某個地點做某件事」。
-  兩者都可以加 at（地點或區域 id，表示行動的角色必須在那裡），when 語法和結局相同。沒把握就不要加。
+  "keep" = 必須維持到最後，故事結束時才檢查 when，適合「讓某個 NPC 活著」（when 寫 [["npc_alive:NPC名字"]]）。
+  "keep" 的目標只能用在結局的 condition，不能用在地點解鎖或事件；而且一定要另外有一個要去完成的必要目標或勝利結局。
+  "auto" 和 "gate" 可以加 at（地點或區域 id，表示行動的角色必須在那裡），when 語法和結局相同。沒把握就不要加。
 - 每個結局都要有 description：給 AI 寫結局畫面的指示，寫「之後發生了什麼、每個角色的下場」。
 - travel_mode 用 edges 時，記得用 edges 把地點連起來，否則玩家走不到。
   同一個 container 內且 all_children_connected 為 true 的地點會自動互通，不用再拉線。

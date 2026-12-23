@@ -53,7 +53,8 @@ export function termText(t: Term) {
     case "after": return names + "首次到達後 " + t.amount + " 回合";
     case "count": return "取得以下證物中的 " + t.amount + " 件（" + names + "）";
     case "npc_alive": case "npc_dead": return names + t.label;
-    case "visit": case "objective": case "item": return t.label + names;
+    case "objective": return t.targets[0]?.judge === "keep" ? names + "維持到最後" : t.label + names;
+    case "visit": case "item": return t.label + names;
     default: return t.label;
   }
 }
@@ -66,7 +67,8 @@ export function goalText(goal: Entity) {
 }
 /** Who decides that an objective is complete. */
 export function goalDecider(goal: Entity) {
-  return goal.judge === "auto" ? "程式判定，條件達成就自動完成：" + goalText(goal)
+  return goal.judge === "keep" ? "程式判定，故事結束時仍要符合：" + goalText(goal)
+    : goal.judge === "auto" ? "程式判定，條件達成就自動完成：" + goalText(goal)
     : goal.judge === "gate" ? "要先符合：" + goalText(goal) + "。符合後由 AI 看劇情判斷" : "由 AI 看劇情判斷";
 }
 

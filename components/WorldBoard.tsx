@@ -1,6 +1,6 @@
 "use client";
 
-import { Check as Tick, Lock, MapPin, Package, UserRound, X } from "lucide-react";
+import { Check as Tick, Flag, Lock, MapPin, Package, UserRound, X } from "lucide-react";
 import type { Check, WorldView } from "@/lib/game/story-run";
 import { termText } from "@/lib/game/story-round";
 
@@ -22,9 +22,9 @@ export function CheckList({ check, empty = "沒有設定條件" }: { check: Chec
 }
 
 /** Who decides an objective, and what the server still asks for. */
-export function GoalRule({ goal: { goal, place, check } }: { goal: WorldView["goals"][number] }) {
+export function GoalRule({ goal: { goal, kept, place, check } }: { goal: WorldView["goals"][number] }) {
   return <div className="text-sm">
-    <p className="text-slate-400">{goal.judge === "auto" ? "條件達成就自動完成" : goal.judge === "gate" ? "符合後，由 AI 看劇情判斷" : "由 AI 看劇情判斷"}</p>
+    <p className={kept === "lost" ? "text-rose-300" : "text-slate-400"}>{kept === "lost" ? "已失敗，不能挽回" : kept ? "必須維持到最後，故事結束時才算數" : goal.judge === "auto" ? "條件達成就自動完成" : goal.judge === "gate" ? "符合後，由 AI 看劇情判斷" : "由 AI 看劇情判斷"}</p>
     {place && <p className={"flex gap-1.5 " + (place.met ? "text-emerald-300" : "text-slate-300")}>
       {place.met ? <Tick size={14} className="mt-[3px] shrink-0" aria-label="已達成" /> : <X size={14} className="mt-[3px] shrink-0 text-slate-500" aria-label="還沒達成" />}人在「{place.name}」</p>}
     {!!goal.judge && !check.empty && <CheckList check={check} />}
@@ -78,7 +78,8 @@ export function WorldBoard({ view }: { view: WorldView }) {
         <h3 className={heading}>目標與結局</h3>
         <div className="space-y-2">
           {!!goals.length && <ul className={card + " space-y-2"}>{goals.map(g => <li key={g.goal.key} className={"flex gap-1.5 " + (g.done ? "text-emerald-300" : "")}>
-            {g.done ? <Tick size={15} className="mt-0.5 shrink-0" aria-label="已完成" /> : <X size={15} className="mt-0.5 shrink-0 text-slate-500" aria-label="未完成" />}
+            {g.done ? <Tick size={15} className="mt-0.5 shrink-0" aria-label="已完成" /> : g.kept === "holding" ? <Flag size={15} className="mt-0.5 shrink-0 text-gold" aria-label="目前維持中" />
+              : <X size={15} className={"mt-0.5 shrink-0 " + (g.kept === "lost" ? "text-rose-300" : "text-slate-500")} aria-label={g.kept === "lost" ? "已失敗" : "未完成"} />}
             <div className="min-w-0">{g.goal.name}{!g.required && <span className="ml-1.5 text-xs text-slate-400">選做</span>}
               {!g.done && <GoalRule goal={g} />}</div></li>)}</ul>}
           {endings.map(e => <div key={e.ending.key} className={card}><p className="mb-1">{e.ending.name}</p><CheckList check={e.check} empty="沒有設定條件，不會出現" /></div>)}

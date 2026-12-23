@@ -28,8 +28,8 @@ export type Entity = {
   region?: Entity;
   /** Room that is open from the first turn, so it needs no unlock rule. */
   open?: boolean;
-  /** Objective the server completes ("auto") or must allow first ("gate"). Absent: the AI alone. */
-  judge?: "auto" | "gate";
+  /** Objective the server completes ("auto"), must allow first ("gate"), or checks at the end ("keep"). Absent: the AI alone. */
+  judge?: "auto" | "gate" | "keep";
   /** Draft row, so an event (which has no id) can be followed when rows move. */
   row?: unknown;
 };
@@ -186,9 +186,9 @@ export function buildStoryRelations(draft: StoryDraft) {
     const row = objectives[i], judge = goalJudge(row);
     if (judge === "ai") return;
     goal.judge = judge;
-    const at = room(row.at) ?? find(regions, row.at);
-    rule(goal, judge === "auto" ? "自動完成" : "符合後交給 AI 判斷", row.when, at);
-    if (!clean(row.at)) return;
+    const at = judge === "keep" ? undefined : room(row.at) ?? find(regions, row.at);
+    rule(goal, judge === "auto" ? "自動完成" : judge === "keep" ? "必須維持到最後" : "符合後交給 AI 判斷", row.when, at);
+    if (judge === "keep" || !clean(row.at)) return;
     goal.incoming.push({ label: at ? "要在這裡" : "找不到指定的地點或區域", target: at });
     at?.outgoing.push({ label: "在這裡才能完成", target: goal });
   });
@@ -198,11 +198,12 @@ export function buildStoryRelations(draft: StoryDraft) {
     return end;
   });
   const victory = coerceEndings(endings).some(e => e.type === "victory" && e.condition.length);
-  if (!victory) goals.forEach((goal, i) => {
+  const winnable = objectives.some(o => o.required !== false && clean(o.text) && goalJudge(o) !== "keep");
+  if (!victory && winnable) goals.forEach((goal, i) => {
     if (objectives[i].required !== false && clean(objectives[i].text)) goal.outgoing.push({ label: "完成所有必要目標後，達成預設勝利" });
   });
   const unused = evidence.filter(e => !e.outgoing.length);
-  return { items, rooms, playable, actors, goals, events, finales, evidence, unused, start, graph, adj, victory, draft };
+  return { items, rooms, playable, actors, goals, events, finales, evidence, unused, start, graph, adj, victory, winnable, draft };
 }
 
 export type StoryIndex = ReturnType<typeof buildStoryRelations>;

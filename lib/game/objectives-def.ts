@@ -20,7 +20,7 @@
 import { coerceCondition } from "./endings";
 
 /** Who decides that the objective is complete. See lib/game/objective-rules.ts. */
-export type ObjectiveJudge = "ai" | "gate" | "auto";
+export type ObjectiveJudge = "ai" | "gate" | "auto" | "keep";
 
 export interface ScenarioObjective {
   /** Stable id, referenced by location/ending conditions as objective:<id>. */
@@ -33,7 +33,7 @@ export interface ScenarioObjective {
   judge?: Exclude<ObjectiveJudge, "ai">;
   /** Any-of groups of all-of terms, same grammar as endings. */
   when?: string[][];
-  /** Location or region the acting character must be in. */
+  /** Location or region the acting character must be in. Not used by "keep". */
   at?: string;
 }
 
@@ -58,7 +58,7 @@ export function coerceScenarioObjectives(raw: unknown): ScenarioObjective[] {
         id: typeof o.id === "string" && o.id.trim() ? o.id.trim() : newObjectiveId(),
         text: text.slice(0, 200),
         required: o.required !== false,
-        ...(o.judge === "auto" || o.judge === "gate" ? { judge: o.judge } : {}),
+        ...(o.judge === "auto" || o.judge === "gate" || o.judge === "keep" ? { judge: o.judge } : {}),
         ...(when.length ? { when } : {}),
         ...(at ? { at } : {}),
       };

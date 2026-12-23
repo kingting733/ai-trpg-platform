@@ -4,7 +4,7 @@ import {
   type LocationNode, type LocationState, type NpcEncounter,
 } from "./locations";
 import { coerceScenarioObjectives } from "./objectives-def";
-import { goalReady, judgeableGoals, settleGoals, type GoalContext } from "./objective-rules";
+import { endingProgress, goalLost, goalReady, judgeableGoals, settleGoals, type GoalContext } from "./objective-rules";
 import { coerceEndings, evaluateEndings, type EndingType, type ScenarioEnding } from "./endings";
 import { npcStateKey } from "./npc";
 import { coerceDisposition, isNpcHostile, type NpcRuntimeState } from "./npc-combat";
@@ -65,30 +65,36 @@ export function liveEndings(index: StoryIndex) {
 export function effectiveEndings(index: StoryIndex): ScenarioEnding[] {
   const endings = coerceEndings(index.draft.endings);
   const goals = (index.draft.objectives ?? []).filter(o => o.text?.trim() && o.required !== false);
-  if (index.victory || !goals.length) return endings;
+  if (index.victory || !index.winnable) return endings;
   return [...endings, { id: DEFAULT_VICTORY, name: "任務完成", type: "victory" as const, description: "",
     condition: [goals.map(o => "objective:" + o.id)], priority: -100 }].sort((a, b) => b.priority - a.priority);
 }
 
-function holds(index: StoryIndex, world: World, raw: string, ending: boolean) {
+/** Who reads a condition. Places and events know no deaths; only an ending sees a kept goal. */
+export type Reader = "map" | "goal" | "ending";
+const finalProgress = (index: StoryIndex, world: World) =>
+  endingProgress(liveGoals(index), world.progress, goalContext(index, world)) as Record<string, { done?: boolean }>;
+
+function holds(index: StoryIndex, world: World, raw: string, reader: Reader) {
   const { state, npcStates, progress, round } = world;
-  if (!ending) return evalUnlockConditions([[raw]], state, graphOf(index), round, progress);
+  if (reader === "map") return evalUnlockConditions([[raw]], state, graphOf(index), round, progress);
   const probe: ScenarioEnding = { id: "", name: "", type: "neutral", condition: [[raw]], description: "", priority: 0 };
-  return !!evaluateEndings([probe], state, graphOf(index), npcStates, progress as Record<string, { done?: boolean }>, round, roster(index));
+  return !!evaluateEndings([probe], state, graphOf(index), npcStates,
+    reader === "ending" ? finalProgress(index, world) : progress as Record<string, { done?: boolean }>, round, roster(index));
 }
 
 export type Check = { met: boolean; empty: boolean; groups: { met: boolean; terms: { term: Term; met: boolean }[] }[] };
-export function checkRule(index: StoryIndex, world: World, rule: Rule | undefined, ending = false): Check {
+export function checkRule(index: StoryIndex, world: World, rule: Rule | undefined, reader: Reader = "map"): Check {
   const groups = (rule?.groups ?? []).map(g => {
-    const terms = g.map(term => ({ term, met: holds(index, world, term.raw, ending) }));
+    const terms = g.map(term => ({ term, met: holds(index, world, term.raw, reader) }));
     return { terms, met: terms.every(t => t.met) };
   });
   return { groups, empty: !groups.length, met: groups.some(g => g.met) };
 }
 /** The group that made a rule true, in words. */
-function because(index: StoryIndex, world: World, owner: Entity, ending = false) {
+function because(index: StoryIndex, world: World, owner: Entity, reader: Reader = "map") {
   const rule = owner.rules[0];
-  const at = checkRule(index, world, rule, ending).groups.findIndex(g => g.met);
+  const at = checkRule(index, world, rule, reader).groups.findIndex(g => g.met);
   return at < 0 ? undefined : "因為" + ruleText({ groups: [rule.groups[at]] });
 }
 
@@ -155,13 +161,13 @@ function noteEvents(index: StoryIndex, world: World, fired: NpcEncounter[], note
   }
 }
 function noteEnding(index: StoryIndex, world: World, notes: Note[]) {
-  const { state, npcStates, progress, round } = world;
-  const hit = evaluateEndings(effectiveEndings(index), state, graphOf(index), npcStates, progress as Record<string, { done?: boolean }>, round, roster(index));
+  const { state, npcStates, round } = world;
+  const hit = evaluateEndings(effectiveEndings(index), state, graphOf(index), npcStates, finalProgress(index, world), round, roster(index));
   if (!hit) return;
   world.ended = { name: hit.name, type: hit.type, id: hit.id };
   const owner = liveEndings(index).find(e => e.ending.id === hit.id && e.ending.name === hit.name)?.owner;
   notes.push({ icon: "ending", text: "故事結束：" + hit.name,
-    why: owner ? because(index, world, owner, true) : "因為所有必要目標都完成了" });
+    why: owner ? because(index, world, owner, "ending") : "因為所有必要目標都完成了" });
 }
 
 /** Objectives the server completes by itself, then whatever they open. */
@@ -223,6 +229,8 @@ export function act(index: StoryIndex, before: World, action: Action): { world: 
     if (!place.anywhere && place.node !== state.current) return null;
     world.npcStates[npcStateKey(row.id || row.name, roster(index))] = { hp: 0, max_hp: 1, alive: false };
     title = quote(index.actors[at].name) + "倒下";
+    for (const o of liveGoals(index)) if (goalLost(o, world.progress, goalContext(index, world)) && !goalLost(o, before.progress, goalContext(index, before)))
+      notes.push({ icon: "none", text: "目標" + quote(index.goals.find(g => g.id === o.id)?.name) + "失敗了", why: "這個目標必須維持到最後" });
   } else if (action.type === "goal") {
     // The same test decides whether the live game even asks the AI.
     if (!judgeableGoals(liveGoals(index), world.progress, goalContext(index, world)).some(o => o.id === action.id)) return null;
@@ -304,11 +312,13 @@ export function readWorld(index: StoryIndex, world: World) {
   const askable = new Set(judgeableGoals(live, progress, context).map(o => o.id));
   const goals = index.goals.filter(g => g.id).map(goal => {
     const row = live.find(o => o.id === goal.id);
-    return { goal, done: progress[goal.id]?.done === true, askable: askable.has(goal.id), check: checkRule(index, world, goal.rules[0], true),
+    // A kept goal is never done, only holding, not holding yet, or lost for good.
+    const kept = !row || goal.judge !== "keep" ? undefined : goalLost(row, progress, context) ? "lost" as const : goalReady(row, progress, context) ? "holding" as const : "missing" as const;
+    return { goal, kept, done: !kept && progress[goal.id]?.done === true, askable: askable.has(goal.id), check: checkRule(index, world, goal.rules[0], "goal"),
       place: goal.rules[0]?.place && row?.at ? { name: goal.rules[0].place.name, met: goalReady({ ...row, when: undefined }, progress, context) } : undefined,
       required: index.draft.objectives?.[index.goals.indexOf(goal)]?.required !== false };
   });
-  const endings = index.finales.map(ending => ({ ending, check: checkRule(index, world, ending.rules[0], true) }));
+  const endings = index.finales.map(ending => ({ ending, check: checkRule(index, world, ending.rules[0], "ending") }));
   return { rooms, people, events, goals, endings, here: rooms.find(r => r.id === state.current) };
 }
 export type WorldView = ReturnType<typeof readWorld>;

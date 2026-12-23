@@ -1,5 +1,5 @@
 import type { Entity, StoryIndex, Term } from "./story-relations";
-import { act, checkRule, DEFAULT_VICTORY, effectiveEndings, liveEndings, startRun, whereIs, type Action, type Turn, type World } from "./story-run";
+import { act, checkRule, DEFAULT_VICTORY, effectiveEndings, liveEndings, startRun, whereIs, type Action, type Reader, type Turn, type World } from "./story-run";
 
 // Finds one way to reach an ending. Every step goes through act(), so a route
 // that is returned has already been judged by the live game's own rules.
@@ -33,7 +33,7 @@ export function planEndings(index: StoryIndex, problems: { target: Entity; text:
 function findRoute(index: StoryIndex, goal: string, rule: Entity["rules"][number]): { route?: Route; why?: string } {
   let mode: Mode = { solo: true, shy: true };
   let left = 0;
-  const early = new Set<string>();
+  const early = new Map<string, string>();
   let late = false;
   const graph = index.graph!;
   const roomAt = (id: string | null) => index.playable[graph.nodes.findIndex(n => n.id === id)];
@@ -46,7 +46,7 @@ function findRoute(index: StoryIndex, goal: string, rule: Entity["rules"][number
     if (!next) return null;
     const { world, turn } = next;
     if (world.ended && world.ended.id !== goal) {
-      if (world.ended.id) early.add(world.ended.name); else late = true;
+      if (world.ended.id) early.set(world.ended.id, world.ended.name); else late = true;
       return null;
     }
     return { world, turns: [...s.turns, turn], places: [...s.places, roomAt(world.state.current)?.name ?? ""], actions: [...s.actions, action],
@@ -79,40 +79,43 @@ function findRoute(index: StoryIndex, goal: string, rule: Entity["rules"][number
   }
 
   /** Meet one group of conditions. Time and goals come last, in either order, because the rest takes time anyway. */
-  function meet(from: Step, terms: Term[], stack: string[], ending = false): Step | null {
-    const rank = (t: Term) => t.kind === "objective" ? 2 : t.kind === "round" || t.kind === "after" ? 3 : t.kind === "npc_alive" ? 4 : 1;
+  function meet(from: Step, terms: Term[], stack: string[], reader: Reader = "map"): Step | null {
+    const rank = (t: Term) => t.targets[0]?.judge === "keep" ? 4 : t.kind === "objective" ? 2 : t.kind === "round" || t.kind === "after" ? 3 : t.kind === "npc_alive" ? 4 : 1;
     const later = terms.filter(t => rank(t) > 1).sort((a, b) => rank(a) - rank(b));
     const first = terms.filter(t => rank(t) === 1);
     const mixed = new Set(later.map(rank)).size > 1;
-    const plans = orders(first).flatMap(order => [[...order, ...later], ...(mixed ? [[...order, ...[...later].reverse()]] : [])]);
+    // The last place may have no way back, so also try the goals before going there.
+    const goals = first.length ? later.filter(t => rank(t) === 2) : [];
+    const plans = orders(first).flatMap(order => [[...order, ...later], ...(mixed ? [[...order, ...[...later].reverse()]] : []),
+      ...(goals.length ? [[...goals, ...order, ...later.filter(t => rank(t) !== 2)]] : [])]);
     return best(plans.map(plan => () => {
       let s: Step | null = from;
       for (const t of plan) {
         if (!s || done(s)) break;
-        s = reach(s, t, stack, ending);
+        s = reach(s, t, stack, reader);
       }
       return s;
     }));
   }
-  const holds = (s: Step, t: Term, ending: boolean) => checkRule(index, s.world, { label: "", groups: [[t]] }, ending).met;
-  function reach(s: Step, t: Term, stack: string[], ending: boolean): Step | null {
-    if (holds(s, t, ending)) return s;
+  const holds = (s: Step, t: Term, reader: Reader) => checkRule(index, s.world, { label: "", groups: [[t]] }, reader).met;
+  function reach(s: Step, t: Term, stack: string[], reader: Reader): Step | null {
+    if (holds(s, t, reader)) return s;
     if (stack.includes(t.raw)) return null;
     const inner = [...stack, t.raw];
     const target = t.targets[0];
-    const ok = (next: Step | null) => next && (done(next) || holds(next, t, ending)) ? next : null;
+    const ok = (next: Step | null) => next && (done(next) || holds(next, t, reader)) ? next : null;
     switch (t.kind) {
       case "objective": return target ? ok(achieve(s, target, inner)) : null;
-      case "round": return ok(wait(s, now => holds(now, t, ending)));
+      case "round": return ok(wait(s, now => holds(now, t, reader)));
       case "visit": return target ? ok(go(s, target, inner)) : null;
       case "after": {
         const there = target && go(s, target, inner);
-        return there ? ok(wait(there, now => holds(now, t, ending))) : null;
+        return there ? ok(wait(there, now => holds(now, t, reader))) : null;
       }
       case "item": return target ? ok(fetch(s, target, inner)) : null;
       case "count": {
         let now: Step | null = s;
-        for (let i = 0; now && !done(now) && !holds(now, t, ending); i++) {
+        for (let i = 0; now && !done(now) && !holds(now, t, reader); i++) {
           if (i >= t.targets.length) return null;
           const at: Step = now;
           now = best(t.targets.filter(e => !at.world.state.evidence_found.includes(e.id)).map(e => () => fetch(at, e, inner)));
@@ -125,12 +128,13 @@ function findRoute(index: StoryIndex, goal: string, rule: Entity["rules"][number
   }
   /** The AI can say yes at any time, unless the server asks for something first. */
   function achieve(s: Step, goal: Entity, stack: string[]): Step | null {
-    const finish = (x: Step) => step(x, goal.judge === "auto" ? { type: "look" } : { type: "goal", id: goal.id });
+    // A kept goal needs no step of its own: meeting its conditions is enough.
+    const finish = (x: Step) => goal.judge === "keep" ? x : step(x, goal.judge === "auto" ? { type: "look" } : { type: "goal", id: goal.id });
     if (!goal.judge) return finish(s);
     const { groups, place } = goal.rules[0];
     const met = (x: Step) => done(x) || !!x.world.progress[goal.id]?.done;
     return best((groups.length ? groups : [[]]).map(group => () => {
-      let now = meet(s, group, stack, true);
+      let now = meet(s, group, stack, "goal");
       if (now && !met(now) && place) now = enter(now, place, stack);
       return now && !met(now) ? finish(now) : now;
     }));
@@ -218,19 +222,33 @@ function findRoute(index: StoryIndex, goal: string, rule: Entity["rules"][number
   const first = startRun(index);
   const start: Step = { world: first.world, turns: [first.turn], places: [roomAt(first.world.state.current)?.name ?? ""], actions: [], spent: false, goals: 0 };
   let spentAll = false;
+  /** Characters whose death would stop the endings that keep coming first. */
+  const spared = () => {
+    const alive = (terms: Term[]) => terms.flatMap(t => t.kind === "npc_alive" ? t.targets : []);
+    const terms = Array.from(early.keys()).flatMap(id => id === DEFAULT_VICTORY
+      ? index.goals.filter((g, i) => index.draft.objectives?.[i]?.required !== false).map((g): Term => ({ raw: "", kind: "objective", ref: g.id, amount: 0, label: "", targets: [g] }))
+      : liveEndings(index).find(e => e.ending.id === id)?.owner?.rules[0].groups.flat() ?? []);
+    return Array.from(new Set([...alive(terms), ...terms.flatMap(t => t.targets[0]?.judge === "keep" ? alive(t.targets[0].rules[0].groups.flat()) : [])]));
+  };
   for (const solo of [true, false]) for (const shy of [true, false]) {
     mode = { solo, shy };
     left = BUDGET;
-    const found = best(rule.groups.map(group => () => {
-      let s = meet(start, group, [], true);
+    const search = (from: () => Step | null) => best(rule.groups.map(group => () => {
+      const first = from();
+      let s = first && meet(first, group, [], "ending");
       // An ending is judged after an action, never on the round change itself.
       for (let i = 0; s && !done(s) && i < 2; i++) s = step(s, { type: "look" });
       return s && done(s) ? s : null;
     }));
+    let found = search(() => start);
     if (left < 0) spentAll = true;
+    if (!found && early.size) {
+      left = BUDGET;
+      found = best(spared().map(npc => () => search(() => down(start, npc, []))));
+    }
     if (found) return { route: { actions: found.actions, turns: found.turns, places: found.places, rounds: found.world.round, goals: found.goals, solo } };
   }
-  return { why: early.size ? "試過的走法都會先走到" + Array.from(early).map(n => "「" + n + "」").join("、") + "，故事就結束了。" :
+  return { why: early.size ? "試過的走法都會先走到" + Array.from(new Set(early.values())).map(n => "「" + n + "」").join("、") + "，故事就結束了。" :
     late ? "試過的走法都來不及，回合會先用完。" :
     spentAll ? "故事比較複雜，自動找不完。請自己試跑看看。" : "沒有找到走得通的路線。請檢查條件，或自己試跑看看。" };
 }
