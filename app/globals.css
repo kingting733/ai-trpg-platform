@@ -733,7 +733,27 @@ body:has(.rm){overflow:hidden}body:has(.rm)>nav{display:none}
 .rm-d100{display:grid;place-items:center;flex-shrink:0;width:46px;height:46px;font-weight:700;font-size:18px;font-variant-numeric:tabular-nums;color:#0c0a07;background:var(--c,#c9a96e);clip-path:polygon(50% 0,96% 30%,96% 72%,50% 100%,4% 72%,4% 30%)}
 .rm-o-crit{--c:#f0d99c}.rm-o-ok{--c:#c9a96e}.rm-o-bad{--c:#7d7565}.rm-o-fumble{--c:#d0574b}
 .rm-o-crit>span>b:first-child,.rm-o-ok>span>b:first-child{color:#d4b87a}.rm-o-fumble>span>b:first-child{color:#f08a7f}
-.is-rolling .rm-d100{animation:rm-die .3s linear infinite}@keyframes rm-die{25%{transform:rotate(-14deg) scale(1.06)}75%{transform:rotate(14deg)}}
+/* A dice throw (components/DiceStage.tsx). It plays once, then the story keeps the one-line .rm-roll. */
+.dc{display:block;width:100%;margin-top:10px;text-align:center;cursor:pointer;overflow:visible}
+.dc-table{width:calc(100% + 40px);max-width:none;height:clamp(150px,25vh,200px);margin-inline:-20px;display:block;-webkit-mask:linear-gradient(90deg,transparent,#000 9%,#000 91%,transparent);mask:linear-gradient(90deg,transparent,#000 9%,#000 91%,transparent)}
+.dc-line{display:flex;align-items:baseline;justify-content:center;gap:14px;height:46px;line-height:46px}
+.dc-ask{font-size:16px;color:#d4d4d8}
+.dc-num{font-size:40px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.dc-word{font-family:'Noto Serif TC',serif;font-weight:900;font-size:27px;animation:dc-stamp .34s .3s cubic-bezier(.2,1.3,.4,1) both}@keyframes dc-stamp{from{opacity:0;transform:scale(1.7)}}
+.dc-crit .dc-line{color:#f0d99c}.dc-ok .dc-line{color:#d4b87a}.dc-bad .dc-line{color:#a1a1aa}.dc-fumble .dc-line{color:#f08a7f}
+.dc-crit .dc-word{font-size:33px;text-shadow:0 0 26px rgba(240,217,156,.55)}
+/* 1 to 100: the bright stretch is where the roll has to land. */
+.dc-rule{position:relative;display:block;width:min(300px,82%);height:5px;margin:10px auto 0;border-radius:3px;background:#2a2418}
+.dc-rule i{position:absolute;inset:0 auto 0 0;width:calc(var(--need)*1%);border-radius:3px;background:#8f7747}.dc-rule.is-over i{inset:0 0 0 auto;width:calc(100% - var(--need)*1%)}
+.dc-rule em{position:absolute;left:calc(var(--need)*1%);top:11px;transform:translateX(-50%);font-style:normal;font-size:13px;line-height:1.2;color:#a1a1aa;font-variant-numeric:tabular-nums}
+.dc-rule u{position:absolute;top:50%;left:calc(var(--roll)*1%);width:15px;height:15px;margin:-7.5px;border-radius:50%;border:3px solid #0c0a07;background:currentColor;animation:dc-slide .42s cubic-bezier(.2,.8,.3,1)}@keyframes dc-slide{from{left:0}}
+.dc-crit .dc-rule{color:#f0d99c}.dc-ok .dc-rule{color:#d4b87a}.dc-bad .dc-rule{color:#d4d4d8}.dc-fumble .dc-rule{color:#f08a7f}
+.dc-note{display:block;height:44px;margin-top:28px;font-size:15px;line-height:30px;color:#d4d4d8}
+.dc-note b{display:inline-block;margin-left:10px;font-size:20px;color:#f08a7f;animation:dc-stamp .3s .62s ease-out both}.dc-note b:first-child{margin-left:0}.dc-note b.is-good{color:#d4b87a}
+
+.rm-column.is-shaken{animation:dc-shake .42s linear}@keyframes dc-shake{15%{transform:translate(-7px,3px)}30%{transform:translate(6px,-3px)}45%{transform:translate(-5px,-2px)}60%{transform:translate(4px,2px)}80%{transform:translate(-2px,0)}}
+/* Losing your nerve: the words you were reading stop holding still. */
+.is-reeling .rm-prose,.is-reeling .rm-deed>div>p{animation:dc-reel 1.5s ease-in-out}@keyframes dc-reel{20%{filter:blur(2.5px);transform:skewX(-3deg) translateX(5px);color:#d67f76}45%{filter:blur(.6px);transform:skewX(2deg) translateX(-4px)}70%{filter:blur(1.8px);transform:skewX(-1deg);color:#d67f76}}
 /* Something found = a real sheet of paper, the one bright thing on the page. */
 .rm-paper{margin:0 auto;max-width:460px;padding:26px 26px 30px;background:linear-gradient(170deg,#ddcfab,#c9b88c);color:#2a2114;font-family:'Noto Serif TC',serif;transform:rotate(-.7deg);box-shadow:0 14px 34px rgba(0,0,0,.6);clip-path:polygon(0 0,100% 0,100% calc(100% - 22px),calc(100% - 22px) 100%,0 100%)}
 .rm-paper figcaption{font-weight:900;font-size:18px;text-align:center;margin-bottom:14px}.rm-paper p{white-space:pre-line;font-size:calc(var(--fs) - 1px);line-height:1.95;font-weight:500}

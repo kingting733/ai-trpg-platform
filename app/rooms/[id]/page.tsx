@@ -9,7 +9,7 @@ import { CHOICE_COUNT } from "@/lib/ai/gm";
 import { coerceLocationGraph, computeExits, locationLabel, locationShortName, prepareLocationTurn, positionOf, type LocationGraph } from "@/lib/game/locations";
 import { ChatDrawer } from "@/components/ChatDrawer";
 import {
-  CharacterSheet, Lightbox, Prose, Sheet, StoryBeat, TeamStrip, isBreak, paragraphsOf, renderInline,
+  CharacterSheet, Lightbox, Prose, Sheet, StoryBeat, TeamStrip, diceSteps, isBreak, paragraphsOf, renderInline,
   type Character, type StoryLogEntry,
 } from "@/components/RoomUI";
 import {
@@ -345,11 +345,38 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
   const scrollToEnd = useCallback((behavior: ScrollBehavior = "smooth") => {
     storyRef.current?.scrollTo({ top: storyRef.current.scrollHeight, behavior });
   }, []);
-  const lastEntryId = storyLog[storyLog.length - 1]?.id;
+  // ─── Dice first, then what came of it ───────────────────────────────────────
+  // The newest action plays its throw once, if it arrived while I was watching.
+  // Everything after it (wounds, items, the narration) waits until the dice have
+  // landed, or it would give the result away.
+  const [rolledIds, setRolledIds] = useState<ReadonlySet<string>>(new Set());
+  const [shock, setShock] = useState("");
+  const lastAct = storyLog.reduce((at, e, i) => (e.entry_type === "action" ? i : at), -1);
+  const rollingId = lastAct >= 0 && firstIdsRef.current && !firstIdsRef.current.has(storyLog[lastAct].id) && !rolledIds.has(storyLog[lastAct].id)
+    && diceSteps(storyLog[lastAct].roll_result).length > 0 ? storyLog[lastAct].id : null;
+  const shownLog = rollingId ? storyLog.slice(0, lastAct + 1) : storyLog;
+  const finishRoll = useCallback((id: string) => setRolledIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id))), []);
   useEffect(() => {
+    if (!shock) return;
+    const t = setTimeout(() => setShock(""), 1600);
+    return () => clearTimeout(t);
+  }, [shock]);
+
+  const lastEntryId = shownLog[shownLog.length - 1]?.id;
+  const wasRollingRef = useRef<string | null>(null);
+  useEffect(() => {
+    const rolled = wasRollingRef.current;
+    wasRollingRef.current = rollingId;
+    if (rolled && !rollingId) {
+      // The dice just folded into one line and the narration (maybe already
+      // paragraphs long) starts under it: stay at its beginning, not its end.
+      const box = storyRef.current, el = sceneRefs.current.get(rolled);
+      if (box && el && el.offsetTop - 14 < box.scrollTop) box.scrollTo({ top: el.offsetTop - 14 });
+      return;
+    }
     if (atBottom) scrollToEnd("auto");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEntryId, gmThinking]);
+  }, [lastEntryId, gmThinking, rollingId]);
 
   // Streaming text, late choices and images all grow the page without a scroll
   // event, which would leave the 往下 button hidden precisely while content runs
@@ -690,7 +717,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
     : iAmDead ? "你在旁觀"
     : currentTurnChar ? `等${currentTurnChar.name}行動` : "等待中";
   const choices = isMyTurn && choicesAreForMe ? (room.current_choices ?? []).slice(0, CHOICE_COUNT) : [];
-  const showChoices = canAct && !gmThinking && hasStarted && (choices.length > 0 || canMove);
+  const showChoices = canAct && !gmThinking && !rollingId && hasStarted && (choices.length > 0 || canMove);
   const inventory = room.inventory ?? [];
   const spells = MYTHOS_SPELLS.filter((s) => myCharacter?.mythos_skills?.includes(s.key));
   const skillName = (key: string) => SKILL_ZH_BY_KEY[key] ?? MYTHOS_ZH_BY_KEY[key] ?? key;
@@ -779,22 +806,23 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
       </aside>
 
       <main className="rm-story" ref={storyRef} onScroll={measureEnd}>
-        <div className="rm-column" ref={columnRef}>
+        <div className={`rm-column ${shock}`} ref={columnRef}>
           {storyLog.length === 0 && !gmThinking && (
             <p className="text-center text-zinc-400 mt-16">
               {needsInit ? "大家都準備好了。" : needsOpeningRetry ? "開場故事還沒寫出來，請房主再試一次。" : "等大家選好調查員，故事就會開始。"}
             </p>
           )}
-          {storyLog.map((entry) => (
+          {shownLog.map((entry) => (
             <div key={entry.id} className={`rm-beat rm-beat-${entry.entry_type}`}
               ref={(el) => { if (el) sceneRefs.current.set(entry.id, el); else sceneRefs.current.delete(entry.id); }}>
               {entry.id === missedFromId && <p className="rm-since">你上次行動之後</p>}
               <StoryBeat entry={entry} who={characters.find((c) => c.id === entry.character_id)} isMe={!!myCharacter && entry.character_id === myCharacter.id}
-                fresh={!!firstIdsRef.current && !firstIdsRef.current.has(entry.id)} onZoom={setLightboxSrc} />
+                rolling={entry.id === rollingId} onRolled={() => finishRoll(entry.id)}
+                onVerdict={(s) => { if (s.mood === "fumble") setShock(s.look === "nerve" ? "is-reeling" : "is-shaken"); }} onZoom={setLightboxSrc} />
             </div>
           ))}
 
-          {gmThinking && (streamingText
+          {gmThinking && !rollingId && (streamingText
             ? <div className="rm-beat"><Prose content={streamingText} typing /></div>
             : <Hush>{THINKING_MESSAGES[thinkingMsgIdx] ?? "主持人思考中…"}</Hush>)}
 
@@ -805,9 +833,9 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
               sees the turn as theirs while the previous scene is still being
               written. Gating this on !isMyTurn made it invisible to exactly the
               person most likely to be staring at the screen. */}
-          {pendingTurn && !gmThinking && hasStarted && <Hush>主持人正在說{pendingTurn.name}的這一段</Hush>}
+          {pendingTurn && !gmThinking && !rollingId && hasStarted && <Hush>主持人正在說{pendingTurn.name}的這一段</Hush>}
 
-          {hasStarted && iAmDead && (
+          {hasStarted && iAmDead && !rollingId && (
             <p className="rm-fallen">
               {iAmInsane && !iAmDown ? <Brain size={26} strokeWidth={1.5} aria-hidden /> : <Skull size={26} strokeWidth={1.5} aria-hidden />}
               {myCharacter?.name ?? "你的調查員"}{iAmInsane && !iAmDown ? "的精神崩潰了。" : "倒下了。"}
@@ -816,7 +844,7 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
           )}
 
           {/* WAITING ON A HUMAN — the active player has not chosen yet. */}
-          {!narrating && !isMyTurn && hasStarted && currentTurnChar && currentTurnChar.id !== myCharacter?.id && (
+          {!narrating && !rollingId && !isMyTurn && hasStarted && currentTurnChar && currentTurnChar.id !== myCharacter?.id && (
             <Hush>{currentTurnChar.name}正在想要做什麼</Hush>
           )}
 

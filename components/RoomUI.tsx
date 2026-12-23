@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Image from "next/image";
 import { Brain, Heart, Map as MapIcon, MapPin, Package, Search, Skull, Sparkles, Swords, X, type LucideIcon } from "lucide-react";
+import { DiceStage, type DiceStep } from "@/components/DiceStage";
 import { OCCUPATION_ICON } from "@/components/InvestigatorCard";
 import { SKILL_ZH_BY_KEY } from "@/lib/game/skills";
 import { MYTHOS_SPELLS, mythosSuccessRate } from "@/lib/game/mythos";
@@ -162,19 +163,39 @@ function attackDetail(a: NonNullable<RollResult["attack"]>) {
   ].join("");
 }
 
-/** `fresh`: the roll arrived while the player was watching, so let the die
- *  tumble first. Cosmetic — the number was already rolled on the server. */
-function RollLines({ roll, fresh }: { roll: RollResult; fresh?: boolean }) {
-  const [rolling, setRolling] = useState(!!fresh);
-  const [face, setFace] = useState(50);
-  useEffect(() => {
-    if (!rolling) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { setRolling(false); return; }
-    const spin = setInterval(() => setFace(1 + Math.floor(Math.random() * 100)), 80);
-    const stop = setTimeout(() => setRolling(false), 1100);
-    return () => { clearInterval(spin); clearTimeout(stop); };
-  }, [rolling]);
+const isSpell = (name: string) => MYTHOS_SPELLS.some((m) => m.zh === name);
+const minus = (label: string, n: number) => n > 0 ? `${label} −${n}` : "";
 
+/** The throws behind one action, in the order they happen: the action itself,
+ *  the target's dodge, then the character's nerve. */
+export function diceSteps(roll: RollResult | null | undefined): DiceStep[] {
+  if (!roll?.requires_check) return [];
+  const steps: DiceStep[] = [], a = roll.attack, sc = roll.san_check;
+  const hurt = a && a.damage > 0 ? `傷害 ${a.damage}` : undefined;
+  if (roll.d100_roll != null && roll.target != null) {
+    const used = roll.stat_used ?? "", spell = isSpell(used), o = roll.outcome ?? "failure";
+    const dodging = !!a?.hit && !a.crit && a.dodge_roll != null;
+    steps.push({
+      label: STAT_ZH[used.toLowerCase()] ?? used, roll: roll.d100_roll, target: roll.target, look: spell ? "spell" : "normal",
+      mood: o === "critical_success" ? "crit" : o === "success" ? "ok" : o === "critical_failure" ? "fumble" : "bad",
+      verdict: spell && o === "critical_failure" ? "反噬" : a?.crit ? "重擊" : a?.hit ? "打中了" : a && o === "failure" ? "落空" : (OUTCOME[o] ?? OUTCOME.failure)[0],
+      note: dodging ? "對方要閃避" : undefined, gain: dodging ? undefined : hurt,
+      loss: [minus("生命", -roll.hp_change), minus("理智", -roll.san_change)].filter(Boolean).join("，") || undefined,
+    });
+    if (dodging) steps.push({
+      label: `${a!.target_name}閃避`, roll: a!.dodge_roll!, target: a!.dodge_target ?? 0, look: "foe",
+      mood: a!.dodged ? "ok" : "bad", verdict: a!.dodged ? "閃過了" : "沒閃過", gain: hurt,
+    });
+  }
+  if (sc) steps.push({
+    label: "理智", roll: sc.roll, target: sc.pow, look: "nerve", mood: sc.success ? "ok" : "fumble",
+    verdict: sc.success ? "撐住了" : "失守", loss: minus("理智", sc.san_loss) || undefined,
+  });
+  return steps;
+}
+
+/** What the story keeps of a roll. */
+function RollLines({ roll }: { roll: RollResult }) {
   const used = roll.stat_used ?? "", name = STAT_ZH[used.toLowerCase()] ?? used, sc = roll.san_check;
   const [word, tone] = OUTCOME[roll.outcome ?? ""] ?? ["", "rm-o-bad"];
   // The summary opens with the outcome and closes with the loss; both have a place of their own here.
@@ -185,23 +206,21 @@ function RollLines({ roll, fresh }: { roll: RollResult; fresh?: boolean }) {
   return (
     <div className="mt-3 grid gap-2.5">
       {roll.d100_roll != null && (
-        <div className={`rm-roll ${rolling ? "is-rolling" : tone}`}>
-          <span className="rm-d100">{rolling ? face : roll.d100_roll}</span>
-          {rolling ? <span>{name}檢定，擲骰中</span> : (
-            <span>
-              <b>{name}{word}</b><span className="rm-roll-note">擲出 {roll.d100_roll}，要 {roll.target} 以下</span>
-              {(note || detail || roll.hp_change !== 0 || roll.san_change !== 0) && (
-                <span className="rm-roll-more">
-                  {note && (/[。！？）]$/.test(note) ? note : `${note}。`)}{detail}
-                  {roll.hp_change !== 0 && signed("生命", roll.hp_change)}
-                  {roll.san_change !== 0 && signed("理智", roll.san_change)}
-                </span>
-              )}
-            </span>
-          )}
+        <div className={`rm-roll ${tone}`}>
+          <span className="rm-d100">{roll.d100_roll}</span>
+          <span>
+            <b>{name}{word}</b><span className="rm-roll-note">擲出 {roll.d100_roll}，要 {roll.target} 以下</span>
+            {(note || detail || roll.hp_change !== 0 || roll.san_change !== 0) && (
+              <span className="rm-roll-more">
+                {note && (/[。！？）]$/.test(note) ? note : `${note}。`)}{detail}
+                {roll.hp_change !== 0 && signed("生命", roll.hp_change)}
+                {roll.san_change !== 0 && signed("理智", roll.san_change)}
+              </span>
+            )}
+          </span>
         </div>
       )}
-      {!rolling && sc && (
+      {sc && (
         <div className={`rm-roll ${sc.success ? "rm-o-ok" : "rm-o-fumble"}`}>
           <span className="rm-d100">{sc.roll}</span>
           <span>
@@ -214,8 +233,10 @@ function RollLines({ roll, fresh }: { roll: RollResult; fresh?: boolean }) {
   );
 }
 
-export function StoryBeat({ entry, who, isMe, fresh, onZoom }: {
-  entry: StoryLogEntry; who?: Character; isMe: boolean; fresh?: boolean; onZoom: (src: string) => void;
+export function StoryBeat({ entry, who, isMe, rolling, onRolled, onVerdict, onZoom }: {
+  entry: StoryLogEntry; who?: Character; isMe: boolean; onZoom: (src: string) => void;
+  /** The dice of this action are being thrown right now. */
+  rolling?: boolean; onRolled?: () => void; onVerdict?: (s: DiceStep) => void;
 }) {
   if (entry.entry_type === "gm_response") return <Prose content={entry.content} />;
   if (entry.entry_type === "system") return <SystemLine content={entry.content} />;
@@ -227,8 +248,9 @@ export function StoryBeat({ entry, who, isMe, fresh, onZoom }: {
       <div className="min-w-0">
         <p className="text-sm text-gold font-bold">{isMe ? "你" : name}</p>
         <p className="text-[15px] sm:text-base text-zinc-100 leading-relaxed break-words">{entry.content}</p>
-        {entry.roll_result?.requires_check && <RollLines roll={entry.roll_result} fresh={fresh} />}
+        {entry.roll_result?.requires_check && !rolling && <RollLines roll={entry.roll_result} />}
       </div>
+      {rolling && <div className="col-span-2"><DiceStage steps={diceSteps(entry.roll_result)} onVerdict={onVerdict} onDone={() => onRolled?.()} /></div>}
     </div>
   );
 }

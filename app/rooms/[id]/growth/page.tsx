@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
+import { DiceStage, growthStep } from "@/components/DiceStage";
 import Link from "next/link";
 import { TrendingUp, Dices, Check } from "lucide-react";
 import { SKILL_ZH_BY_KEY, SKILL_CAP } from "@/lib/game/skills";
@@ -18,6 +19,7 @@ export default function GrowthPage({ params }: { params: { id: string } }) {
   const [claim, setClaim] = useState<Claim | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [rolling, setRolling] = useState(false);
+  const [diceDone, setDiceDone] = useState(false);
   const [result, setResult] = useState<GrowthResult | null>(null);
 
   useEffect(() => {
@@ -89,7 +91,12 @@ export default function GrowthPage({ params }: { params: { id: string } }) {
       )}
 
       {/* Live result of a growth just performed */}
-      {result && (
+      {result && !diceDone && (
+        <div className="mb-4">
+          <DiceStage steps={[growthStep(result.skillName, result.roll, result.oldValue, result.improved ? result.newValue : result.oldValue)]} onDone={() => setDiceDone(true)} />
+        </div>
+      )}
+      {result && diceDone && (
         <div className={`bg-slate-800/60 border rounded-xl p-5 mb-4 text-center ${result.improved ? "border-emerald-600" : "border-slate-600"}`}>
           <ResultDetail
             name={result.skillName}
