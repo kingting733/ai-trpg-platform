@@ -122,6 +122,14 @@ export default function DashboardPage() {
                   <p className="text-slate-400 text-sm line-clamp-1">{s.description}</p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {s.status !== "published" && (
+                    <Link
+                      href={`/play/create-room?scenario=${s.id}&title=${encodeURIComponent(s.title)}&genre=${encodeURIComponent(s.genre)}`}
+                      className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1.5 rounded-lg transition-colors"
+                    >
+                      試玩
+                    </Link>
+                  )}
                   <Link
                     href={`/scenarios/${s.id}/edit`}
                     className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1.5 rounded-lg transition-colors"

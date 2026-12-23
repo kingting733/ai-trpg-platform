@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   coerceLocationGraph,
   initLocationState,
@@ -41,7 +42,7 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
 
     const { data: room, error: roomErr } = await supabase
       .from("rooms")
-      .select("id, status, current_turn_player_id, location_state, scenarios(location_graph)")
+      .select("id, status, scenario_id, host_id, current_turn_player_id, location_state, scenarios(location_graph)")
       .eq("id", params.id)
       .maybeSingle();
 
@@ -52,6 +53,9 @@ export async function POST(_req: Request, { params }: { params: { id: string } }
     if (!room) {
       return NextResponse.json({ error: "找不到此房間。" }, { status: 404 });
     }
+
+    // A draft room's scenario is hidden from everyone but its creator by RLS.
+    if (!(room as any).scenarios) (room as any).scenarios = await loadDraftScenarioForRoom(room, "location_graph");
 
     // Idempotent: if already initialized, succeed without re-writing or double-logging.
     if (room.current_turn_player_id) {

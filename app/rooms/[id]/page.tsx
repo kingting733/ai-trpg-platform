@@ -453,9 +453,17 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
       .from("scenarios")
       .select("location_graph")
       .eq("id", room.scenario_id)
-      .single()
-      .then(({ data }) => {
-        setLocGraph(coerceLocationGraph(data?.location_graph));
+      .maybeSingle()
+      .then(async ({ data }) => {
+        let graph = data?.location_graph;
+        if (!data) {
+          // Draft playtest: only the creator can read the row, so the other
+          // players get the map through the room instead.
+          const res = await fetch(`/api/rooms/${room.id}/location-graph`).catch(() => null);
+          if (res?.ok) graph = (await res.json().catch(() => null))?.location_graph;
+          else console.error(`[room] map lookup failed (HTTP ${res?.status ?? "network"})`);
+        }
+        setLocGraph(coerceLocationGraph(graph));
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room?.scenario_id]);

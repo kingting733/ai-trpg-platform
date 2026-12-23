@@ -117,13 +117,20 @@ export default function NewScenarioPage() {
     setFailureTurnLimit(d.failure_turn_limit != null ? String(d.failure_turn_limit) : "");
     setEndingConditions(d.ending_conditions ?? "");
     setGmNotes(d.gm_notes ?? "");
-    const importedNodes = ((d as any).location_graph?.nodes as LocationNode[]) ?? [];
+    const importedGraph = coerceLocationGraph((d as any).location_graph);
+    const importedNodes = importedGraph?.nodes ?? [];
     setLocNodes(importedNodes.length ? importedNodes : nodesFromLegacyLocations(d.locations ?? []));
-    setLocNpcPlacements(((d as any).location_graph?.npc_placements as NpcPlacement[]) ?? []);
-    setLocNpcEncounters(((d as any).location_graph?.npc_encounters as NpcEncounter[]) ?? []);
-    // AI imports produce flat graphs (no edges/containers) — keep them playable
-    // in free mode; the creator can 升級為地圖模式 and draw paths afterwards.
-    if (importedNodes.length || (d.locations ?? []).length) setLocTravelMode("free");
+    setLocContainers(importedGraph?.containers ?? []);
+    setLocEdges(importedGraph?.edges ?? []);
+    setLocNpcPlacements(importedGraph?.npc_placements ?? []);
+    setLocNpcEncounters(importedGraph?.npc_encounters ?? []);
+    // Map-mode JSON keeps its routes. Flat graphs (what AI imports produce) have
+    // nothing to walk along, so they stay playable in free mode; the creator can
+    // 升級為地圖模式 and draw paths afterwards.
+    if (importedNodes.length || (d.locations ?? []).length) {
+      const hasRoutes = !!importedGraph && (importedGraph.edges.length > 0 || importedGraph.containers.length > 0);
+      setLocTravelMode(hasRoutes ? importedGraph!.travel_mode : "free");
+    }
     setEndings(coerceEndings((d as any).endings));
     if (d.language) setLanguage(d.language);
     setActiveTab("player");
