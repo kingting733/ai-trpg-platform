@@ -8,7 +8,6 @@ const PROTECTED_PREFIXES = [
   "/characters",
   "/dashboard",
   "/scenarios/new",
-  "/play/create-room",
   "/play/hub",
   "/play/join",
   "/rooms",

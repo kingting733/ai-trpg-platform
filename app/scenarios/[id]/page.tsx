@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import { ArrowLeft } from "lucide-react";
+import { useCreateRoom } from "@/components/useCreateRoom";
 
 interface Scenario {
   id: string;
@@ -74,6 +75,7 @@ export default function ScenarioDetailPage({ params }: { params: { id: string } 
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [isFallback, setIsFallback] = useState(false);
+  const { createRoom, creatingId, error: createError } = useCreateRoom();
 
   useEffect(() => {
     async function load() {
@@ -125,7 +127,6 @@ export default function ScenarioDetailPage({ params }: { params: { id: string } 
   }
 
   const chip = DIFFICULTY_CHIP[scenario.difficulty ?? "Normal"] ?? DIFFICULTY_CHIP.Normal;
-  const createRoomHref = `/play/create-room?scenario=${scenario.id}&title=${encodeURIComponent(scenario.title)}&genre=${encodeURIComponent(scenario.genre)}`;
   const playTime = scenario.estimated_play_time
     ? scenario.estimated_play_time >= 60
       ? `~${Math.round(scenario.estimated_play_time / 60 * 10) / 10}h`
@@ -218,15 +219,24 @@ export default function ScenarioDetailPage({ params }: { params: { id: string } 
         </div>
       )}
 
+      {createError && (
+        <div role="alert" className="rounded-lg px-4 py-3 text-sm mb-5"
+          style={{ background: "rgba(127,29,29,0.2)", border: "1px solid rgba(185,28,28,0.4)", color: "#fca5a5" }}>
+          {createError}
+        </div>
+      )}
+
       {/* Action buttons */}
       <div className="flex gap-4">
-        <Link
-          href={isFallback ? "#" : createRoomHref}
-          className={`flex-1 py-3 rounded-lg font-serif text-base text-center transition-all ${isFallback ? "opacity-40 pointer-events-none cursor-not-allowed" : "hover:brightness-110"}`}
+        <button
+          type="button"
+          onClick={() => createRoom(scenario.id)}
+          disabled={isFallback || creatingId !== null}
+          className="flex-1 py-3 rounded-lg font-serif text-base text-center transition-all hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed"
           style={{ background: "linear-gradient(180deg,#c9a96e,#a8884f)", color: "#0c0a07", boxShadow: isFallback ? "none" : "0 0 18px rgba(201,169,110,0.2)" }}
         >
-          {isFallback ? "建立房間（請先執行種子 SQL）" : "建立房間"}
-        </Link>
+          {isFallback ? "建立房間（請先執行種子 SQL）" : creatingId ? "建立中..." : "建立房間"}
+        </button>
         <Link
           href="/play/hub"
           className="flex-1 py-3 rounded-lg font-serif text-base text-center transition-all hover:brightness-110"

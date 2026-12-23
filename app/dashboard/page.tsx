@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { BookOpen, ArrowRight } from "lucide-react";
+import { useCreateRoom } from "@/components/useCreateRoom";
 
 interface Scenario {
   id: string;
@@ -22,6 +23,7 @@ export default function DashboardPage() {
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [loading, setLoading] = useState(true);
   const [toggling, setToggling] = useState<string | null>(null);
+  const { createRoom, creatingId, error: createError } = useCreateRoom();
 
   async function load() {
     const supabase = createClient();
@@ -88,6 +90,12 @@ export default function DashboardPage() {
         <div className="p-5 border-b border-slate-700">
           <h2 className="text-lg font-semibold text-white">我的劇本</h2>
         </div>
+        {createError && (
+          <div role="alert" className="rounded-lg px-4 py-3 text-sm m-5"
+            style={{ background: "rgba(127,29,29,0.2)", border: "1px solid rgba(185,28,28,0.4)", color: "#fca5a5" }}>
+            {createError}
+          </div>
+        )}
         {loading ? (
           <div className="p-12 text-center text-slate-500">載入中...</div>
         ) : scenarios.length === 0 ? (
@@ -123,12 +131,14 @@ export default function DashboardPage() {
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   {s.status !== "published" && (
-                    <Link
-                      href={`/play/create-room?scenario=${s.id}&title=${encodeURIComponent(s.title)}&genre=${encodeURIComponent(s.genre)}`}
-                      className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1.5 rounded-lg transition-colors"
+                    <button
+                      type="button"
+                      onClick={() => createRoom(s.id)}
+                      disabled={creatingId !== null}
+                      className="text-xs bg-slate-700 hover:bg-slate-600 text-slate-300 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50"
                     >
-                      試玩
-                    </Link>
+                      {creatingId === s.id ? "建立中..." : "試玩"}
+                    </button>
                   )}
                   <Link
                     href={`/scenarios/${s.id}/edit`}

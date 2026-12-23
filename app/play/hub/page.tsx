@@ -5,6 +5,7 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import { ArrowRight, KeyRound } from "lucide-react";
 import { JoinRoomModal } from "@/components/JoinRoomModal";
+import { useCreateRoom } from "@/components/useCreateRoom";
 
 interface Scenario {
   id: string;
@@ -35,6 +36,7 @@ export default function HubPage() {
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [loadingScenarios, setLoadingScenarios] = useState(true);
   const [activeRooms, setActiveRooms] = useState<ActiveRoom[]>([]);
+  const { createRoom, creatingId, error: createError } = useCreateRoom();
 
   useEffect(() => {
     async function loadData() {
@@ -112,8 +114,12 @@ export default function HubPage() {
                       </span>
                     </div>
                     <p className="text-slate-400 text-sm">
-                      {r.scenarios?.title ?? "未知劇本"}
-                      <span className="text-slate-600 mx-1">·</span>
+                      {r.name !== r.scenarios?.title && (
+                        <>
+                          {r.scenarios?.title ?? "未知劇本"}
+                          <span className="text-slate-600 mx-1">·</span>
+                        </>
+                      )}
                       <span className="font-mono text-slate-500">{r.room_code}</span>
                     </p>
                   </div>
@@ -141,19 +147,33 @@ export default function HubPage() {
         </button>
       </div>
       <JoinRoomModal open={joinOpen} onClose={() => setJoinOpen(false)} />
+      {createError && (
+        <div role="alert" className="rounded-lg px-4 py-3 text-sm mb-4"
+          style={{ background: "rgba(127,29,29,0.2)", border: "1px solid rgba(185,28,28,0.4)", color: "#fca5a5" }}>
+          {createError}
+        </div>
+      )}
       {loadingScenarios ? (
         <div className="text-slate-500 text-sm">載入劇本中...</div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {scenarios.map((s) => (
-            <Link key={s.id} href={`/play/create-room?scenario=${s.id}&title=${encodeURIComponent(s.title)}&genre=${encodeURIComponent(s.genre)}`}>
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => createRoom(s.id)}
+              disabled={creatingId !== null}
+              className="block w-full text-left disabled:opacity-60"
+            >
               <div className="bg-slate-800/50 border border-slate-700 hover:border-zinc-400 rounded-xl p-5 cursor-pointer transition-colors h-full">
                 <span className="text-xs bg-zinc-800/70 text-white border border-zinc-700 px-2 py-0.5 rounded">{s.genre}</span>
                 <h3 className="text-white font-semibold mt-3 mb-2">{s.title}</h3>
                 <p className="text-slate-400 text-sm">{s.description}</p>
-                <div className="text-xs text-slate-500 mt-3">最多 {s.max_players} 人</div>
+                <div className="text-xs text-slate-500 mt-3">
+                  {creatingId === s.id ? "建立房間中..." : `最多 ${s.max_players} 人`}
+                </div>
               </div>
-            </Link>
+            </button>
           ))}
         </div>
       )}
