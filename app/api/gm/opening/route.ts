@@ -2,6 +2,7 @@ import { extractStructuredJson } from "@/lib/ai/structured-json";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   buildPartyRoster,
   buildLanguageInstruction,
@@ -237,6 +238,9 @@ function canGenerateOpening(room: {
   return room.status === "in_progress" && (room.current_round ?? 0) <= 1;
 }
 
+const SCENARIO_COLUMNS =
+  "title, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph";
+
 export async function POST(request: Request) {
   const supabase = createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -256,7 +260,7 @@ export async function POST(request: Request) {
 
   const { data: room } = await supabase
     .from("rooms")
-    .select("*, scenarios(title, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph)")
+    .select(`*, scenarios(${SCENARIO_COLUMNS})`)
     .eq("id", roomId)
     .single();
   if (!room) return NextResponse.json({ error: "Room not found" }, { status: 404 });
@@ -275,6 +279,8 @@ export async function POST(request: Request) {
   if (!rp) {
     return NextResponse.json({ error: "你不在此房間中。" }, { status: 403 });
   }
+  // A draft room's scenario is hidden from everyone but its creator by RLS.
+  if (!(room as any).scenarios) (room as any).scenarios = await loadDraftScenarioForRoom(room, SCENARIO_COLUMNS);
 
   // Guard 1: opening can only run on an active room at round 0 or 1.
   if (!canGenerateOpening(room)) {

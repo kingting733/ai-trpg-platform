@@ -37,12 +37,14 @@ function CreateRoomInner() {
 
     const { data: scenarioCheck } = await supabase
       .from("scenarios")
-      .select("id")
+      .select("id, status, creator_id")
       .eq("id", scenarioId)
-      .eq("status", "published")
-      .single();
+      .maybeSingle();
 
-    if (!scenarioCheck) {
+    // Published scenarios are open to everyone; an unpublished one only to its
+    // own creator, for playtesting. (Admins can READ every draft, so visibility
+    // alone is not permission.)
+    if (!scenarioCheck || (scenarioCheck.status !== "published" && scenarioCheck.creator_id !== user.id)) {
       setError("找不到劇本或劇本尚未發佈，請返回選擇其他劇本。");
       setLoading(false);
       return;

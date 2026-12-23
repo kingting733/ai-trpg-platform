@@ -32,6 +32,21 @@ async function computeEligible(
   if (!endingAllowsGrowth(room.ending_type)) return { error: "只有在成功結局（勝利）中，角色才能成長。失敗結局不開放成長檢定。", status: 403 as const };
   const scenarioId: string | null = room.scenario_id ?? null;
 
+  // Playtests grant nothing: creators can open rooms on their own unreviewed
+  // drafts, so rewarding those would let anyone write an instant-win story and
+  // farm growth. Service role because co-players cannot read a draft's status.
+  if (scenarioId) {
+    const { data: scenStatus, error: statusErr } = await createAdminClient()
+      .from("scenarios").select("status").eq("id", scenarioId).maybeSingle();
+    if (statusErr) {
+      console.error("[growth] scenario status lookup failed:", statusErr);
+      return { error: "讀取劇本資料失敗，請稍後再試。", status: 500 as const };
+    }
+    if (scenStatus?.status === "draft" || scenStatus?.status === "pending") {
+      return { error: "這是未發佈劇本的試玩，角色不會成長。", status: 403 as const };
+    }
+  }
+
   // The user's in-room character → its source card.
   const { data: character } = await supabase
     .from("characters")

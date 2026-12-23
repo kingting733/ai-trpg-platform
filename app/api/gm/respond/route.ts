@@ -4,6 +4,7 @@ import { ensureHorrorFx, horrorFxTag } from "@/lib/ai/text-fx";
 import { buildSceneReactionDirective } from "@/lib/ai/scene-reaction";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
   resolveAttack, dodgeValueOf, NPC_DEFAULT_DODGE, AttackResult,
@@ -137,6 +138,9 @@ function pickNextTurn(sortedChars: any[], fromIdx: number, curRound: number, fal
   return { nextActor, nextPlayerId: nextActor?.user_id ?? fallbackUserId, nextRound };
 }
 
+const SCENARIO_COLUMNS =
+  "title, background, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph, endings";
+
 export async function POST(request: Request) {
   let release: (() => Promise<void>) | undefined;
   try {
@@ -172,7 +176,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // Verify caller is a room participant and it's actually their turn
   const { data: room } = await supabase
     .from("rooms")
-    .select("*, scenarios(title, background, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph, endings)")
+    .select(`*, scenarios(${SCENARIO_COLUMNS})`)
     .eq("id", roomId)
     .single();
   if (!room) return NextResponse.json({ error: "找不到房間。" }, { status: 404 });
@@ -185,6 +189,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   if (body.expectedRound !== undefined && body.expectedRound !== room.current_round) {
     return refuse("回合已更新，請重新選擇行動。", 409);
   }
+  // A draft room's scenario is hidden from everyone but its creator by RLS.
+  if (!(room as any).scenarios) (room as any).scenarios = await loadDraftScenarioForRoom(room, SCENARIO_COLUMNS);
 
   // Fetch the real party from the database — characters + their player usernames
   const { data: characters } = await supabase
