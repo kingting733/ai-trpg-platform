@@ -1,5 +1,5 @@
-// Runtime AI settings — currently the per-call-site "thinking" (reasoning)
-// switch, editable by an admin from /admin without a redeploy.
+// Runtime AI settings — the per-call-site "thinking" (reasoning) switch and
+// which AI runs the game, editable by an admin from /admin without a redeploy.
 //
 // WHY A TABLE, NOT ENV VARS: env vars are deploy-time on Vercel, so flipping
 // reasoning on for one call site to compare quality would mean a redeploy per
@@ -54,13 +54,48 @@ export function coerceThinkingConfig(raw: any): AiThinkingConfig {
   return out;
 }
 
+/** Which AI answers in-game calls. "default" = the AI_* env vars (DeepSeek). */
+export type AiModelChoice = "default" | "luna";
+
+/** Production and the test site share one database, so each keeps its own choice. */
+export type AiSiteEnv = "production" | "test";
+
+export function currentSiteEnv(): AiSiteEnv {
+  return process.env.VERCEL_ENV === "production" ? "production" : "test";
+}
+
+/** Key inside the ai_settings.thinking JSON, so this needed no new column.
+ *  Not a call-site id, and coerceThinkingConfig ignores it. */
+const MODEL_KEY = "_model";
+
+/** This site's choice. Anything unknown means the default AI. */
+export function coerceModelChoice(raw: any, env: AiSiteEnv = currentSiteEnv()): AiModelChoice {
+  return raw?.[MODEL_KEY]?.[env] === "luna" ? "luna" : "default";
+}
+
+/** The JSON to store after changing one part, keeping everything else —
+ *  above all the other site's choice. */
+export function mergeAiSettings(
+  stored: any,
+  change: { thinking?: AiThinkingConfig; model?: AiModelChoice },
+  env: AiSiteEnv = currentSiteEnv(),
+): Record<string, unknown> {
+  const base = stored && typeof stored === "object" ? stored : {};
+  return {
+    ...base,
+    ...(change.thinking ?? {}),
+    ...(change.model ? { [MODEL_KEY]: { ...(base[MODEL_KEY] ?? {}), [env]: change.model } } : {}),
+  };
+}
+
 // Cached so a per-turn AI call never pays for an extra round-trip. Serverless
 // instances each hold their own copy, so an admin change propagates within
 // roughly one TTL — surfaced in the admin UI so the delay isn't a mystery.
 export const THINKING_CACHE_TTL_MS = 20_000;
 
-export interface ThinkingStatus {
+export interface AiStatus {
   config: AiThinkingConfig;
+  model: AiModelChoice;
   /** False when the ai_settings table is unreachable — almost always because
    *  add_ai_settings.sql has not been run yet. Reads still work (defaults);
    *  SAVES cannot, so the admin UI must warn up front rather than only
@@ -69,7 +104,7 @@ export interface ThinkingStatus {
   reason?: string;
 }
 
-let cached: { status: ThinkingStatus; at: number } | null = null;
+let cached: { status: AiStatus; at: number } | null = null;
 
 /** Drop the in-process cache (used by the admin save route). */
 export function invalidateThinkingCache(): void {
@@ -86,10 +121,10 @@ export function isMissingTableError(e: { code?: string; message?: string } | nul
 }
 
 /** Config + whether the table is actually reachable. Never throws. */
-export async function getThinkingStatus(): Promise<ThinkingStatus> {
+export async function getAiStatus(): Promise<AiStatus> {
   const now = Date.now();
   if (cached && now - cached.at < THINKING_CACHE_TTL_MS) return cached.status;
-  let status: ThinkingStatus;
+  let status: AiStatus;
   try {
     const { data, error } = await createAdminClient()
       .from("ai_settings")
@@ -98,10 +133,10 @@ export async function getThinkingStatus(): Promise<ThinkingStatus> {
       .maybeSingle();
     // A missing table / row is expected before the migration is applied.
     status = error
-      ? { config: DEFAULT_THINKING, available: false, reason: error.message }
-      : { config: coerceThinkingConfig(data?.thinking), available: true };
+      ? { config: DEFAULT_THINKING, model: "default", available: false, reason: error.message }
+      : { config: coerceThinkingConfig(data?.thinking), model: coerceModelChoice(data?.thinking), available: true };
   } catch (e: any) {
-    status = { config: DEFAULT_THINKING, available: false, reason: e?.message ?? "unavailable" };
+    status = { config: DEFAULT_THINKING, model: "default", available: false, reason: e?.message ?? "unavailable" };
   }
   cached = { status, at: now };
   return status;
@@ -109,7 +144,7 @@ export async function getThinkingStatus(): Promise<ThinkingStatus> {
 
 /** Current config. Never throws — falls back to DEFAULT_THINKING. */
 export async function getThinkingConfig(): Promise<AiThinkingConfig> {
-  return (await getThinkingStatus()).config;
+  return (await getAiStatus()).config;
 }
 
 /**

@@ -1,7 +1,7 @@
 "use client";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 export default function AccountPage() {
   const router = useRouter();
@@ -17,7 +17,7 @@ export default function AccountPage() {
   useEffect(() => {
     async function load() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) { router.push("/login"); return; }
 
       setEmail(user.email ?? "");

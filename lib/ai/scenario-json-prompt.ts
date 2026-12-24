@@ -15,7 +15,7 @@ import { IMPORT_GENRES, IMPORT_DIFFICULTIES } from "@/lib/ai/import-scenario";
 
 /** Bump when the prompt's contract changes materially. Shown to creators so a
  *  stale copy in someone's chat history is identifiable. */
-export const PROMPT_VERSION = "1.1";
+export const PROMPT_VERSION = "1.3";
 
 /** The six unlock terms evalTerm() actually supports (lib/game/locations.ts).
  *  An LLM inventing a seventh is the single most common import failure. */
@@ -57,8 +57,8 @@ const EXAMPLE = `{
     }
   ],
   "objectives": [
-    { "id": "obj_1", "text": "查出 1404 室前住戶的下落", "required": true },
-    { "id": "obj_2", "text": "找到能證明儀式存在的物證", "required": true }
+    { "id": "obj_1", "text": "在 1404 神位前唸出前住戶的名字", "required": true, "judge": "gate", "at": "shrine", "when": [["item:e1"]] },
+    { "id": "obj_2", "text": "取得「發黃剪報」", "required": true, "judge": "auto", "when": [["item:e1"]] }
   ],
   "endings": [
     {
@@ -273,14 +273,14 @@ ${terms}
 建議規模：地點 5–12、NPC 2–6、證物 4–10、目標 2–5、結局 2–4。故事太長就挑主線。
 
 【設計要點】
-- 起點只有一個：nodes 的第一個地點就是開場地點，initial 用 unlocked；其他地點不要一開始就 unlocked（自由移動時等於多個起點），用 discovered 加 unlock 條件或 hidden 加 discovers 帶到。需要條件才能進的用 discovered（並寫 locked_narration 解釋為什麼進不去）；
+- 起點只有一個：nodes 的第一個地點就是開場地點，initial 用 unlocked；其他地點不要一開始就 unlocked（自由移動時等於多個起點），用 discovered 加 unlock 條件。需要條件才能進的用 discovered（並寫 locked_narration 解釋為什麼進不去）；
   真正的祕密處用 hidden。**不是 unlocked 的地點一定要有 unlock 條件**，否則玩家永遠進不去；discovers 只會讓地點以「進不去」的樣子出現在地圖上，不會開門。
 - 每個結局都要真的走得到：需要的證物不能鎖在要靠它才能打開的地方；失敗期限（round:N）要比最快的贏法寬鬆至少三分之一，而且 priority 要低於勝利結局。
 - 起點如果有敵對 NPC，他出現之前一定要有至少一個地點已經能去。
 - 結局條件裡的 visit:<地點> 代表「全隊（還活著的人）都到了」；一個人先到不會結束遊戲。
 - 證物的 reveal_text 只寫玩家拿到那一刻看到、讀到的東西（外觀、狀態、上面的字）；不寫它代表什麼、不說真相、不寫 NPC 的反應。地點的 desc 同理。
-- 證物的 how 是「玩家要做什麼才拿得到」。寫「搜查…」「翻查…」類的，玩家搜索成功就能拿到；
-  寫特定動作（例如「撬開保險箱」）就必須做那個動作。這句話會被系統拿來比對玩家的行動文字。
+- 證物的 how 是「玩家要做什麼才拿得到」。玩家照著做、或點名那件東西就能拿到；
+  寫特定動作（例如「撬開保險箱」）就必須做那個動作。只有寫「搜查現場」這種籠統的，隨便搜一搜才會找到。這句話會被系統拿來比對玩家的行動文字。
 - 證物的 when（選填）是「什麼時候才拿得到」，寫法和 unlock 一樣；不寫就是一開始就拿得到。東西在還沒打開的玻璃後面、或 NPC 要先答應才肯給，就一定要寫（例如 [["objective:obj_break_glass"]]），不然玩家打「拿職員卡」就直接拿走了。
 - 玩家手上沒有槍就不能開槍。故事需要槍，就放一件名稱裡有「槍」的證物。
 - NPC 觸發事件（npc_encounters）在 when 成立的**那一回合**就觸發，預設「無論隊伍在哪裡」都會出現——這只適合電話、託夢、鬼魂這類真的能隨時找上門的情況。
@@ -292,6 +292,12 @@ ${terms}
 - 每個目標必須是「一件 GM 會在敘事裡明寫出來的事件」，不是決定、理解或抽象結果
   （✗「談成合作」「決定保留酒廠」；✓「達米恩交出酒廠鑰匙」）。一條只放一件事；有「或」就把分支放進括號。
   多步驟目標（「四個角落各放一撮米」）可以，系統會記錄進度，但每一步都要是具體事件；能拆就拆。
+- 目標可以加 judge 決定誰來判定（不加 = 由 AI 讀敘事判斷）：
+  "auto" = when 的條件達成就自動完成，適合「取得某件證物」「到達某個地點」；
+  "gate" = 條件符合後才讓 AI 判斷，適合「在某個地點做某件事」。
+  "keep" = 必須維持到最後，故事結束時才檢查 when，適合「讓某個 NPC 活著」（when 寫 [["npc_alive:NPC名字"]]）。
+  "keep" 的目標只能用在結局的 condition，不能用在地點解鎖或事件；而且一定要另外有一個要去完成的必要目標或勝利結局。
+  "auto" 和 "gate" 可以加 at（地點或區域 id，表示行動的角色必須在那裡），when 語法和結局相同。沒把握就不要加。
 - 每個結局都要有 description：給 AI 寫結局畫面的指示，寫「之後發生了什麼、每個角色的下場」。
 - travel_mode 用 edges 時，記得用 edges 把地點連起來，否則玩家走不到。
   同一個 container 內且 all_children_connected 為 true 的地點會自動互通，不用再拉線。

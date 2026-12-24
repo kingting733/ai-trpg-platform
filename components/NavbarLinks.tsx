@@ -26,7 +26,7 @@ export function NavbarLinks({ isAdmin, isLoggedIn }: Props) {
   };
 
   return (
-    <div className="flex items-center gap-4 sm:gap-7 text-sm">
+    <div className={`flex items-center ${isAdmin ? "gap-2" : "gap-4"} sm:gap-7 text-sm`}>
       {link("/", "劇本")}
       {isLoggedIn && link("/characters", "調查員")}
       {isLoggedIn && link("/interlude", "幕間")}

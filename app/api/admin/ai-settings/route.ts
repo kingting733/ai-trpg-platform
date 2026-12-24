@@ -2,11 +2,14 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
+  coerceModelChoice,
   coerceThinkingConfig,
   invalidateThinkingCache,
   isMissingTableError,
-  getThinkingStatus,
+  getAiStatus,
+  mergeAiSettings,
 } from "@/lib/ai/settings";
+import { testLuna } from "@/lib/ai/provider";
 
 export const runtime = "nodejs";
 
@@ -21,19 +24,20 @@ async function requireAdmin() {
   return { supabase };
 }
 
-// Read the current per-call-site thinking config.
+// Read the current thinking config and which AI this site uses.
 export async function GET() {
   const { error } = await requireAdmin();
   if (error) return error;
 
   // Service-role: ai_settings has no client policies (server-only table).
-  // getThinkingStatus() also reports whether the table exists at all, so the
+  // getAiStatus() also reports whether the table exists at all, so the
   // UI can warn about a missing migration instead of silently showing all-off.
-  const { config, available, reason } = await getThinkingStatus();
-  return NextResponse.json({ thinking: config, missing: !available, reason });
+  const { config, model, available, reason } = await getAiStatus();
+  return NextResponse.json({ thinking: config, model, missing: !available, reason });
 }
 
-// Save the config (full replace, coerced server-side).
+// Save the thinking config, or this site's AI choice ({ model }). Only the part
+// that was sent changes: both sites share this row.
 export async function PATCH(request: Request) {
   const { error } = await requireAdmin();
   if (error) return error;
@@ -45,10 +49,29 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ error: "Invalid JSON." }, { status: 400 });
   }
 
-  const thinking = coerceThinkingConfig(body?.thinking ?? body);
-  const { error: upErr } = await createAdminClient()
-    .from("ai_settings")
-    .upsert({ id: 1, thinking, updated_at: new Date().toISOString() });
+  const model = body?.model;
+  if (model !== undefined && model !== "default" && model !== "luna") {
+    return NextResponse.json({ error: "沒有這個 AI 選項。" }, { status: 400 });
+  }
+
+  const admin = createAdminClient();
+  const { data: row, error: readErr } = await admin
+    .from("ai_settings").select("thinking").eq("id", 1).maybeSingle();
+
+  // A key that does not work would replace every turn's story with an error
+  // notice, so Luna has to answer once before it can be chosen.
+  if (model === "luna" && !readErr) {
+    const problem = await testLuna();
+    if (problem) return NextResponse.json({ error: problem }, { status: 422 });
+  }
+
+  const next = mergeAiSettings(
+    row?.thinking,
+    model !== undefined ? { model } : { thinking: coerceThinkingConfig(body?.thinking ?? body) }
+  );
+  const { error: upErr } = readErr
+    ? { error: readErr }
+    : await admin.from("ai_settings").upsert({ id: 1, thinking: next, updated_at: new Date().toISOString() });
   if (upErr) {
     // "Could not find the table 'public.ai_settings' in the schema cache" is
     // not an outage — it means the migration has not been run. Say that,
@@ -71,5 +94,5 @@ export async function PATCH(request: Request) {
   // Clears THIS instance's cache only — other warm serverless instances keep
   // their copy until the TTL lapses, which is why the UI advertises a delay.
   invalidateThinkingCache();
-  return NextResponse.json({ thinking });
+  return NextResponse.json({ thinking: coerceThinkingConfig(next), model: coerceModelChoice(next) });
 }

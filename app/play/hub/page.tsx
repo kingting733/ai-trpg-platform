@@ -2,7 +2,7 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { ArrowRight, KeyRound } from "lucide-react";
 import { JoinRoomModal } from "@/components/JoinRoomModal";
 import { useCreateRoom } from "@/components/useCreateRoom";
@@ -41,34 +41,26 @@ export default function HubPage() {
   useEffect(() => {
     async function loadData() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
 
       // Middleware handles redirect, but belt-and-suspenders:
       if (!user) { router.push("/login?next=/play/hub"); return; }
 
-      // Get username from public.users (no localStorage dependency)
-      const { data: profile } = await supabase
-        .from("users")
-        .select("username")
-        .eq("id", user.id)
-        .maybeSingle();
+      const [{ data: profile }, { data: scenarioData }, { data: rpData }] = await Promise.all([
+        // Username comes from public.users (no localStorage dependency)
+        supabase.from("users").select("username").eq("id", user.id).maybeSingle(),
+        supabase.from("scenarios")
+          .select("id, title, genre, description, max_players")
+          .eq("status", "published")
+          .order("created_at", { ascending: false }),
+        supabase.from("room_players").select("room_id").eq("user_id", user.id),
+      ]);
       setUsername(profile?.username ?? user.email?.split("@")[0] ?? "Adventurer");
 
-      // Load published scenarios
-      const { data: scenarioData } = await supabase
-        .from("scenarios")
-        .select("id, title, genre, description, max_players")
-        .eq("status", "published")
-        .order("created_at", { ascending: false });
       setScenarios(scenarioData && scenarioData.length > 0 ? scenarioData : FALLBACK_SCENARIOS);
       setLoadingScenarios(false);
 
-      // Load active rooms the user is in
-      const { data: rpData } = await supabase
-        .from("room_players")
-        .select("room_id")
-        .eq("user_id", user.id);
-
+      // Active rooms the user is in
       const roomIds = (rpData ?? []).map((r: { room_id: string }) => r.room_id);
       if (roomIds.length > 0) {
         const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();

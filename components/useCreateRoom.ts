@@ -1,7 +1,7 @@
 "use client";
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 function generateRoomCode() {
   return Math.random().toString(36).substring(2, 7).toUpperCase();
@@ -20,7 +20,7 @@ export function useCreateRoom() {
 
   async function run(scenarioId: string): Promise<string | null> {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) {
       router.push(`/login?next=${encodeURIComponent(`/scenarios/${scenarioId}`)}`);
       return null;

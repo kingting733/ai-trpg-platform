@@ -1,19 +1,22 @@
+import { extractStructuredJson } from "./structured-json";
 // Server-side only. Generates the personalised closing screen for a named
 // ScenarioEnding. This is called ONCE when the ending condition fires — the
 // creator's description directive is expanded using the actual story history.
 
 import type { ScenarioEnding } from "@/lib/game/endings";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 import { narrativeStyleBlock } from "@/lib/ai/style";
 import type { LedgerEntry } from "@/lib/ai/gm";
 
 // ── AI call (same pattern as objectives.ts) ───────────────────────────────────
 
 async function callAI(system: string, user: string, maxTokens: number): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
-  const apiKey = process.env.AI_API_KEY;
-  if (!apiKey) return "";
+  const ai = await resolveAI("ending_narration");
+  const { provider, model, apiKey, baseUrl } = ai;
+  if (!apiKey) {
+    console.warn("[ending-narration] missing AI_API_KEY");
+    return "";
+  }
 
   try {
     if (provider === "anthropic") {
@@ -31,42 +34,31 @@ async function callAI(system: string, user: string, maxTokens: number): Promise<
           max_tokens: maxTokens,
         }),
       });
-      if (!res.ok) return "";
+      if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
       const data = await res.json();
-      return data.content?.[0]?.text?.trim() ?? "";
+      const content = data.content?.[0]?.text?.trim();
+      if (!content) throw new Error("Empty provider content");
+      return content;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        max_tokens: maxTokens,
-        temperature: 0.7,
         // Reasoning off by default; admin-toggleable at /admin.
-        ...(await thinkingFragment("ending_narration", provider)),
+        ...(await chatParams(ai, "ending_narration", maxTokens, 0.7)),
       }),
     });
-    if (!res.ok) return "";
+    if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
     const data = await res.json();
-    return data.choices?.[0]?.message?.content?.trim() ?? "";
-  } catch {
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) throw new Error("Empty provider content");
+    return content;
+  } catch (err) {
+    console.warn("[ending-narration] using fallback", err);
     return "";
   }
-}
-
-function extractJSON(raw: string): string {
-  let s = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-  if (!s.startsWith("{")) {
-    const start = s.indexOf("{");
-    const end = s.lastIndexOf("}");
-    if (start !== -1 && end > start) s = s.slice(start, end + 1);
-  }
-  return s;
 }
 
 function langLabel(language: string | null): string | null {
@@ -150,7 +142,8 @@ Write the closing epilogue.`;
   const raw = await callAI(system, user, 900);
   if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(extractJSON(raw));
+    const parsed = extractStructuredJson(raw, "object", v =>
+      [v.title, v.summary].some(x => typeof x === "string" && x.trim()));
     return {
       title:
         typeof parsed?.title === "string" && parsed.title.trim()
@@ -161,7 +154,8 @@ Write the closing epilogue.`;
           ? parsed.summary.trim().slice(0, 4000)
           : fallback.summary,
     };
-  } catch {
+  } catch (err) {
+    console.warn("[ending-narration] using fallback", err);
     return fallback;
   }
 }

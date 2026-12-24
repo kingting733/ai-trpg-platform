@@ -1,27 +1,15 @@
 # 幕間任務 scene assets
 
+Used by `app/interlude/page.tsx`, styled by `.il-*` in `app/globals.css`.
+
 | File | What | Notes |
 |---|---|---|
-| `bg-street.png` | scrolling background | horizontally SEAMLESS (right edge must continue into left edge); ~360px tall, wide (≥4:1) |
-| `char-walk-frames.png` | walk cycle, 8 frames | generated — do not hand-edit |
-| `char-idle.png` | idle pose | generated — cut from the same sheet |
+| `bg-<mission key>.webp` | one background per mission | tiled with its own mirror image, so the two edges do NOT need to match; the floor line must sit 87% down |
+| `investigator-walk.webp` | the walker, nine equal frames in one row (3006x440) | 0-7 are two steps, 8 is standing; side view facing RIGHT |
 
-## Regenerating the character
+If the frame count changes, update `background-size` and `steps()` on `.il-body`.
+The scroll time (`--loop`) and the walk cycle are matched so the feet do not
+slide: change one and the other has to change with it.
 
-The two character files are BUILT from `art-source/char-walk-sheet.png` by:
-
-```
-npm i --no-save sharp
-node scripts/split-walk-sheet.js art-source/char-walk-sheet.png
-```
-
-Drop a new 8-frame sheet at that path and re-run. The script cuts the frames,
-keys out the background, aligns every pose on the head and the feet, removes
-debris left by overlapping frames, and writes both files at exactly 2x the
-display size.
-
-New sheet requirements: 8 frames left-to-right, side view facing RIGHT, a
-readable gap between poses, and all feet on one baseline.
-
-If you change the frame count or cell size, update `steps(8)` in
-`app/globals.css` and `CHAR_CELL_W/H` in `app/interlude/page.tsx`.
+The previous pixel-art street and character are in git history; its source sheet
+is still at `art-source/char-walk-sheet.png` (`scripts/split-walk-sheet.js`).

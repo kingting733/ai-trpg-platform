@@ -315,6 +315,7 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     ((graph as any)?.npc_placements ?? []).forEach((p: any) => scan(p.when, "NPC位置"));
     ((graph as any)?.npc_encounters ?? []).forEach((e: any) => scan(e.when, "觸發"));
     (normalized as any).npcs?.forEach((p: any) => (p.knowledge ?? []).forEach((k: any) => scan(k.when, "情報")));
+    objs.forEach((o: any) => scan(o.when, "目標"));
     const evNames = nodesArr.flatMap((n: any) => (n.evidence ?? []).map((e: any) => String(e.name ?? ""))).filter(Boolean);
     const nodeNames = nodesArr.map((n: any) => String(n.name ?? "")).filter(Boolean);
     objs.forEach((o: any, i: number) => {
@@ -322,10 +323,12 @@ export function validateScenarioJson(raw: unknown): MachineReport {
       if (!refs.has(o.id) && !o.required) {
         warnings.push(`${where} 沒有被任何結局、解鎖、NPC 位置、觸發事件或情報引用——裁判每回合都會判它，但完成與否不影響任何事。讓某個結局或門檻引用它，或刪掉。`);
       }
-      if (/(取得|拿到|找到|獲得|得到|搜出)/.test(t) && evNames.some((n) => n && t.includes(n))) {
+      // "auto" already means the server decides, not the judge.
+      const judged = o.judge !== "auto";
+      if (judged && /(取得|拿到|找到|獲得|得到|搜出)/.test(t) && evNames.some((n) => n && t.includes(n))) {
         warnings.push(`${where} 是「拿到某件證物」——系統本來就知道，不必交給裁判。改在結局或解鎖條件用 item:<證物id>（指南規則 5）。`);
       }
-      if (/(抵達|到達|進入|前往|來到)/.test(t) && nodeNames.some((n) => n && t.includes(n)) && !/(交|說|答應|下令|交出|攤)/.test(t)) {
+      if (judged && /(抵達|到達|進入|前往|來到)/.test(t) && nodeNames.some((n) => n && t.includes(n)) && !/(交|說|答應|下令|交出|攤)/.test(t)) {
         warnings.push(`${where} 是「到過某個地點」——改用 visit:<地點id>（指南規則 5）。`);
       }
       if (/(那個|某個|某人|那位|這位)/.test(t)) {

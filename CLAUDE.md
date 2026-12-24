@@ -25,6 +25,7 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 | Per-turn game engine (BIG, ~1400 lines — search, don't read whole) | `app/api/gm/respond/route.ts` |
 | GM prompt + JSON contract | `lib/ai/gm.ts` |
 | Shared prose voice (all AI narration) | `lib/ai/style.ts` |
+| Which AI answers in-game calls (DeepSeek / GPT-6 Luna) + per-model request fields | `lib/ai/provider.ts`, choice stored via `lib/ai/settings.ts` |
 | Dice/combat/fuzzy NPC targeting | `lib/game/resolution.ts` |
 | Locations, travel, evidence | `lib/game/locations.ts` |
 | Objectives (defs + AI judge) | `lib/game/objectives-def.ts`, `lib/ai/objectives.ts` |
@@ -34,7 +35,7 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 | NPC identity / combat stance | `lib/game/npc.ts`, `lib/game/npc-combat.ts` |
 | Inventory (soft, party-wide) | `lib/game/inventory.ts` |
 | 幕間任務 interlude missions (24h idle, points, capped growth) | `lib/game/interlude.ts`, `app/api/interlude/*`, `components/InterludePanel.tsx` |
-| Player room UI (GmText effects, panels) | `app/rooms/[id]/page.tsx` |
+| Player room UI: logic / look (story, dice, party, pop-ups) | `app/rooms/[id]/page.tsx` / `components/RoomUI.tsx`, dice animation `components/DiceStage.tsx` (+ `dice3d.ts`), `.rm-*`/`.dc-*` in `app/globals.css` |
 | Scenario editors | `app/scenarios/new/page.tsx`, `app/scenarios/[id]/edit/page.tsx`, `components/*Editor*.tsx` |
 | DB migrations (run manually!) | `supabase/migrations/` |
 

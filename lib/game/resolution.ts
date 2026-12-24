@@ -321,14 +321,6 @@ const STR_ATTACK_KEYWORDS = [
  * Returns null when the wording isn't an attack at all. Most specific wins:
  * ranged (firearms) → fighting (trained melee) → str (raw brute force).
  */
-export function detectAttackType(text: string): AttackType | null {
-  const t = text.toLowerCase();
-  if (RANGED_ATTACK_KEYWORDS.some((k) => t.includes(k))) return "ranged";
-  if (FIGHTING_ATTACK_KEYWORDS.some((k) => t.includes(k))) return "fighting";
-  if (STR_ATTACK_KEYWORDS.some((k) => t.includes(k))) return "str";
-  return null;
-}
-
 /** Words that say, beyond doubt, that a trigger is being pulled. Bare 轟 is left
  *  out (「把他轟出去」 = throw him out). */
 const OPENS_FIRE_RE = /射擊|開槍|開火|射殺|扣下扳機|一槍|shoot|shot at|gun down|fire at|open fire/i;
@@ -341,20 +333,8 @@ export function opensFire(text: string): boolean {
     .some((clause) => OPENS_FIRE_RE.test(clause) && !NOT_FIRING_RE.test(clause));
 }
 
-/**
- * Attack detection for scenes with named combatants. A combatant NAME that
- * contains an attack keyword (殺人犯, 刺青師傅) must not turn every mention of
- * that person into an attack — so all known names are stripped from the text
- * BEFORE the keyword scan. Target resolution still runs on the ORIGINAL text
- * (the name is how the target is found); only detection ignores it.
- */
 export function detectAttackTypeForTargets(text: string, combatantNames: string[]): AttackType | null {
-  let t = text;
-  // Longest first, so 「殺人犯阿強」-style overlapping names strip cleanly.
-  for (const name of [...combatantNames].filter(Boolean).sort((a, b) => b.length - a.length)) {
-    t = t.split(name).join("");
-  }
-  return detectAttackType(t);
+  return parseAttackIntent(text, combatantNames)?.type ?? null;
 }
 
 // ── Strikes aimed straight at a named person ──────────────────────────────────
@@ -389,7 +369,6 @@ const STRIKE_FALSE_COMPOUNDS = [
 const STRIKE_FALSE_PREFIXES = ["諷刺"];
 /** What may sit between the verb and the name: 打了B / 刺向B / 踢倒B / 砍傷B. */
 const STRIKE_LINKERS = ["了", "向", "往", "倒", "傷", "死"];
-const BLOW_LEADS = ["給", "賞", "朝", "對", "往", "向"];
 const BLOWS: Array<[string, AttackType]> = [
   ["一巴掌", "fighting"], ["一拳", "fighting"], ["一腳", "fighting"], ["一掌", "fighting"],
   ["一刀", "fighting"], ["一棍", "fighting"], ["一棒", "fighting"], ["一槍", "ranged"],
@@ -397,7 +376,7 @@ const BLOWS: Array<[string, AttackType]> = [
 /** Most characters allowed between the name and a measure-word blow
  *  (「朝B的臉上狠狠一拳」). Speech in that gap is a threat, not a blow. */
 const BLOW_MAX_GAP = 6;
-const BLOW_GAP_SPEECH = ["說", "講", "喊", "吼", "道", "問", "罵", "威脅", "警告", "嚇"];
+const BLOW_GAP = /^(?:的?(?:臉上?|頭上|胸口|背上|肚子)|狠狠|用力|開了?|補了?|打了?|來了?|揮出|直接|重重|猛地|\s)*$/;
 /** Anywhere earlier in the clause, these make the blow not the actor's real,
  *  present act. */
 const STRIKE_BLOCKERS = [
@@ -407,75 +386,206 @@ const STRIKE_BLOCKERS = [
 /** Idioms that contain 不 yet push the blow forward (「忍不住打了B」). */
 const STRIKE_INTENSIFIERS = /忍不住|不禁|不由得|不管|不顧|毫不|不假思索|二話不說/g;
 const CLAUSE_BREAK = /[，,。.！!？?；;：:\n]/;
-const QUOTED = /「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"/g;
+// Preserve offsets (including surrogate pairs) when masking quoted speech or names.
+const QUOTED = /「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|"(?:\\.|[^"\\])*(?:"|$)/g;
+const mask = (text: string) => "~".repeat(text.length);
+const ATTACK_GROUPS: [AttackType, string[]][] = [
+  ["ranged", ["開槍射擊", "補一槍", ...RANGED_ATTACK_KEYWORDS]],
+  ["fighting", FIGHTING_ATTACK_KEYWORDS],
+  ["str", STR_ATTACK_KEYWORDS],
+];
 
-/**
- * A strike aimed straight at a named combatant (see the block above).
- * Returns the attack type and the exact name struck, or null. `names` are the
- * combatants the engine knows (roster NPCs, tracked NPCs, player characters);
- * the actor's own name is never a target. Names under 2 characters are ignored
- * — 「打王牌」 must not hit an NPC called 王.
- */
-export function detectNamedStrike(
-  rawText: string,
-  names: string[],
-  actorName?: string | null,
-): { type: AttackType; target: string } | null {
-  const targets = Array.from(new Set(names.filter((n) => n && n.length >= 2 && n !== actorName)))
+export interface AttackIntent {
+  type: AttackType;
+  clause: string;
+  /** Half-open UTF-16 offsets into the original action. Empty for a bare picker target. */
+  verbSpan: [number, number];
+  object: string;
+  explicitAim: boolean;
+  multipleObjects?: boolean;
+}
+
+function targetPrefix(prefix: string): string {
+  return prefix.match(/(?:朝|對|往|向|瞄準|把|將)(?:著)?\s*(.+?)\s*$/)?.[1]?.trim() ?? "";
+}
+
+function blocksAction(before: string, after: string, question: boolean): boolean {
+  const pre = before.replace(STRIKE_INTENSIFIERS, "");
+  return question || STRIKE_BLOCKERS.some(b => pre.includes(b))
+    || /問|誰|是否|被|禁止|練習|練槍|保養|研究|檢查|觀察|演練|回想|聽說|他說|她說|假如|打算|計劃|(?:^|\s)(?:if|don't|do not|never|stop|ask|tell|who|did|should|can|could|would)\b/i.test(pre)
+    || /(?:嗎|麼|？|\?)\s*$/.test(after);
+}
+
+function knownAt(text: string, names: string[]): string | undefined {
+  return names.find(name => text.toLowerCase().startsWith(name.toLowerCase()));
+}
+
+const THIRD_PARTY_SUBJECT_RE =
+  /(?:(?:#|他|她|牠|它|祂)們?|有人|別人|他人|兩人|雙方)(?:又|再|也|就|還|都|卻|想|要|去|來|在|正|突然|忽然|開始|繼續|停止|準備|試圖|企圖|\s)*$/;
+
+const VP_PIVOT_RE =
+  /(?:之後|以後|然後|接著|隨即|反手|順勢|趁機|趁勢|並且|[^背身腦門屋前最]後(?![面方頭側排邊背來的])|[^當同平有一暫頓即隨按準]時|並(?![排列肩非不未沒])|就|便)/g;
+
+const LOCAL_NON_ATTACK_PRE_RE =
+  /(?:聽到|聽見|聽出|看見|看到|看清|目睹|目擊|望見|瞧見|察覺|注意到|感覺到|感受到|傳來|傳出|響起|循著|順著|沿著|閃過|免受|免於|閃避|躲避|閃躲|躲(?!在)|閃開|避開|避過|躲過|防禦|防備|防衛|防範|抵擋|格擋|招架|擋(?!在)|架住|化解|迎接|承受|挨了?|遭受|遭到|受到|停止|停下|中止|放棄|結束|平息|加入|捲入|陷入|害怕|擔心|畏懼|查看|察看|調查|搜查|搜索|翻看|翻查|查閱|翻閱|檢視|搜尋|尋找|追查|打聽|詢問|分析|判斷|確認|懷疑|以為|猜測|猜想|得知|知道|明白|記得|想起)/;
+
+const ADJACENT_NON_ATTACK_RE = new RegExp(LOCAL_NON_ATTACK_PRE_RE.source + "[了過著住掉開到下]?(?:[^，。]{0,8}的)?\\s*$");
+
+const NOMINAL_FOLLOWER_RE =
+  /^(?:停了|聲|痕跡|跡象|現場|場面|紀錄|記錄|動靜|動作|姿勢|架勢|意圖|企圖|方式|手法|力道|過程|經過|原因|理由|事件|情況|狀態|時機|破綻|空檔|節奏|距離|範圍|方向)/;
+
+const POSTPOSITION_FOLLOWER_RE =
+  /^(?:以後|以前|期間|[後前時中裡裏內](?![方排面頭側背腦邊間央部]))/;
+
+const RELATIVE_HEAD_RE =
+  /^(?:向|往|了|倒|傷|死)?\s*(?:#+|死者|受害者|那個人|人|誰)的(?:兇手|真兇|犯人|嫌犯|歹徒|兇器|武器|原因|動機|經過|過程|真相|紀錄|記錄|痕跡|證據|現場|案件|事情|消息|線索|聲音|畫面|影子)/;
+
+const EN_NOUN_PRE_RE =
+  /(?:^|\s)(?:a|an|the|my|his|her|their|this|that|no|of|from|under|after|before|during|about|against|dodge|evade|block|parry|stop|hear|heard|see|saw|take|took|pick(?:ed)?\s+up|grab(?:bed)?|hold(?:ing)?|drop(?:ped)?|find|found)\s+$/i;
+
+const CJK_WEAPON_HANDLE_PRE_RE =
+  /(?:拿起|撿起|放下|收起|拔出|握住|握著|拿著|找到|發現)\s*$/;
+
+const RECIPROCAL_BRAWL_WORDS = new Set(["打鬥", "扭打", "打架", "肉搏", "brawl", "wrestle", "melee"]);
+
+function localClausePrefix(pre: string): string {
+  const clean = pre.replace(STRIKE_INTENSIFIERS, "");
+  VP_PIVOT_RE.lastIndex = 0;
+  let cut = 0;
+  for (let m = VP_PIVOT_RE.exec(clean); m; m = VP_PIVOT_RE.exec(clean)) cut = m.index + m[0].length;
+  return clean.slice(cut);
+}
+
+/** True when a matched fight word sits in a nominal, perceived, defended, ceased,
+ *  subordinate-time, or relative-clause role rather than performed by the actor. */
+function isNonAttackRole(
+  pre: string,
+  word: string,
+  after: string,
+  maskedAfter: string,
+  picked: AttackType | null,
+  forSkillCheck = false,
+): boolean {
+  if (word === "knife" && !after) return true;
+  if (!forSkillCheck && /^(?:揮刀|揮拳|出拳)$/.test(word) && after && !maskedAfter.startsWith("#") && !unnamedObject(after)
+    && (ATTACK_GROUPS.some(([, ws]) => ws.some(w => after.toLowerCase().startsWith(w))) || !!NAMED_STRIKE_VERBS[after[0]])) return true;
+  if (/^[a-z]/i.test(word) && (EN_NOUN_PRE_RE.test(pre) || CJK_WEAPON_HANDLE_PRE_RE.test(pre))) return true;
+  if (!forSkillCheck && !picked && RECIPROCAL_BRAWL_WORDS.has(word) && !maskedAfter.startsWith("#")) return true;
+  if (/^(?:的|之)/.test(after)) return true;
+  if (!maskedAfter.startsWith("#") && (NOMINAL_FOLLOWER_RE.test(after) || POSTPOSITION_FOLLOWER_RE.test(after))) return true;
+  if (RELATIVE_HEAD_RE.test(maskedAfter)) return true;
+  if (/(?:^|\s)(?:趁|當)著?[^時]*$/.test(pre) && /^[^時]*時/.test(after)) return true;
+  if (/(?:(?:#|他|她|牠|它|祂)們?|對方|敵人|怪物|別人|他人|有人|誰|剛才)的\s*$/.test(pre)) return true;
+  // Earlier perceptions can precede a real strike in the same clause.
+  if (!forSkillCheck) return ADJACENT_NON_ATTACK_RE.test(pre);
+  const local = localClausePrefix(pre);
+  if (!after && /的\s*$/.test(local) && LOCAL_NON_ATTACK_PRE_RE.test(local)) return true;
+  if (/(?:^|[^一二三四五六七八九十])(?:加入|捲入|陷入)/.test(local)) return false;
+  return LOCAL_NON_ATTACK_PRE_RE.test(local);
+}
+
+/** Classify performed strikes only. Pass the whole known roster, including the actor. */
+export function parseAttackIntent(raw: string, names: string[], forcedSkill?: string | null): AttackIntent | null {
+  const picked = forcedSkill === "firearms" ? "ranged" : forcedSkill === "fighting" ? "fighting" : null;
+  if (forcedSkill && !picked) return null;
+  const targets = Array.from(new Set(names.map(n => n.trim()).filter(n => n.length >= 2 || /^[a-z]$/i.test(n))))
     .sort((a, b) => b.length - a.length);
-  if (targets.length === 0) return null;
-  // Dialogue is speech, not action: 對B說「我要打你」.
-  const text = rawText.replace(QUOTED, "，");
+  const spoken = raw.replace(QUOTED, mask);
+  let masked = spoken.toLowerCase();
+  for (const name of targets) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = (/^[a-z0-9]/i.test(name) ? "\\b" : "") + escaped + (/[a-z0-9]$/i.test(name) ? "\\b" : "");
+    masked = masked.replace(new RegExp(pattern, "gi"), "#".repeat(name.length));
+  }
+  const hits: AttackIntent[] = [];
+  let start = 0;
+  for (let end = 0; end <= raw.length; end++) {
+    if (end < raw.length && !CLAUSE_BREAK.test(spoken[end])) continue;
+    const offset = start;
+    start = end + 1;
+    const clause = spoken.slice(offset, end);
+    const verbs = masked.slice(offset, end);
+    const question = /[?？]/.test(raw[end] ?? "");
+    if (/(?:如果|要是|假如|萬一|\bif\b)[^。！？.!?;；]*[,，]$/i.test(spoken.slice(0, offset))) continue;
+    const record = (type: AttackType, pos: number, len: number, object: string, conflict = false) => {
+      const aim = object.trim();
+      hits.push({
+        type: picked ?? type, clause: raw.slice(offset, end).trim(),
+        verbSpan: [offset + pos, offset + pos + len], object: aim,
+        explicitAim: !!aim && !unnamedObject(aim), multipleObjects: conflict,
+      });
+    };
 
-  const nameAt = (i: number): string | null => {
-    while (text[i] === " ") i++;
-    return targets.find((n) => text.startsWith(n, i)) ?? null;
-  };
-  const blocked = (i: number): boolean => {
-    let start = i;
-    while (start > 0 && !CLAUSE_BREAK.test(text[start - 1])) start--;
-    const before = text.slice(start, i).replace(STRIKE_INTENSIFIERS, "");
-    if (STRIKE_BLOCKERS.some((b) => before.includes(b))) return true;
-    // Someone else is the subject: 「A打B」「A又打B」.
-    const subject = before.replace(/[又再也就還想要去來便\s]+$/, "");
-    return targets.some((n) => subject.endsWith(n));
-  };
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-
-    // 「打B」「打了B」「刺向B」「踢倒B」
-    const verbType = NAMED_STRIKE_VERBS[ch];
-    if (verbType) {
-      const rest = text.slice(i);
-      const pre = text.slice(Math.max(0, i - 1), i + 1);
-      if (!STRIKE_FALSE_COMPOUNDS.some((c) => rest.startsWith(c)) && !STRIKE_FALSE_PREFIXES.includes(pre)) {
-        let j = i + 1;
-        while (text[j] === " ") j++;
-        const target = nameAt(j) ?? (STRIKE_LINKERS.includes(text[j]) ? nameAt(j + 1) : null);
-        if (target && !blocked(i)) return { type: verbType, target };
-      }
-    }
-
-    // 「給B一拳」「賞B一巴掌」「朝B的臉上狠狠一拳」「向B開了一槍」
-    if (BLOW_LEADS.includes(ch)) {
-      const target = nameAt(i + 1) ?? (text[i + 1] === "著" ? nameAt(i + 2) : null); // 朝著B / 對著B
-      if (target) {
-        const after = text.slice(text.indexOf(target, i + 1) + target.length);
-        const clauseEnd = after.search(CLAUSE_BREAK);
-        const clause = clauseEnd === -1 ? after : after.slice(0, clauseEnd);
-        for (const [blow, type] of BLOWS) {
-          const at = clause.indexOf(blow);
-          if (at === -1 || at > BLOW_MAX_GAP) continue;
-          const gap = clause.slice(0, at);
-          if (BLOW_GAP_SPEECH.some((w) => gap.includes(w))) continue;
-          if (clause.startsWith("一刀兩斷", at)) continue;
-          if (!blocked(i)) return { type, target };
+    for (let i = 0; i < verbs.length; i++) {
+      const pre = verbs.slice(0, i);
+      const rest = verbs.slice(i);
+      if (blocksAction(pre, rest, question)) continue;
+      const direction = /(?:朝|對|往|向|瞄準|把|將)(?:著)?/.exec(pre);
+      const prefix = direction ? clause.slice(direction.index + direction[0].length, i).trim() : "";
+      // A bare third-party subject performs the blow. A directional target before the verb is legal.
+      const subject = direction ? pre.slice(0, direction.index) : pre;
+      if (THIRD_PARTY_SUBJECT_RE.test(subject)) continue;
+      const linked = rest.match(/^(?:給|賞|朝|對|往|向)著?\s*(#+)/);
+      if (linked) {
+        const gap = rest.slice(linked[0].length);
+        const blow = BLOWS.find(([word]) => {
+          const pos = gap.indexOf(word);
+          return pos >= 0 && pos <= BLOW_MAX_GAP && !gap.startsWith("一刀兩斷", pos)
+            && BLOW_GAP.test(gap.slice(0, pos));
+        });
+        if (blow) {
+          const nameStart = i + linked[0].indexOf("#");
+          const pos = i + linked[0].length + gap.indexOf(blow[0]);
+          record(blow[1], pos, blow[0].length, clause.slice(nameStart, nameStart + linked[1].length));
+          break;
         }
       }
+      let type: AttackType | undefined;
+      let word = "";
+      for (const [category, words] of ATTACK_GROUPS) {
+        const hit = words.find(w => rest.startsWith(w) && (!/^[a-z]/.test(w)
+          || (!/[a-z]/.test(verbs[i - 1] ?? "") && !/[a-z]/.test(rest[w.length] ?? ""))));
+        if (hit) { type = category; word = hit; break; }
+      }
+      if (!type && NAMED_STRIKE_VERBS[rest[0]]
+        && !STRIKE_FALSE_COMPOUNDS.some(w => rest.startsWith(w))
+        && !STRIKE_FALSE_PREFIXES.includes(verbs.slice(Math.max(0, i - 1), i + 1))) {
+        const suffix = clause.slice(i + 1).trimStart();
+        const linker = STRIKE_LINKERS.includes(suffix[0]) && !knownAt(suffix, targets) ? suffix[0] : "";
+        if (knownAt(suffix.slice(linker.length).trimStart(), targets)) {
+          type = NAMED_STRIKE_VERBS[rest[0]];
+          word = rest[0];
+        }
+      }
+      if (!type && rest.startsWith("潑向") && /熱水|滾燙/.test(pre)) { type = "fighting"; word = "潑向"; }
+      if (!type && picked && rest.startsWith("制服")) { type = picked; word = "制服"; }
+      if (!type) continue;
+      const remainder = clause.slice(i + word.length).trim();
+      const maskedRemainder = verbs.slice(i + word.length).trim();
+      if (isNonAttackRole(pre, word, remainder, maskedRemainder, picked)) continue;
+      const post = knownAt(remainder, targets) ? remainder : remainder.replace(/^(?:射向|射破|向著|向|往|著|了|倒|傷|死|at\b|the\b)\s*/i, "").trim();
+      record(type, i, word.length, post || prefix, !!(post && prefix && post !== prefix && word !== "潑向"));
+      break;
     }
   }
+  if (hits.length) {
+    const first = hits[0];
+    return hits.some(h => h.object !== first.object || h.multipleObjects) ? { ...first, multipleObjects: true } : first;
+  }
+  const bare = raw.trim();
+  if (picked && !blocksAction(masked, masked, /[?？~]/.test(masked))
+    && (targets.some(n => targetScore(bare.toLowerCase(), n, true) > 0) || unnamedObject(bare) && !!bare)) {
+    return { type: picked, clause: bare, verbSpan: [0, 0], object: bare, explicitAim: !unnamedObject(bare) };
+  }
   return null;
+}
+
+/** Compatibility for the old route. Only return a single exactly named object. */
+export function detectNamedStrike(raw: string, names: string[], actorName?: string | null): { type: AttackType; target: string } | null {
+  const hit = parseAttackIntent(raw, names);
+  if (!hit || hit.multipleObjects) return null;
+  const name = names.find(n => n !== actorName && n.toLowerCase() === hit.object.toLowerCase());
+  return name ? { type: hit.type, target: name } : null;
 }
 
 function attackSkillValue(type: AttackType, char: CheckCharacter): number {
@@ -631,167 +741,93 @@ function latinNameSegments(name: string): string[] {
   return name.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
 }
 
-/** Score how strongly an action text refers to one NPC name. 0 = no match. */
-function scoreNpcNameMatch(actionLower: string, name: string): number {
-  const n = name.trim().toLowerCase();
-  if (!n) return 0;
+export type TargetKey = `PC:${string}` | `NPC:${string}`;
+export interface TargetIdentity {
+  key: TargetKey;
+  name: string;
+  aliases?: readonly string[];
+  /** Alive, present and legal for this action. Include ineligible identities in the input. */
+  eligible: boolean;
+  hostile?: boolean;
+  social_immune?: boolean;
+}
+export type TargetResult =
+  | { kind: "exact" | "uniqueHostileFallback"; target: TargetIdentity }
+  | { kind: "ambiguous" | "noCombatTarget" }
+  | { kind: "decline"; target?: TargetIdentity };
 
-  // Tier 1 — full name appears verbatim (case-insensitive).
-  if (n.length >= 2 && actionLower.includes(n)) return 1000 + n.length;
-
-  let best = 0;
-
-  // Tier 2 — a distinctive Latin word-segment appears (e.g. surname alone).
-  for (const seg of latinNameSegments(name)) {
-    if (actionLower.includes(seg)) best = Math.max(best, 100 + seg.length);
-  }
-
-  // Tier 3 — single-char typo / homophone (distance ≤ 1).
-  //   Latin: compare word tokens of comparable length.
-  const latinUnits = [n.replace(/[^a-z0-9]/g, ""), ...latinNameSegments(name)].filter((u) => u.length >= 4);
-  if (latinUnits.length) {
-    const tokens = actionLower.split(/[^a-z0-9]+/).filter(Boolean);
-    for (const unit of latinUnits) {
-      for (const tok of tokens) {
-        if (Math.abs(tok.length - unit.length) <= 1 && withinEditDistance1(tok, unit)) {
-          best = Math.max(best, 50);
-        }
-      }
-    }
-  }
-  //   CJK: slide a window (name length ±1) over Han runs of the action.
-  const cjk = name.replace(/[^㐀-鿿]/g, "");
-  if (cjk.length >= 2) {
-    const runs = actionLower.match(/[㐀-鿿]+/g) ?? [];
-    for (const run of runs) {
-      for (const wl of [cjk.length, cjk.length - 1, cjk.length + 1]) {
-        if (wl < 2) continue;
-        for (let i = 0; i + wl <= run.length; i++) {
-          if (withinEditDistance1(run.slice(i, i + wl), cjk)) { best = Math.max(best, 50); break; }
-        }
-      }
-    }
-  }
-
-  return best;
+function unnamedObject(s: string): boolean {
+  return !s || TARGET_PRONOUN_RE.test(s) || /^(?:him|her|it|them|the enemy)$/i.test(s);
 }
 
-/**
- * Resolve which known NPC an attack action refers to, tolerating single-char
- * typos and distinctive partial/nickname mentions. Returns null when nothing
- * clears the floor OR when the top two candidates are too close to call (so an
- * ambiguous input never guesses). Candidates should already be filtered to
- * LIVING NPCs by the caller.
- */
-export function resolveFuzzyNpcTarget(actionText: string, candidateNames: string[]): string | null {
-  const action = actionText.trim().toLowerCase();
-  if (!action || candidateNames.length === 0) return null;
-
-  const MIN_SCORE = 50;
-  const scored = candidateNames
-    .map((name) => ({ name, score: scoreNpcNameMatch(action, name) }))
-    .filter((s) => s.score >= MIN_SCORE)
-    .sort((a, b) => b.score - a.score);
-
-  if (scored.length === 0) return null;
-  const [best, second] = scored;
-  // Ambiguity guard: the winner must clearly beat the runner-up.
-  if (second && best.score < second.score * 2) return null;
-  return best.name;
+/** Rank the entire object against an alias, never a sliding substring of the action. */
+function targetScore(object: string, alias: string, npc: boolean): number {
+  const name = alias.trim().toLowerCase();
+  if (object === name && name) return 1000;
+  if (!npc) return 0;
+  if (/^[a-z0-9]{4,}$/.test(object)) {
+    const words = latinNameSegments(name);
+    if (words.includes(object)) return 110;
+    if (words.some(w => withinEditDistance1(object, w))) return 50;
+  }
+  return /^[㐀-鿿]{3,}$/.test(name) && /^[㐀-鿿]{3,}$/.test(object) && withinEditDistance1(object, name) ? 50 : 0;
 }
 
-/** What a GM-flagged NPC injury's `target` refers to. */
-export type InjuredNpcMatch =
-  | { kind: "known"; name: string }
-  /** Shares nothing with any known NPC — a GM-invented one; track it fresh. */
-  | { kind: "new" }
-  /** Looks like a known NPC but can't be pinned to exactly one — skip it. */
-  | { kind: "ambiguous" };
-
-/**
- * Map a GM injury target onto the NPCs the room already knows (roster names +
- * names tracked in npc_states). State is keyed by EXACT name, so 「婆婆」 for
- * 陳婆婆 used to open a second HP pool — two of the same NPC, and an
- * npc_dead:陳婆婆 ending that never fires.
- *
- * Conservative: exact (case-insensitive) match, else a UNIQUE containment
- * (「婆婆」⊂「陳婆婆」, 「陳婆婆的鬼魂」⊃「陳婆婆」). No typo/one-char-off guessing —
- * on 2-char names that would turn a GM-invented 「老伯」 into 王伯. Anything
- * that still shares a 2-char chunk / distinctive word with a known name is
- * ambiguous (better no damage than damage on the wrong NPC or a duplicate).
- */
-export function matchInjuredNpc(target: string, knownNames: string[]): InjuredNpcMatch {
-  const t = target.trim().toLowerCase();
-  if (!t) return { kind: "ambiguous" };
-  const names = Array.from(new Set(knownNames.map((n) => n.trim()).filter(Boolean)));
-
-  const exact = names.find((n) => n.toLowerCase() === t);
-  if (exact) return { kind: "known", name: exact };
-
-  const contained = names.filter((n) => {
-    const nl = n.toLowerCase();
-    return t.length >= 2 && nl.length >= 2 && (nl.includes(t) || t.includes(nl));
-  });
-  if (contained.length === 1) return { kind: "known", name: contained[0] };
-  if (contained.length > 1) return { kind: "ambiguous" };
-
-  const sharesChunk = names.some((n) => {
-    const nl = n.toLowerCase();
-    for (const run of nl.match(/[㐀-鿿]+/g) ?? []) {
-      for (let i = 0; i + 2 <= run.length; i++) if (t.includes(run.slice(i, i + 2))) return true;
-    }
-    return latinNameSegments(n).some((seg) => t.includes(seg));
-  });
-  return sharesChunk ? { kind: "ambiguous" } : { kind: "new" };
+/** Select by identity first, then test eligibility. Only unnamed actions can use a fallback. */
+export function resolveActionTarget(
+  intent: Pick<AttackIntent, "object" | "explicitAim" | "multipleObjects">, known: readonly TargetIdentity[],
+  unnamed: "hostile" | "spell" | "none" = "hostile",
+): TargetResult {
+  const object = intent.object.trim().toLowerCase();
+  if (intent.multipleObjects) return { kind: "ambiguous" };
+  const candidates = new Map<TargetKey, { target: TargetIdentity; score: number }>();
+  for (const target of known) {
+    const score = Math.max(...[target.name, ...(target.aliases ?? [])].map(n => targetScore(object, n, target.key.startsWith("NPC:"))));
+    const prior = candidates.get(target.key);
+    if (!prior || score > prior.score) candidates.set(target.key, { target, score });
+  }
+  const ranked = Array.from(candidates.values()).sort((a, b) => b.score - a.score);
+  const best = ranked[0];
+  if (best?.score !== 1000) {
+    if (/(?:屍體|屍骸|門鎖|大門|木門|門板|牆壁|corpse|door|wall)$/i.test(object)) return { kind: "noCombatTarget" };
+    if (/與|及|和|、|跟|\band\b|&/.test(object)) return { kind: "ambiguous" };
+  }
+  if (best?.score) {
+    if (ranked[1] && ranked[1].score * 2 > best.score) return { kind: "ambiguous" };
+    return best.target.eligible && (intent.explicitAim || best.target.key.startsWith("NPC:"))
+      ? { kind: "exact", target: best.target } : { kind: "decline", target: best.target };
+  }
+  if (intent.explicitAim || !unnamedObject(object) || unnamed === "none") return { kind: "decline" };
+  const eligible = ranked.filter(({ target }) => target.key.startsWith("NPC:") && target.eligible && (unnamed === "spell" || target.hostile));
+  if (eligible.length > 1) return { kind: "ambiguous" };
+  return eligible.length ? { kind: "uniqueHostileFallback", target: eligible[0].target } : { kind: "decline" };
 }
 
-/**
- * Guard for the "sole candidate present → use them" fallback that attacks and
- * targeted spells share. That fallback exists for UNNAMED targets ("attack
- * her", a bare cast with one creature in the room). It must never fire when
- * the player explicitly named someone who is NOT a valid target here — that
- * turned 「萎縮術 → 郭一山」 into a burn on the only NPC standing nearby.
- *
- * Returns the known name the action mentions that is not among `candidates`
- * (so the caller can say WHO could not be targeted), or null when the text
- * names nobody outside the candidate set.
- */
-export function findNamedNonCandidate(
-  actionText: string,
-  candidates: string[],
-  knownNames: string[]
-): string | null {
-  const text = actionText.trim();
-  if (!text) return null;
-  const cand = new Set(candidates);
-  // Longest names first so 「林秀瑤」 is reported rather than a 2-char prefix
-  // some other roster entry happens to share.
-  const others = Array.from(new Set(knownNames))
-    .filter((n) => n && n.trim().length >= 2 && !cand.has(n))
-    .sort((a, b) => b.length - a.length);
-  return others.find((n) => text.includes(n)) ?? null;
+/** Extract the object of an already identified spell, including a bare picker target. */
+export function spellTargetObject(text: string, spellName: string): Pick<AttackIntent, "object" | "explicitAim" | "multipleObjects"> {
+  const clauses = text.replace(QUOTED, mask).split(/[，,。.！!？?；;\n]/).map(s => s.trim()).filter(Boolean);
+  const index = clauses.findIndex(c => c.includes(spellName));
+  const clause = clauses[index < 0 ? clauses.length - 1 : index] ?? "";
+  const at = clause.indexOf(spellName);
+  const castVerb = /(?:施展|施放|發動|使用|吟唱|詠唱)\s*$/;
+  const prefix = at < 0 ? "" : clause.slice(0, at).replace(castVerb, "");
+  const pre = targetPrefix(prefix);
+  const rest = at < 0 ? clause.replace(castVerb, "") : clause.slice(at + spellName.length);
+  const post = rest.replace(/^[\]】\s→:：>-]*(?:對|向|朝)?\s*/, "").trim();
+  const object = post || pre;
+  // Unaccounted clauses after the cast can name additional or ineligible victims.
+  const more = index >= 0 && index < clauses.length - 1;
+  return { object, explicitAim: !unnamedObject(object), multipleObjects: more || !!(pre && post && pre !== post) };
+}
+
+/** Legacy name-only API. New callers must pass all identities to resolveActionTarget. */
+export function resolveFuzzyNpcTarget(text: string, names: string[]): string | null {
+  const aim = parseAttackIntent(text, names) ?? { object: text.trim(), explicitAim: true };
+  const result = resolveActionTarget(aim, names.map(name => ({ key: `NPC:${name}`, name, eligible: true })), "none");
+  return result.kind === "exact" ? result.target.name : null;
 }
 
 const TARGET_PRONOUN_RE = /^(她|他|牠|它|祂|那個?人?|那傢伙|那東西|對方|目標|敵人|怪物|那隻|這隻|那位|這位)$/;
-const TARGET_VERB_RE = /(攻擊|打|揍|殺|射|砍|刺|踢|撞|施展|施放|發動|使用|吟唱|唸|念|詠唱|唱誦|對|向|朝|把|將|搜|查|看|問|說|走|去|進|退|逃)/;
-
-/**
- * True when the action reads as nothing but a name — 「郭一山」, "Reyes" —
- * with no verb and no pronoun. Such a turn is naming a target; if nobody
- * present matched it, the right answer is to decline, not to pick whoever
- * happens to be the only creature in the scene. A pronoun (「她」) or a verb
- * phrase (「施放」) is NOT a bare name and may still use the fallback.
- */
-export function isBareNameLike(actionText: string): boolean {
-  const text = actionText.trim();
-  if (!text || text.length > 8) return false;
-  if (TARGET_PRONOUN_RE.test(text)) return false;
-  if (TARGET_VERB_RE.test(text)) return false;
-  // Han (same range the name scorer uses), Latin letters, digits, and the
-  // separators that appear inside names. No `u` flag: tsc checks at ES5.
-  return /^[㐀-鿿A-Za-z0-9·・.\-\s]+$/.test(text);
-}
-
 /** First-aid heal amount — tied to the 急救 skill check outcome. */
 export function rollFirstAidHeal(outcome: Outcome): number {
   if (outcome === "critical_success") return rollDiceN(1, 3) + 1;
@@ -886,6 +922,36 @@ export function resolveSanCheck(text: string, char: CheckCharacter): SanCheckRes
   };
 }
 
+const COMBAT_STAT_KEYWORDS = new Set([
+  "attack", "fight", "strike", "punch", "kill", "stab", "shoot", "tackle", "wrestle",
+  "攻擊", "打擊", "揮拳", "格鬥", "扭打",
+]);
+
+/** Does the actor fight here, or only mention a fight? Negated and intervening
+ *  wording (「不停攻擊B」「阻止A攻擊B」) still needs a roll: skipping it would let
+ *  the GM decide the result freely. */
+function hasPerformedCombatKeyword(spoken: string, kw: string): boolean {
+  const latin = /^[a-z]/.test(kw);
+  let start = 0;
+  for (let end = 0; end <= spoken.length; end++) {
+    if (end < spoken.length && !CLAUSE_BREAK.test(spoken[end])) continue;
+    const clause = spoken.slice(start, end);
+    start = end + 1;
+    for (let idx = clause.indexOf(kw); idx >= 0; idx = clause.indexOf(kw, idx + 1)) {
+      if (latin && (/[a-z]/.test(clause[idx - 1] ?? "") || /[a-z]/.test(clause[idx + kw.length] ?? ""))) continue;
+      const pre = clause.slice(0, idx);
+      const after = clause.slice(idx + kw.length).trim();
+      if (/阻止|制止|攔/.test(pre)) return true;
+      const subjPre = kw === "槍" ? pre.replace(/(?:開|拿|舉|持|拔|握)$/, "") : pre;
+      if (THIRD_PARTY_SUBJECT_RE.test(subjPre) && !/(?:和|與|跟|同)(?:(?:#|他|她|牠|它|祂)們?)\s*$/.test(subjPre)) continue;
+      if (kw === "槍" && /^(?:聲|響|傷|孔|眼|手|枝|支|械|套|托|管)/.test(after)) continue;
+      if (isNonAttackRole(pre, kw, after, after, null, true)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Skills whose check means "did I spot / read it". */
 export const SEARCH_SKILL_KEYS: ReadonlySet<string> = new Set(["spot_hidden", "listen", "library_use"]);
 
@@ -898,12 +964,17 @@ export function checkKindOf(actionText: string, forcedSkill?: string | null): "n
 
 function matchSkill(text: string): SkillRule | null {
   const t = text.toLowerCase();
+  // Only fight words are ignored inside quotes; players often type persuasion as speech.
+  const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: SkillRule; score: number } | null = null;
   for (const rule of SKILL_RULES) {
     if (PASSIVE_SKILLS.has(rule.skillKey)) continue;
+    const isCombatSkill = rule.skillKey === "firearms" || rule.skillKey === "fighting";
     let score = 0;
     for (const kw of rule.keywords) {
-      if (t.includes(kw)) score++;
+      if (!t.includes(kw)) continue;
+      if (isCombatSkill && !hasPerformedCombatKeyword(spoken, kw)) continue;
+      score++;
     }
     if (score > 0 && (!best || score > best.score)) best = { rule, score };
   }
@@ -923,11 +994,14 @@ export const PLAYER_SKILL_LIST: { key: string; zh: string; category: Category }[
 
 function matchStat(text: string): StatRule | null {
   const t = text.toLowerCase();
+  const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: StatRule; score: number } | null = null;
   for (const rule of STAT_RULES) {
     let score = 0;
     for (const kw of rule.keywords) {
-      if (t.includes(kw)) score++;
+      if (!t.includes(kw)) continue;
+      if (COMBAT_STAT_KEYWORDS.has(kw) && !hasPerformedCombatKeyword(spoken, kw)) continue;
+      score++;
     }
     if (score > 0 && (!best || score > best.score)) best = { rule, score };
   }

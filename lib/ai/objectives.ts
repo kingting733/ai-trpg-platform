@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { extractStructuredJson } from "./structured-json";
 // Server-side only. Deterministic objective progress tracking.
 //
 // The party's progress toward the ending is stored as STRUCTURED FLAGS on the
@@ -19,7 +21,7 @@
 // file. Every objective is TEAM-WIDE: one character completing it satisfies
 // the whole party.
 import type { ScenarioObjective } from "@/lib/game/objectives-def";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 
 /** A trackable objective. Same shape as the creator-defined ScenarioObjective. */
 export type Objective = ScenarioObjective;
@@ -60,6 +62,20 @@ export interface PendingObjectiveTurn {
   actor: string;
   action: string;
   narration: string;
+  /**
+   * Objective ids that could be completed on that turn (see
+   * lib/game/objective-rules.ts). Absent on rows saved before rules existed:
+   * every objective counts.
+   */
+  open?: string[];
+}
+
+/** What the server knows about THIS turn, for the judge. */
+export interface JudgeTurn {
+  /** Server-verified facts, from buildJudgeFacts. */
+  facts?: string;
+  /** Ids this turn may complete. Absent: all of them. */
+  open?: string[];
 }
 
 /** Maximum number of unjudged turns retained on a room row. */
@@ -83,7 +99,8 @@ export function coercePendingObjectiveTurns(raw: unknown): PendingObjectiveTurn[
     const action = typeof rec.action === "string" ? rec.action : "";
     const narration = typeof rec.narration === "string" ? rec.narration.slice(0, PENDING_TURN_NARRATION_MAX) : "";
     if (!action && !narration) continue;
-    valid.push({ round, actor, action, narration });
+    valid.push({ round, actor, action, narration,
+      ...(Array.isArray(rec.open) ? { open: rec.open.filter((id): id is string => typeof id === "string") } : {}) });
   }
   return valid.slice(-MAX_PENDING_OBJECTIVE_TURNS);
 }
@@ -101,6 +118,7 @@ export function appendPendingObjectiveTurn(
     actor: turn.actor,
     action: turn.action,
     narration: turn.narration.slice(0, PENDING_TURN_NARRATION_MAX),
+    ...(turn.open ? { open: turn.open } : {}),
   };
   return [...existing, normalized].slice(-MAX_PENDING_OBJECTIVE_TURNS);
 }
@@ -202,11 +220,11 @@ export async function callAI(
   /** Optional per-request HTTP timeout in ms. Omit for no timeout (default). */
   timeoutMs?: number,
 ): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  // Use AI_CLASSIFY_MODEL (fast non-thinking model) — objective checking is
-  // a simple classification task; a reasoning model wastes time and budget here.
-  const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
-  const apiKey = process.env.AI_API_KEY;
+  // This helper serves more than one logical call site, so the site is derived
+  // from the label the caller already passes.
+  const site = label.startsWith("scene-choices") ? "scene_choices" : "objectives";
+  const ai = await resolveAI(site);
+  const { provider, model, apiKey, baseUrl } = ai;
   if (!apiKey) {
     // Distinguishes "AI disabled / misconfigured" from a genuine empty verdict.
     console.warn(`[${label}] callAI skipped: AI_API_KEY is not set — returning empty result.`);
@@ -246,29 +264,22 @@ export async function callAI(
       return text;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     // Reasoning is off by default for these classification/JSON calls: the
     // hidden tokens compete with max_tokens and can produce an HTTP 200 with
-    // EMPTY content. Admin-toggleable per call site at /admin. This helper
-    // serves more than one logical call site, so the site is derived from the
-    // label the caller already passes.
-    const site = label.startsWith("scene-choices") ? "scene_choices" : "objectives";
-    const thinking = await thinkingFragment(site, provider);
+    // EMPTY content. Admin-toggleable per call site at /admin.
+    const params = await chatParams(ai, site, maxTokens, temperature);
+    const thinkingOn = provider === "deepseek" && !("thinking" in params);
 
-    // `thinking` is resolved ONCE and reused by the retry below, which flips it
-    // off. Returns the parsed body so the caller can inspect usage.
+    // `params` is resolved ONCE and reused by the retry below, which flips
+    // reasoning off. Returns the parsed body so the caller can inspect usage.
     const post = async (frag: Record<string, unknown>) => {
       const signal = makeSignal();
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          model,
           messages: [{ role: "system", content: system }, { role: "user", content: user }],
-          max_tokens: maxTokens,
-          temperature,
+          ...params,
           ...frag,
         }),
         ...(signal ? { signal } : {}),
@@ -276,7 +287,7 @@ export async function callAI(
       return res;
     };
 
-    let res = await post(thinking);
+    let res = await post({});
     if (!res.ok) {
       console.error(`[${label}] callAI HTTP ${res.status} ${res.statusText} (model=${model}) — returning empty result.`);
       return "";
@@ -293,10 +304,10 @@ export async function callAI(
     // anyway. This fires whatever the cause: an admin left the site's toggle
     // on, or the provider ignored our disable flag for this model.
     const burnedOnReasoning = Number(data.usage?.completion_tokens_details?.reasoning_tokens ?? 0);
-    if (!content && burnedOnReasoning > 0) {
+    if (!content && burnedOnReasoning > 0 && provider === "deepseek") {
       console.warn(
         `[${label}] callAI: reasoning consumed ${burnedOnReasoning}/${maxTokens} tokens and left no content ` +
-        `(thinking was ${Object.keys(thinking).length === 0 ? "ENABLED" : "explicitly disabled"} for site "${site}"). ` +
+        `(thinking was ${thinkingOn ? "ENABLED" : "explicitly disabled"} for site "${site}"). ` +
         `Retrying once with reasoning forced off.`
       );
       const retry = await post({ thinking: { type: "disabled" } });
@@ -309,7 +320,7 @@ export async function callAI(
 
     if (!content) {
       const choice = data.choices?.[0];
-      console.error(`[${label}] callAI got HTTP 200 but EMPTY content (model=${model}, provider=${provider}, thinking=${Object.keys(thinking).length === 0 ? "enabled" : "disabled"}). finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} apiError=${JSON.stringify(data.error ?? null)}. If finish_reason="length" or this model "thinks", maxTokens=${maxTokens} is too small; if the model name is wrong the provider may return an error/empty body.`);
+      console.error(`[${label}] callAI got HTTP 200 but EMPTY content (model=${model}, provider=${provider}, thinking=${thinkingOn ? "enabled" : "disabled"}). finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} apiError=${JSON.stringify(data.error ?? null)}. If finish_reason="length" or this model "thinks", maxTokens=${maxTokens} is too small; if the model name is wrong the provider may return an error/empty body.`);
     }
     return content;
   } catch (err) {
@@ -318,82 +329,28 @@ export async function callAI(
   }
 }
 
-function sliceJsonBounds(input: string): string {
-  const starts = [input.indexOf("{"), input.indexOf("[")].filter((i) => i !== -1);
-  const start = starts.length ? Math.min(...starts) : -1;
-  const ends = [input.lastIndexOf("}"), input.lastIndexOf("]")];
-  const end = Math.max(...ends);
-  if (start !== -1 && end > start) return input.slice(start, end + 1);
-  return input;
-}
-
-/**
- * Strip `// ...` line comments and `/* ... *\/` block comments that appear
- * OUTSIDE double-quoted JSON string literals, preserving `//` or `/*` inside
- * strings (e.g. URLs or zh-TW progress notes) as well as escaped quotes `\"`.
- */
-function stripJsonComments(input: string): string {
-  let out = "";
-  let inString = false;
-  let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    if (inString) {
-      out += ch;
-      if (ch === "\\" && i + 1 < input.length) {
-        out += input[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === '"') {
-        inString = false;
-      }
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === "/" && input[i + 1] === "/") {
-      i += 2;
-      while (i < input.length && input[i] !== "\n" && input[i] !== "\r") {
-        i++;
-      }
-      continue;
-    }
-    if (ch === "/" && input[i + 1] === "*") {
-      i += 2;
-      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
-        i++;
-      }
-      if (i < input.length) i += 2;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out.trim();
-}
-
+/** Compatibility for callers that feed the extracted payload to JSON.parse. */
 export function extractJSON(raw: string): string {
-  const unfenced = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-  let s = unfenced;
-  if (!s.startsWith("{") && !s.startsWith("[")) {
-    // find the first { or [ and matching close
-    s = sliceJsonBounds(s);
-  }
-  try {
-    JSON.parse(s);
-    return s;
-  } catch {
-    // Second-attempt defense: only strip JS-style comments if `s` did not
-    // already parse as valid JSON, so valid responses are never altered.
-    return sliceJsonBounds(stripJsonComments(unfenced));
-  }
+  return JSON.stringify(extractStructuredJson(raw, "either", undefined, true));
 }
+
+const verdictFields = z.object({
+  completed: z.union([z.string().trim().min(1), z.array(z.string().trim().min(1))]).optional(),
+  progress: z.record(z.string()).optional(),
+  notes: z.record(z.string()).optional(),
+}).refine(v => v.completed !== undefined || v.progress !== undefined || v.notes !== undefined, {
+  message: "Missing completed/progress/notes",
+});
+
+export const ObjectiveVerdictSchema = verdictFields.transform(v => {
+  if (v.progress && v.notes && JSON.stringify(v.progress) !== JSON.stringify(v.notes)) {
+    console.warn("[schema:warn] objectives.notes conflicts with progress; using progress");
+  }
+  return {
+    completed: typeof v.completed === "string" ? [v.completed] : v.completed ?? [],
+    progress: v.progress ?? v.notes ?? {},
+  };
+});
 
 /**
  * Decompose the creator's free-text ending conditions into a discrete checklist.
@@ -437,7 +394,8 @@ Return ONLY valid JSON, no markdown:
   const raw = await callAI(system, user, 600);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(extractJSON(raw));
+    const parsed = extractStructuredJson(raw, "object", v => Array.isArray(v.objectives)
+      && v.objectives.some(o => typeof o?.text === "string" && o.text.trim()), true);
     const list = Array.isArray(parsed?.objectives) ? parsed.objectives : [];
     return list
       .map((o: any, i: number): Objective | null => {
@@ -451,9 +409,44 @@ Return ONLY valid JSON, no markdown:
       })
       .filter((o: Objective | null): o is Objective => o !== null)
       .slice(0, 6);
-  } catch {
+  } catch (err) {
+    console.warn("[objectives:decompose] invalid response", err);
     return [];
   }
+}
+
+/**
+ * The server's own record of the turn, in words. The judge otherwise sees only
+ * prose, so a narration that drifts ("you reach the altar") would be believed.
+ * GM-internal: never shown to players.
+ */
+export function buildJudgeFacts(input: {
+  actor: string;
+  /** Room names by character, the actor included. Null: position unknown. */
+  positions: { name: string; place: string | null }[];
+  npcsHere: string[];
+  /** Certainly not in this scene. An NPC with no fixed place is in neither list. */
+  npcsElsewhere: string[];
+  npcsDead: string[];
+  evidenceFound: string[];
+  /** Evidence not found yet. Only what an objective mentions is passed on. */
+  evidenceMissing: string[];
+  carried: string[];
+}, asked: Pick<Objective, "text">[]): string {
+  const list = (names: string[]) => Array.from(new Set(names)).slice(0, 40).join("、") || "（無）";
+  const me = input.positions.find((p) => p.name === input.actor);
+  const others = input.positions.filter((p) => p !== me && p.place);
+  const missing = input.evidenceMissing.filter((name) => asked.some((o) => o.text.includes(name)));
+  return [
+    `- ${input.actor} is at: ${me?.place ?? "（未知）"}`,
+    ...(others.length ? [`- Others: ${others.map((p) => `${p.name} @ ${p.place}`).join("、")}`] : []),
+    `- NPCs present with ${input.actor}: ${list(input.npcsHere)}`,
+    ...(input.npcsElsewhere.length ? [`- NPCs NOT in this scene: ${list(input.npcsElsewhere)}`] : []),
+    ...(input.npcsDead.length ? [`- NPCs dead: ${list(input.npcsDead)}`] : []),
+    `- Evidence the party has obtained: ${list(input.evidenceFound)}`,
+    ...(missing.length ? [`- Evidence NOT obtained yet: ${list(missing)}`] : []),
+    `- Items carried at the start of the turn: ${list(input.carried)}`,
+  ].join("\n");
 }
 
 /**
@@ -469,12 +462,18 @@ export function buildObjectiveJudgeUserPrompt(
   actingCharacter: string,
   gmNarration: string,
   progress: ObjectiveProgress,
-  pendingTurns: PendingObjectiveTurn[] = []
+  pendingTurns: PendingObjectiveTurn[] = [],
+  turn: JudgeTurn = {}
 ): string {
   const checklist = incomplete
     .map((o) => {
       const note = progress[o.id]?.note;
-      return `- ${o.id}: ${o.text}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
+      // An objective whose conditions held on only some of these turns may only
+      // be completed by those turns.
+      const counts = [...(turn.open && !turn.open.includes(o.id) ? [] : ["THIS TURN"]),
+        ...pendingTurns.flatMap((t, i) => (t.open && !t.open.includes(o.id) ? [] : [`EARLIER TURN ${i + 1}`]))];
+      const only = counts.length <= pendingTurns.length ? `\n    ONLY judge this from: ${counts.join(", ")}` : "";
+      return `- ${o.id}: ${o.text}${only}${note ? `\n    PROGRESS SO FAR: ${note}` : ""}`;
     })
     .join("\n");
 
@@ -483,8 +482,8 @@ export function buildObjectiveJudgeUserPrompt(
       ? `\n\n---\nEARLIER TURNS THAT WERE NEVER JUDGED (judge these too, same rules as THIS TURN):\n` +
         pendingTurns
           .map(
-            (t) =>
-              `[Round ${t.round}] ${t.actor}'s ACTION: ${t.action}\nGM NARRATION OF OUTCOME: ${t.narration}`
+            (t, i) =>
+              `${turn.open || pendingTurns.some((p) => p.open) ? `EARLIER TURN ${i + 1} — ` : ""}[Round ${t.round}] ${t.actor}'s ACTION: ${t.action}\nGM NARRATION OF OUTCOME: ${t.narration}`
           )
           .join("\n\n")
       : "";
@@ -497,7 +496,7 @@ ${recentLog.slice(-6).join("\n")}
 
 THIS TURN —
 ${actingCharacter}'s ACTION: ${playerAction}
-GM NARRATION OF OUTCOME: ${gmNarration}${pendingBlock}
+GM NARRATION OF OUTCOME: ${gmNarration}${turn.facts ? `\n\nVERIFIED FACTS (THIS TURN only):\n${turn.facts}` : ""}${pendingBlock}
 
 Which objectives were ACTUALLY completed ${pendingTurns.length > 0 ? "THIS turn (or in the EARLIER TURNS THAT WERE NEVER JUDGED above)" : "THIS turn"}, and which multi-step ones advanced? Be strict.`;
 }
@@ -521,7 +520,8 @@ export async function checkObjectiveProgress(
   actingCharacter: string,
   gmNarration: string,
   progress: ObjectiveProgress,
-  pendingTurns: PendingObjectiveTurn[] = []
+  pendingTurns: PendingObjectiveTurn[] = [],
+  turn: JudgeTurn = {}
 ): Promise<ObjectiveVerdict> {
   const none: ObjectiveVerdict = { completed: [], notes: {}, judged: true };
   if (incomplete.length === 0) return none;
@@ -541,7 +541,14 @@ DO NOT mark complete for any of these (common false positives):
 - Being near, on the way to, or only partway through it (record that in "progress" instead).
 - A dice check for the action FAILED, or the narration says the attempt did not work.
 
-PROGRESS NOTES — for objectives NOT completed this turn:
+${turn.facts ? `VERIFIED FACTS are the game server's own record of THIS TURN and outrank the narration:
+- An objective that must happen in a certain place is not complete if ${actingCharacter} was somewhere else.
+- An objective about OBTAINING something listed as "NOT obtained yet" is not complete, whatever the narration says.
+- An objective done with or to an NPC in person is not complete if that NPC is listed as NOT in this scene.
+- Facts never complete an objective by themselves. Rules 1-4 still apply.
+- Small props are not tracked, so an item missing from the lists proves nothing.
+
+` : ""}PROGRESS NOTES — for objectives NOT completed this turn:
 - Add an entry in "progress" ONLY when this turn made concrete, narrated headway on a multi-step objective (e.g. one of several items placed, two of three witnesses questioned). No entry for plans, intentions, or failed attempts.
 - The note is CUMULATIVE: merge PROGRESS SO FAR with this turn's headway into one short factual line (under 60 characters, same language as the objective). Example: "已放米：東北角、西南角（2/4）".
 - Omit an objective from "progress" to keep its existing note unchanged. Never write a note for an objective you list in "completed".
@@ -560,7 +567,8 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     actingCharacter,
     gmNarration,
     progress,
-    pendingTurns
+    pendingTurns,
+    turn
   );
 
   // Observability: every no-completion turn should explain WHY (model error vs.
@@ -584,10 +592,17 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     return unjudged;
   }
   try {
-    const parsed = JSON.parse(extractJSON(raw));
+    const payload = extractStructuredJson(raw, "object", v => {
+      const shape = verdictFields.safeParse(v);
+      if (!shape.success) {
+        for (const issue of shape.error.issues) console.warn("[schema:warn] objectives." + (issue.path.join(".") || "verdict"), issue.message);
+      }
+      return shape.success;
+    }, true);
+    const parsed = ObjectiveVerdictSchema.parse(payload);
     const validIds = new Set(incomplete.map((o) => o.id));
 
-    const ids = Array.isArray(parsed?.completed) ? parsed.completed : [];
+    const ids = Array.from(new Set(parsed.completed));
     const completed = ids.filter((id: unknown): id is string => typeof id === "string" && validIds.has(id));
     const rejected = ids.filter((id: unknown) => !(typeof id === "string" && validIds.has(id)));
     if (rejected.length > 0) {
@@ -595,7 +610,7 @@ Return ONLY valid JSON, no markdown. Both "completed" and "progress" may be empt
     }
 
     const notes: Record<string, string> = {};
-    const rawNotes = parsed?.progress && typeof parsed.progress === "object" ? parsed.progress : {};
+    const rawNotes = parsed.progress;
     for (const [id, v] of Object.entries(rawNotes)) {
       if (!validIds.has(id) || completed.includes(id) || typeof v !== "string" || !v.trim()) continue;
       notes[id] = v.trim().slice(0, OBJECTIVE_NOTE_MAX);

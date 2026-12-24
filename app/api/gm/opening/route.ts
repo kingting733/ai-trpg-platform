@@ -1,3 +1,4 @@
+import { extractStructuredJson } from "@/lib/ai/structured-json";
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -13,7 +14,7 @@ import {
 } from "@/lib/ai/gm";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
 import { opensFire } from "@/lib/game/resolution";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 import {
   coerceLocationGraph,
   coerceLocationState,
@@ -46,13 +47,10 @@ const OPENING_MAX_TOKENS = 2400;
  *  JSON.parse of the whole string is the single biggest source of "unusable
  *  response". Finds the outermost object and validates the shape. */
 function parseOpening(raw: string): OpeningScene | null {
-  const text = (raw ?? "").replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-  if (!text) return null;
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
   try {
-    const parsed = JSON.parse(text.slice(start, end + 1));
+    const parsed = extractStructuredJson(raw, "object", v =>
+      typeof v.scene === "string" && !!v.scene.trim() && Array.isArray(v.choices)
+      && v.choices.filter(c => typeof c === "string" && c.trim()).length >= CHOICE_COUNT);
     const scene = typeof parsed?.scene === "string" ? parsed.scene.trim() : "";
     const choices = Array.isArray(parsed?.choices)
       ? parsed.choices.filter((c: unknown): c is string => typeof c === "string" && c.trim().length > 0).map((c: string) => c.trim())
@@ -124,9 +122,8 @@ async function generateOpening(
    *  first-visit beat has to be played here or it never happens. */
   start?: { name: string; desc: string; onEnter: string } | null,
 ): Promise<OpeningScene> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("gm");
+  const { provider, model, apiKey, baseUrl } = ai;
 
   const partySize = characters.length;
   const charList = buildPartyRoster(characters);
@@ -164,10 +161,10 @@ NARRATION RULES:
 - TONE & ATMOSPHERE: Match the mood of the genre and setting, using sensory detail to make the world vivid and immersive.
 - INFORMATION GATING: Set the scene and hook the players, but do NOT reveal the plot, clues, secrets, or twists up front — those are uncovered through play.
 
-${openingInstruction} Then suggest exactly 3 possible first actions. Write each as the action itself WITHOUT naming any character and WITHOUT "you" (e.g. "檢查大門" / "examine the door", NOT "${firstCharName} examines the door") — the game already knows whose turn it is. Keep each short and action-only.
+${openingInstruction} Then suggest exactly ${CHOICE_COUNT} possible first actions in the current room. Write each as the action itself WITHOUT naming any character and WITHOUT "you" (e.g. "檢查大門" / "examine the door", NOT "${firstCharName} examines the door") — the game already knows whose turn it is. Keep each short and action-only.
 
 Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
-{"scene":"<opening narration here>","choices":["<action 1>","<action 2>","<action 3>"]}`;
+{"scene":"<opening narration here>","choices":["<action 1>","<action 2>"]}`;
 
   const userMessage = "Begin the adventure.";
 
@@ -182,7 +179,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
   // thinking and returned an empty string. JSON.parse("") then threw straight
   // into the silent catch below, which is why round 1 was ALWAYS the English
   // placeholder rather than occasionally.
-  const thinking = await thinkingFragment("gm", provider);
+  const params = await chatParams(ai, "gm", OPENING_MAX_TOKENS, 0.85);
 
   try {
     let raw = "";
@@ -204,18 +201,12 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
       const data = await res.json();
       raw = data.content?.[0]?.text?.trim() ?? "";
     } else {
-      const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "");
-      const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-      const baseUrl = baseOverride ?? defaultBase;
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          model,
           messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userMessage }],
-          max_tokens: OPENING_MAX_TOKENS,
-          temperature: 0.85,
-          ...thinking,
+          ...params,
         }),
       });
       const data = await res.json();
@@ -224,7 +215,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
         const choice = data.choices?.[0];
         console.error(
           `[opening] HTTP 200 but EMPTY content (model=${model}, provider=${provider}, ` +
-          `thinking=${Object.keys(thinking).length === 0 ? "enabled" : "disabled"}). ` +
+          `thinking=${provider !== "deepseek" ? "n/a" : "thinking" in params ? "disabled" : "enabled"}). ` +
           `finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} ` +
           `apiError=${JSON.stringify(data.error ?? null)}. ` +
           `reasoning_tokens at or near max_tokens=${OPENING_MAX_TOKENS} means reasoning ate the budget.`

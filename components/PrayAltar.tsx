@@ -11,7 +11,7 @@ import { PRAY_COST, effectText, itemFacts, type ItemDef } from "@/lib/game/items
 export const GOLD_BUTTON = "inline-flex items-center justify-center gap-2 rounded-lg bg-gold px-6 min-h-[48px] text-base font-semibold text-surface-dark transition-colors hover:bg-gold-light disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-light";
 export const LINE_BUTTON = "inline-flex items-center justify-center gap-2 rounded-lg border border-gold/50 bg-surface-dark/70 px-5 min-h-[48px] text-base font-semibold text-gold-light transition-colors hover:border-gold hover:bg-surface-hover disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-light";
 
-const ALTAR_SRC = "/pray/altar.png";
+const ALTAR_SRC = "/pray/altar.webp";
 
 /** The artwork plus the lights that sit on it. Size it with --scene-h. */
 export function AltarScene({ children }: { children?: React.ReactNode }) {

@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 // Fallback manual character creation with default CoC-style stats.
 // The primary path is /rooms/[id]/select-card (uses your rolled character card).
@@ -17,7 +17,7 @@ export default function CharacterCreationPage({ params }: { params: { id: string
   useEffect(() => {
     async function check() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) { router.push("/login"); return; }
       const { data } = await supabase
         .from("characters")

@@ -6,17 +6,17 @@ import { OccupationRoulette } from "@/components/OccupationRoulette";
 import { SKILL_ALLOC_CAP } from "@/lib/game/skills";
 
 const OCCUPATION_ICON: Record<string, string> = {
-  "記者":     "/reporter.png",
-  "警探":     "/detective.png",
-  "大學生":   "/student.png",
-  "醫生":     "/doctor.png",
-  "黑幫成員": "/gangster.png",
-  "風水師":   "/fengshui.png",
-  "退役軍人": "/veteran.png",
-  "YouTuber": "/youtuber.png",
-  "前邪教成員":"/cultist.png",
-  "賭徒":     "/gambler.png",
-  "走私司機": "/smuggler.png",
+  "記者":     "/reporter.webp",
+  "警探":     "/detective.webp",
+  "大學生":   "/student.webp",
+  "醫生":     "/doctor.webp",
+  "黑幫成員": "/gangster.webp",
+  "風水師":   "/fengshui.webp",
+  "退役軍人": "/veteran.webp",
+  "YouTuber": "/youtuber.webp",
+  "前邪教成員":"/cultist.webp",
+  "賭徒":     "/gambler.webp",
+  "走私司機": "/smuggler.webp",
 };
 
 function OccupationImg({ name, className, size = 40 }: { name: string; className?: string; size?: number }) {

@@ -1,7 +1,8 @@
+import { extractStructuredJson } from "./structured-json";
 // Server-side only. Checks whether a player action + GM narration satisfies
 // one of the scenario's ending conditions.
 
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 
 export type EndingType = "best" | "normal" | "bad" | "failure";
 
@@ -17,12 +18,12 @@ const NULL_RESULT: EndingResult = { triggered: false, type: null, title: null, s
 const VALID_TYPES: EndingType[] = ["best", "normal", "bad", "failure"];
 
 async function callAI(system: string, user: string): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  // Use AI_CLASSIFY_MODEL (fast non-thinking model) — ending detection is a
-  // simple yes/no classification and doesn't need a reasoning model.
-  const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
-  const apiKey = process.env.AI_API_KEY;
-  if (!apiKey) return "{}";
+  const ai = await resolveAI("detect_ending");
+  const { provider, model, apiKey, baseUrl } = ai;
+  if (!apiKey) {
+    console.warn("[detect-ending] missing AI_API_KEY");
+    return "{}";
+  }
 
   try {
     if (provider === "anthropic") {
@@ -40,31 +41,30 @@ async function callAI(system: string, user: string): Promise<string> {
           max_tokens: 900,
         }),
       });
-      if (!res.ok) return "{}";
+      if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
       const data = await res.json();
-      return data.content?.[0]?.text?.trim() ?? "{}";
+      const content = data.content?.[0]?.text?.trim();
+      if (!content) throw new Error("Empty provider content");
+      return content;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        max_tokens: 900,
-        temperature: 0.1,
         // A JSON-classification call — reasoning is off by default and
         // admin-toggleable per call site at /admin (lib/ai/settings.ts).
-        ...(await thinkingFragment("detect_ending", provider)),
+        ...(await chatParams(ai, "detect_ending", 900, 0.1)),
       }),
     });
-    if (!res.ok) return "{}";
+    if (!res.ok) throw new Error(`AI HTTP ${res.status}`);
     const data = await res.json();
-    return data.choices?.[0]?.message?.content?.trim() ?? "{}";
-  } catch {
+    const content = data.choices?.[0]?.message?.content?.trim();
+    if (!content) throw new Error("Empty provider content");
+    return content;
+  } catch (err) {
+    console.warn("[detect-ending] using fallback", err);
     return "{}";
   }
 }
@@ -135,16 +135,10 @@ ${gmNarration}
 Have the ending conditions been cumulatively met?`;
 
   try {
-    let raw = await callAI(system, user);
-    raw = raw.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-    if (!raw.startsWith("{")) {
-      const start = raw.indexOf("{");
-      const end = raw.lastIndexOf("}");
-      if (start !== -1 && end > start) raw = raw.slice(start, end + 1);
-    }
-    const parsed = JSON.parse(raw);
+    const raw = await callAI(system, user);
+    const parsed = extractStructuredJson(raw, "object", v => typeof v.triggered === "boolean");
     if (typeof parsed.triggered !== "boolean" || !parsed.triggered) return NULL_RESULT;
-    const type: EndingType = VALID_TYPES.includes(parsed.type) ? parsed.type : "normal";
+    const type: EndingType = VALID_TYPES.find(type => type === parsed.type) ?? "normal";
     return {
       triggered: true,
       type,
@@ -155,7 +149,8 @@ Have the ending conditions been cumulatively met?`;
         ? parsed.summary.trim().slice(0, 4000)
         : null,
     };
-  } catch {
+  } catch (err) {
+    console.warn("[detect-ending] using fallback", err);
     return NULL_RESULT;
   }
 }

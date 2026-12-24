@@ -1,5 +1,6 @@
 {
   "framework": "nextjs",
+  "regions": ["syd1"],
   "functions": {
     "app/api/gm/respond/route.ts": { "maxDuration": 60 },
     "app/api/gm/opening/route.ts": { "maxDuration": 60 }

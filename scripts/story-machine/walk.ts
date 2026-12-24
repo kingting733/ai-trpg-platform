@@ -19,13 +19,15 @@ import {
   type LocationGraph, type LocationNode, type UnlockTerm,
 } from "@/lib/game/locations";
 import { evaluateEndings, type ScenarioEnding } from "@/lib/game/endings";
+import { defaultVictoryIds, endingProgress, goalJudge, goalReady, settleGoals, type GoalContext } from "@/lib/game/objective-rules";
+import type { ScenarioObjective } from "@/lib/game/objectives-def";
 import { coerceDisposition } from "@/lib/game/npc-combat";
 import { npcStateKey, type NpcRef } from "@/lib/game/npc";
 
 export interface WalkInput {
   graph: LocationGraph;
   endings: ScenarioEnding[];
-  objectives: { id: string; text: string; required?: boolean }[];
+  objectives: ScenarioObjective[];
   npcs: { id?: string; name: string; disposition?: unknown }[];
   /** The story is lost once this round finishes. */
   turnLimit: number | null;
@@ -63,7 +65,7 @@ export function walkScenario(input: WalkInput): WalkReport {
   const itemName = (id: string) => itemHome.get(id)?.evidence.find((e) => e.id === id)?.name ?? id;
 
   // The engine adds this one itself when the creator wrote no victory.
-  const required = objectives.filter((o) => o.required).map((o) => `objective:${o.id}`);
+  const required = defaultVictoryIds(objectives).map((id) => `objective:${id}`);
   const endings: ScenarioEnding[] = [...input.endings];
   if (!endings.some((e) => e.type === "victory" && e.condition.length) && required.length) {
     endings.push({ id: "_default_victory", name: "任務完成（系統預設）", type: "victory", condition: [required], description: "", priority: -100 });
@@ -73,9 +75,16 @@ export function walkScenario(input: WalkInput): WalkReport {
   const start = initLocationState(graph).current;
   if (!start) return { blocking, warnings, info };
 
-  // An objective whose text names exactly one place happens there.
+  const goal = new Map(objectives.map((o) => [o.id, o]));
+  // An objective happens where its `at` says; without one, at the only place
+  // its text names.
   const objectivePlace = new Map<string, string>();
   for (const o of objectives) {
+    if (goalJudge(o) === "keep") continue; // never "done" anywhere, only still true at the end
+    if (o.at && goalJudge(o) !== "ai") {
+      const spot = node.has(o.at) ? o.at : (entryNodeOf(graph, o.at) ?? graph.nodes.find((n) => n.container === o.at))?.id;
+      if (spot) { objectivePlace.set(o.id, spot); continue; }
+    }
     const text = o.text.replace(/[（(][^（）()]*[）)]/g, "");
     const named = graph.nodes.filter((n) => text.includes(locationShortName(n.name)));
     // 「北極館」 inside 「北極館下層隧道」 is one place, not two.
@@ -150,14 +159,15 @@ export function walkScenario(input: WalkInput): WalkReport {
     };
     for (const n of graph.nodes) {
       const open = n.initial === "unlocked" ? 1 : n.unlock.length ? whenAt(n.unlock) : Infinity;
-      const way = graph.travel_mode === "edges" ? Math.min(Infinity, ...(links.get(n.id) ?? []).map((p) => reach.get(p)!)) : 1;
+      const way = graph.travel_mode === "edges" ? Math.min(Infinity, ...(links.get(n.id) ?? []).map((p) => reach.get(p)! + (p === start ? 0 : 1))) : 1; // one road per turn
       if (n.id !== start) lower(reach, n.id, Math.max(open, way));
       const here = reach.get(n.id)! + (n.id === start ? 0 : 1);
       for (const e of n.evidence) lower(got, e.id, Math.max(here, whenAt(e.when ?? [])));
     }
     for (const o of objectives) {
       const at = objectivePlace.get(o.id);
-      lower(done, o.id, at ? reach.get(at)! : 1);
+      const rule = goalJudge(o) === "ai" ? 1 : whenAt(o.when ?? []);
+      lower(done, o.id, Math.max(at ? reach.get(at)! : 1, rule));
     }
   }
 
@@ -191,6 +201,8 @@ export function walkScenario(input: WalkInput): WalkReport {
       }
       case "objective": {
         const at = objectivePlace.get(a);
+        const o = goal.get(a);
+        if (o && goalJudge(o) !== "ai" && whenAt(o.when ?? []) === Infinity) return `目標「${o.text.slice(0, 24)}」的判定條件不會成立${blame(o.when ?? [])}`;
         return at ? `這個目標要在「${placeName(at)}」做，${explain(`visit:${at}`, next)}` : "目標不存在";
       }
       case "npc_dead": return "玩家碰不到這個 NPC";
@@ -245,7 +257,12 @@ export function walkScenario(input: WalkInput): WalkReport {
           .sort(([x], [y]) => got.get(x)! - got.get(y)!).slice(0, Number(b) || 0)
           .forEach(([id]) => term(`item:${id}`));
       } else if (kind === "objective") {
-        if (!add({ kind: "objective", id: a })) return;
+        const o = goal.get(a);
+        if (!o || opened.has(`objective:${a}`)) return;
+        opened.add(`objective:${a}`);
+        if (goalJudge(o) !== "ai" && o.when?.length) pick(o.when).forEach(term);
+        if (goalJudge(o) === "keep") return;
+        add({ kind: "objective", id: a });
         const at = objectivePlace.get(a);
         if (at) openPlace(at);
       } else if (kind === "npc_dead") {
@@ -281,6 +298,23 @@ export function walkScenario(input: WalkInput): WalkReport {
       const here = () => evaluateNpcPlacements(graph, state, round, progress, pos, roster)
         .filter((ref) => npcStates[npcStateKey(ref, roster)]?.alive !== false);
       const open = computeExits(graph, state, pos).open.map((n) => n.id);
+      const rules = (at: string): GoalContext => ({ state, graph, npcStates, round, roster, node: at });
+      /** First step of the way to a place through open doors; null = no way yet.
+       *  Never through the ending's own destination by accident. */
+      const step = (to: string): string | null => {
+        const first = new Map<string, string>();
+        const queue: string[] = [];
+        const look = (from: string, via: string | null) => {
+          for (const n of computeExits(graph, state, from).open) {
+            if (n.id === pos || first.has(n.id) || (last.has(n.id) && n.id !== to)) continue;
+            first.set(n.id, via ?? n.id);
+            queue.push(n.id);
+          }
+        };
+        look(pos, null);
+        while (queue.length && !first.has(to)) { const at = queue.shift()!; look(at, first.get(at)!); }
+        return first.get(to) ?? null;
+      };
       if (onTurn) {
         const enemy = here().find((ref) => coerceDisposition(npcs.find((n) => npcStateKey(n.name, roster) === npcStateKey(ref, roster))?.disposition) === "hostile");
         onTurn(round, open.length, enemy ? npcs.find((n) => npcStateKey(n.name, roster) === npcStateKey(enemy, roster))!.name : null);
@@ -300,14 +334,17 @@ export function walkScenario(input: WalkInput): WalkReport {
           const npcsHere = evaluateNpcPlacements(graph, state, round, progress, home.id, roster);
           return clueAvailable(e, graph, state, { round, progress, roster, npcsHere }) ? home.id : null;
         }
-        if (n.kind === "objective") return objectivePlace.get(n.id) ?? pos;
+        if (n.kind === "objective") {
+          const at = objectivePlace.get(n.id) ?? pos;
+          return goalJudge(goal.get(n.id)!) === "ai" || goalReady(goal.get(n.id)!, progress, rules(at)) ? at : null;
+        }
         if (!placed(n.id).length) return pos;
         return graph.nodes.find((x) => evaluateNpcPlacements(graph, state, round, progress, x.id, roster)
           .some((ref) => npcStateKey(ref, roster) === npcStateKey(n.id, roster)))?.id ?? null;
       };
       const can = pending
         .map((n) => ({ n, at: spot(n) }))
-        .filter((x): x is { n: Need; at: string } => !!x.at && (x.at === pos ? x.n.kind !== "visit" : open.includes(x.at)));
+        .filter((x): x is { n: Need; at: string } => !!x.at && (x.at === pos ? x.n.kind !== "visit" : step(x.at) !== null));
       // Hold back what would end the story: the ending's own destination, then
       // objectives with no place of their own.
       const rank = (x: { n: Need; at: string }) =>
@@ -320,14 +357,16 @@ export function walkScenario(input: WalkInput): WalkReport {
         if (!rnd || rnd() < 0.7) act = undefined as any;
       }
       if (act) {
-        if (act.at !== pos) { applyActorMove(graph, state, PLAYER, act.at, round); pos = act.at; }
+        if (act.at !== pos) { const to = step(act.at)!; applyActorMove(graph, state, PLAYER, to, round); pos = to; }
         else if (act.n.kind === "item") state.evidence_found.push(act.n.id);
         else if (act.n.kind === "objective") progress[act.n.id] = { done: true };
         else if (act.n.kind === "kill") npcStates[npcStateKey(act.n.id, roster)] = { alive: false };
       }
       evaluateUnlocks(graph, state, round, progress);
       evaluateEncounters(graph, state, round, progress, pos, roster);
-      const fired = evaluateEndings(endings, state, graph, npcStates, progress, round, roster, [PLAYER]);
+      for (const id of settleGoals(objectives, progress, rules(pos))) progress[id] = { done: true };
+      evaluateUnlocks(graph, state, round, progress);
+      const fired = evaluateEndings(endings, state, graph, npcStates, endingProgress(objectives, progress, rules(pos)), round, roster, [PLAYER]);
       left = needs.filter((n) =>
         n.kind === "visit" ? !state.visited.includes(n.id)
         : n.kind === "item" ? !state.evidence_found.includes(n.id)

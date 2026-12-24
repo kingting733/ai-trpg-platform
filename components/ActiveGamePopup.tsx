@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { ArrowRight } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 interface ActiveRoom {
   id: string;
@@ -32,7 +32,7 @@ export function ActiveGamePopup() {
 
     async function check() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) return;
 
       const { data: rpData } = await supabase
@@ -62,7 +62,7 @@ export function ActiveGamePopup() {
   if (!room || dismissed || isInGame) return null;
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 w-80 animate-in">
+    <div className="active-game-popup fixed bottom-6 right-6 z-50 w-80 animate-in">
       <div
         className="rounded-xl p-4"
         style={{

@@ -17,6 +17,11 @@
 // That's why the editor generates a random id once and keeps it, instead of the
 // old positional `obj_N` scheme that shifted whenever a line moved.
 
+import { coerceCondition } from "./endings";
+
+/** Who decides that the objective is complete. See lib/game/objective-rules.ts. */
+export type ObjectiveJudge = "ai" | "gate" | "auto" | "keep";
+
 export interface ScenarioObjective {
   /** Stable id, referenced by location/ending conditions as objective:<id>. */
   id: string;
@@ -24,6 +29,12 @@ export interface ScenarioObjective {
   text: string;
   /** Optional/bonus objectives don't gate a "all required done" check. */
   required: boolean;
+  /** Absent = the AI judge decides alone (every older scenario). */
+  judge?: Exclude<ObjectiveJudge, "ai">;
+  /** Any-of groups of all-of terms, same grammar as endings. */
+  when?: string[][];
+  /** Location or region the acting character must be in. Not used by "keep". */
+  at?: string;
 }
 
 export function newObjectiveId(): string {
@@ -41,10 +52,15 @@ export function coerceScenarioObjectives(raw: unknown): ScenarioObjective[] {
     .map((o: any): ScenarioObjective | null => {
       const text = typeof o.text === "string" ? o.text.trim() : "";
       if (!text) return null;
+      const when = coerceCondition(o.when);
+      const at = typeof o.at === "string" ? o.at.trim() : "";
       return {
         id: typeof o.id === "string" && o.id.trim() ? o.id.trim() : newObjectiveId(),
         text: text.slice(0, 200),
         required: o.required !== false,
+        ...(o.judge === "auto" || o.judge === "gate" || o.judge === "keep" ? { judge: o.judge } : {}),
+        ...(when.length ? { when } : {}),
+        ...(at ? { at } : {}),
       };
     })
     .filter((o): o is ScenarioObjective => o !== null)

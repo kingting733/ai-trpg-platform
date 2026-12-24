@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { CircleHelp } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { RarityName, itemArtSrc } from "@/components/ItemCard";
 import { ItemCabinet, ItemWindow, Window, type CardLite } from "@/components/ItemCabinet";
 import { AltarScene, GOLD_BUTTON, LINE_BUTTON, PrayRitual } from "@/components/PrayAltar";
@@ -40,7 +40,7 @@ export default function PrayPage() {
 
   const load = useCallback(async () => {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
     const [u, items, cardRows] = await Promise.all([
       supabase.from("users").select("points").eq("id", user.id).single(),
