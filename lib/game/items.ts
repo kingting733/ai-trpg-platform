@@ -106,13 +106,13 @@ export function itemById(id: string | null | undefined): ItemDef | null {
   return ITEM_POOL.find((i) => i.id === id) ?? null;
 }
 
-/** Rarity odds: common 60% / rare 30% / epic 8% / legendary 2%. */
-const RARITY_TABLE: { rarity: ItemRarity; upTo: number }[] = [
-  { rarity: "common", upTo: 0.6 },
-  { rarity: "rare", upTo: 0.9 },
-  { rarity: "epic", upTo: 0.98 },
-  { rarity: "legendary", upTo: 1.0 },
-];
+/** Rarity odds in percent (sum 100). The pray page prints these same numbers,
+ *  so what players read can never drift from what the server rolls. */
+export const RARITY_PERCENT: Record<ItemRarity, number> = { common: 60, rare: 30, epic: 8, legendary: 2 };
+
+const RARITY_TABLE: { rarity: ItemRarity; upTo: number }[] = (["common", "rare", "epic", "legendary"] as const).map(
+  (rarity, i, order) => ({ rarity, upTo: order.slice(0, i + 1).reduce((sum, r) => sum + RARITY_PERCENT[r], 0) / 100 }),
+);
 
 export function rollRarity(rng: () => number = Math.random): ItemRarity {
   const x = rng();
