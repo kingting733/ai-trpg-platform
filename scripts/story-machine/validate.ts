@@ -19,6 +19,7 @@ import { normalizeImported, type ImportedScenario } from "@/lib/ai/import-scenar
 import { buildImportReport, type ImportCounts } from "@/lib/ai/import-report";
 import { checkScenarioQuality } from "@/lib/game/scenario-quality";
 import { DECISIONS_KEY } from "./prompts";
+import { walkScenario } from "./walk";
 
 export interface MachineReport {
   ok: boolean;
@@ -70,17 +71,17 @@ function validateTerms(
         case "visit":
         case "after":
           if (!refs.nodes.has(arg)) blocking.push(`${context} 引用了不存在的地點 id：${term}`);
-          if (kind === "after" && !Number.isFinite(Number(parts[2]))) blocking.push(`${context} 的 after 條件缺少回合數：${term}`);
+          if (kind === "after" && !(parts[2]?.trim() && Number.isFinite(Number(parts[2])))) blocking.push(`${context} 的 after 條件缺少回合數：${term}`);
           break;
         case "item":
           if (!refs.evidence.has(arg)) blocking.push(`${context} 引用了不存在的證物 id：${term}`);
           break;
         case "count":
           if (!refs.tags.has(arg)) blocking.push(`${context} 引用了沒有任何證物使用的標籤：${term}`);
-          if (!Number.isFinite(Number(parts[2]))) blocking.push(`${context} 的 count 條件缺少數量：${term}`);
+          if (!(parts[2]?.trim() && Number.isFinite(Number(parts[2])))) blocking.push(`${context} 的 count 條件缺少數量：${term}`);
           break;
         case "round":
-          if (!Number.isFinite(Number(arg))) blocking.push(`${context} 的 round 條件缺少回合數：${term}`);
+          if (!(arg.trim() && Number.isFinite(Number(arg)))) blocking.push(`${context} 的 round 條件缺少回合數：${term}`);
           break;
         case "objective":
           if (!refs.objectives.has(arg)) blocking.push(`${context} 引用了不存在的任務目標 id：${term}`);
@@ -216,6 +217,25 @@ export function validateScenarioJson(raw: unknown): MachineReport {
 
   // 5. Counts for the human.
   const c = report.counts;
+  // ── authored content the import cuts without a word ─────────────────
+  for (const n of ((raw as any).location_graph?.nodes ?? []) as any[]) {
+    const want = Array.isArray(n?.evidence) ? n.evidence.length : 0;
+    const kept = graph?.nodes.find((x) => x.id === n?.id)?.evidence.length ?? 0;
+    if (want > kept) blocking.push(`地點「${n?.name ?? n?.id}」寫了 ${want} 件證物，匯入後只剩 ${kept} 件（每個地點最多 20 件，且每件都要有 id）。`);
+  }
+  for (const o of (Array.isArray((raw as any).objectives) ? (raw as any).objectives : []) as any[]) {
+    const kept = normalized.objectives.find((x) => x.id === o?.id);
+    if (kept && typeof o?.text === "string" && o.text.trim().length > kept.text.length) {
+      blocking.push(`目標「${kept.text.slice(0, 20)}…」太長，匯入時會被截斷（${o.text.trim().length} 字 → ${kept.text.length} 字），後半段的條件會不見。`);
+    }
+  }
+  for (const n of (Array.isArray((raw as any).npcs) ? (raw as any).npcs : []) as any[]) {
+    const kept = normalized.npcs.find((x) => x.name === n?.name);
+    const want = Array.isArray(n?.knowledge) ? n.knowledge.length : 0;
+    if (kept && want > (kept.knowledge?.length ?? 0)) {
+      blocking.push(`NPC「${n.name}」有 ${want} 條 knowledge，匯入後只剩 ${kept.knowledge?.length ?? 0} 條——每條都要有 topic 和 info。`);
+    }
+  }
   // ── exactly one start ───────────────────────────────────────────────
   // The engine puts the party on the FIRST unlocked node (locations.ts).
   // Any other node that is enterable from turn 1 without walking there is a
@@ -330,6 +350,19 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     if (reactive && !e.at && !e.delay) {
       warnings.push(`NPC「${e.npc}」的觸發事件只以「${terms.join("、")}」為條件，沒有 at 也沒有 delay——玩家在任何地方拿到／完成的下一回合，他就會出現在那裡。除非原文說他能隨時找上門，否則加 at（他平常所在的地點或區域 id），必要時加 delay。`);
     }
+  }
+
+  // ── the walk-through ───────────────────────────────────────────────
+  // Only meaningful once the references are sound; a missing id would be
+  // reported twice, the second time as a riddle.
+  if (graph && normalized.endings.length + normalized.objectives.length > 0 && blocking.length === 0) {
+    const walk = walkScenario({
+      graph, endings: normalized.endings, objectives: normalized.objectives, npcs: normalized.npcs,
+      turnLimit: normalized.failure_turn_limit ?? null,
+    });
+    blocking.push(...walk.blocking);
+    warnings.push(...walk.warnings);
+    info.push(...walk.info);
   }
 
   info.push(`地點 ${c.nodes}、證物 ${c.evidence}、NPC ${c.npcs}、目標 ${c.objectives}、結局 ${c.endings}、路徑 ${c.edges}、區域 ${c.containers}`);

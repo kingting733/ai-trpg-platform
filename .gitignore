@@ -37,6 +37,7 @@ next-env.d.ts
 # story machine run output (prompts, model output, reports)
 /stories/out/
 /stories/ui-*/
+/stories/chat-*/
 /stories/run-*/
 
 # purchased source stories for the coc-story skill — analysed, never committed

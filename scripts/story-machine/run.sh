@@ -54,9 +54,24 @@ for ((round = 1; round <= MAX_ROUNDS; round++)); do
 
   echo "  ⚖  評審…"
   $SM critic-prompt "$STORY" "$P.json" "$P.report.json" > "$P.critic-prompt.txt"
-  bash -c "$CRITIC_CMD" < "$P.critic-prompt.txt" > "$P.critic.txt" || echo "  ⚠ 評審指令失敗，本輪視為無評審意見"
+  # A critic that fails or answers nonsense is asked once more. No review = no pass.
+  for attempt in 1 2; do
+    bash -c "$CRITIC_CMD" < "$P.critic-prompt.txt" > "$P.critic.txt" || { echo "  ⚠ 評審指令失敗（第 $attempt 次）"; : > "$P.critic.txt"; }
+    set +e
+    $SM gate "$P.report.json" "$P.critic.txt"
+    gate=$?
+    set -e
+    [[ $gate -eq 3 ]] || break
+  done
+  if [[ $gate -eq 3 ]]; then
+    $SM finalize "$P.json" --decisions "$OUT/decisions.md" > "$OUT/scenario.json"
+    echo
+    echo "⚠ 劇本通過了驗證器，但評審兩次都沒有給出結論，所以不算通過。"
+    echo "  請確認評審指令能用（登入、額度）再重跑。這一版已存到 $OUT/scenario.json。"
+    exit 1
+  fi
 
-  if $SM gate "$P.report.json" "$P.critic.txt"; then
+  if [[ $gate -eq 0 ]]; then
     $SM finalize "$P.json" --decisions "$OUT/decisions.md" > "$OUT/scenario.json"
     echo
     echo "🎉 完成：$OUT/scenario.json（第 $round 輪通過）"

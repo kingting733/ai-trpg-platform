@@ -9,6 +9,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@500;700&family=Cormorant:wght@600&display=swap" rel="stylesheet">
 <style>
   :root{
+    color-scheme:dark;
     --gold:#c9a96e; --gold-light:#d4b87a; --gold-muted:#c9a96e99; --gold-dim:#c9a96e33;
     --bg:#0c0a07; --surface:#161310; --card:#1a1612; --hover:#201d17; --border:#2a2418;
     --text:#e8e2d6; --dim:#9a9184; --faint:#6b6559;
@@ -303,6 +304,64 @@
   .legend i.ln.d{border-top:2px dashed #c9a96e}
   .legend i.ln.u{border-top:2px dotted #d97066}
 
+  /* ── story chat ── */
+  .tabs button{white-space:nowrap; padding-left:6px; padding-right:6px}
+  #chatview{padding:18px 26px 26px; min-width:0}
+  .chead{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px}
+  .chead h2{font-size:18px; color:var(--gold)}
+  .chead .tabs button{padding:6px 14px}
+  .chead .acts{margin-left:auto; display:flex; gap:8px; flex-wrap:wrap}
+  .chead .go,.dbar .go{padding:8px 15px; font-size:13.5px}
+  .ghost:disabled{opacity:.4; cursor:not-allowed}
+  .cgrid{display:grid; grid-template-columns:minmax(0,1fr) minmax(300px,390px); gap:16px; height:calc(100vh - 160px); min-height:460px}
+  .ccol{display:flex; flex-direction:column; min-height:0; border:1px solid var(--border); border-radius:11px; background:var(--card); overflow:hidden}
+  .msgs{flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:15px}
+  .msg{max-width:88%; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.75; font-size:14.5px}
+  .msg.user{align-self:flex-end; background:var(--gold-dim); border-radius:11px 11px 3px 11px; padding:9px 14px}
+  .msg.ai{align-self:flex-start}
+  .msg .q{margin-top:13px; display:grid; gap:7px}
+  .msg .q b{font-weight:600; color:var(--gold-light)}
+  .opt{
+    text-align:left; background:var(--bg); color:var(--text); border:1px solid var(--border);
+    border-radius:8px; padding:8px 12px; font-size:13.5px; line-height:1.6;
+  }
+  .opt:hover:not(:disabled){border-color:var(--gold-muted); background:var(--hover)}
+  .opt[aria-pressed=true]{border-color:var(--gold); background:var(--gold-dim)}
+  .opt:disabled{cursor:default; color:var(--dim)}
+  .chg{margin-top:9px; font-size:12px; color:var(--faint); white-space:normal}
+  .chg summary{cursor:pointer}
+  .chg ul{margin:6px 0 0; padding-left:18px; line-height:1.65}
+  .think{color:var(--gold-muted); font-size:13px; display:flex; gap:9px; align-items:center}
+  .cerr{background:var(--red-dim); border-left:2px solid var(--red); border-radius:7px; padding:10px 13px; font-size:13px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; overflow-wrap:anywhere}
+  .composer{border-top:1px solid var(--border); padding:12px; display:flex; gap:9px; align-items:flex-end; background:var(--surface)}
+  .composer textarea{min-height:46px; height:64px; resize:none}
+  .composer .go{padding:11px 18px; white-space:nowrap}
+  .outl{flex:1; overflow:auto; padding:6px 15px 18px}
+  .osec{padding-top:13px}
+  .osec .oh{display:flex; align-items:baseline; gap:8px; margin-bottom:6px}
+  .osec h3{font-size:13.5px; color:var(--gold)}
+  .osec .cov{font-size:11px; color:var(--faint)}
+  .osec .cov.ok{color:var(--green)}
+  .osec .plus{margin-left:auto; background:none; border:0; color:var(--faint); font-size:12px}
+  .osec .plus:hover{color:var(--gold)}
+  .osec .need{font-size:12px; color:var(--faint); line-height:1.6}
+  .oitem{border-left:2px solid var(--gold); background:var(--bg); border-radius:0 7px 7px 0; padding:7px 10px; font-size:13px; line-height:1.6; margin-bottom:6px; overflow-wrap:anywhere}
+  .oitem.ai{border-left-style:dashed; border-left-color:var(--faint)}
+  .oitem .ob{display:flex; gap:12px; align-items:center; margin-top:3px; font-size:11.5px; color:var(--faint)}
+  .oitem .ob button,.linkb{background:none; border:0; padding:0; font-size:11.5px; color:var(--dim)}
+  .oitem .ob button:hover,.linkb:hover{color:var(--gold)}
+  .oitem .ob .who{margin-right:auto}
+  .oedit textarea{min-height:76px; font-size:13px}
+  .dgrid{display:grid; grid-template-columns:minmax(0,1fr) minmax(260px,330px); gap:16px}
+  #draft{height:calc(100vh - 230px); min-height:380px; font-size:14.5px; line-height:1.85; padding:18px 20px; resize:none}
+  .dbar{display:flex; gap:9px; align-items:center; margin-top:10px; flex-wrap:wrap}
+  .dside{display:flex; flex-direction:column; gap:14px; min-width:0}
+  .box{border:1px solid var(--border); border-radius:11px; background:var(--card); padding:14px 16px}
+  .box ul{margin:8px 0 0; padding-left:18px; font-size:12.8px; line-height:1.7; color:var(--dim); max-height:340px; overflow:auto}
+  .box textarea{min-height:90px; margin:9px 0}
+  @media(max-width:1180px){ .cgrid,.dgrid{grid-template-columns:1fr; height:auto} .msgs{max-height:60vh} .outl{max-height:none} }
+  @media(max-width:900px){ #chatview{padding:16px} }
+
   .spin{display:inline-block; width:9px; height:9px; border:1.5px solid var(--gold-dim); border-top-color:var(--gold); border-radius:50%; animation:spin .7s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
 </style>
@@ -312,19 +371,56 @@
 <header>
   <h1>故事機</h1>
   <span class="en">Story Machine</span>
-  <span class="sub" id="hsub">故事 → 作者 AI → 程式驗證 → 評審 AI → 可匯入的劇本 JSON</span>
+  <span class="sub" id="hsub">聊故事 → 完整故事 → 作者 AI → 程式驗證 → 評審 AI → 可匯入的劇本 JSON</span>
 </header>
 
 <main>
   <aside>
     <div class="tabs" role="tablist">
-      <button role="tab" aria-selected="true" data-tab="run">產生劇本</button>
-      <button role="tab" aria-selected="false" data-tab="val">只驗證 JSON</button>
-      <button role="tab" aria-selected="false" data-tab="past">先前的執行</button>
+      <button role="tab" aria-selected="true" data-tab="chat">聊故事</button>
+      <button role="tab" aria-selected="false" data-tab="run">產生劇本</button>
+      <button role="tab" aria-selected="false" data-tab="val">只驗證</button>
+      <button role="tab" aria-selected="false" data-tab="past">紀錄</button>
+    </div>
+
+    <div class="cli" id="cli">
+      <div class="top">CLI 連線狀態 <button id="recheck">重新檢查</button></div>
+      <div style="color:var(--faint);font-size:12px">檢查中…</div>
+    </div>
+
+    <!-- 聊故事 -->
+    <div id="pane-chat" style="display:grid;gap:16px">
+      <div>
+        <label for="seed">你的點子</label>
+        <textarea id="seed" style="min-height:150px" placeholder="幾句話就行。例如：&#10;&#10;一間快倒的戲院，每到午夜會自己放映一部沒人拍過的電影，片裡的人是明天會死的觀眾。"></textarea>
+        <div class="hint">AI 會一次問你一兩件事，跟你把故事聊完整。你決定的，它不能偷改。<br><a href="#" id="seedpick">上傳 PDF / Word / 文字檔</a> <span id="seedstat"></span></div>
+      </div>
+      <button class="go" id="cnew">開始聊</button>
+      <details class="adv">
+        <summary>聊天用的模型</summary>
+        <div class="body">
+          <div class="role" data-role="t">
+            <div class="hd"><span class="who">聊天</span><span class="note">要快</span></div>
+            <div class="pick"><select class="prov"></select><select class="model"></select></div>
+            <input type="text" class="mono custom" style="display:none">
+            <div class="cmd"></div>
+          </div>
+          <div class="role" data-role="s">
+            <div class="hd"><span class="who">寫故事</span><span class="note">把大綱寫成全文，要好</span></div>
+            <div class="pick"><select class="prov"></select><select class="model"></select></div>
+            <input type="text" class="mono custom" style="display:none">
+            <div class="cmd"></div>
+          </div>
+        </div>
+      </details>
+      <div>
+        <p class="slabel">之前聊的</p>
+        <div id="chatlist" class="rows"></div>
+      </div>
     </div>
 
     <!-- 產生 -->
-    <div id="pane-run" style="display:grid;gap:16px">
+    <div id="pane-run" style="display:none;gap:16px">
       <div>
         <label for="story">故事原文</label>
         <textarea id="story" placeholder="把一篇完整的故事貼進來&#10;&#10;包含：背景、真相、地點、人物、結局&#10;祕密要能附著在「某個地點 + 某個動作」上，玩家才拿得到"></textarea>
@@ -340,11 +436,6 @@
           <div id="cnote" class="cn"></div>
           <div id="fstat" style="margin-top:4px"></div>
         </div>
-      </div>
-
-      <div class="cli" id="cli">
-        <div class="top">CLI 連線狀態 <button id="recheck">重新檢查</button></div>
-        <div style="color:var(--faint);font-size:12px">檢查中…</div>
       </div>
 
       <label class="sw"><input type="checkbox" id="wantfun" checked> 通過後加跑一輪「好不好玩」</label>
@@ -420,7 +511,62 @@
     </div>
   </aside>
 
-  <section class="stream" id="stream">
+  <section id="chatview">
+    <div class="empty" id="cempty">
+      <span class="big">◈</span>
+      左邊寫下你的點子，按「開始聊」。<br>
+      聊到滿意，再寫成完整故事，最後變成可以匯入的劇本。
+    </div>
+    <div id="cmain" style="display:none">
+      <div class="chead">
+        <h2 id="ctitle"></h2>
+        <div class="tabs" id="cviews">
+          <button data-view="talk" aria-selected="true">聊天</button>
+          <button data-view="draft" aria-selected="false">故事全文</button>
+        </div>
+        <div class="acts">
+          <button class="ghost" id="cfill">剩下的你決定</button>
+          <button class="go" id="cwrite">寫成完整故事</button>
+        </div>
+      </div>
+      <div class="cgrid" id="ctalk">
+        <div class="ccol">
+          <div class="msgs" id="msgs"></div>
+          <div class="composer">
+            <textarea id="say" aria-label="回覆" placeholder="點上面的選項，或直接寫你的想法"></textarea>
+            <button class="go" id="send">送出</button>
+          </div>
+        </div>
+        <div class="ccol"><div class="outl" id="outl"></div></div>
+      </div>
+      <div id="cdraft" style="display:none">
+        <div id="dstat"></div>
+        <div class="dgrid">
+          <div>
+            <textarea id="draft" aria-label="故事全文" spellcheck="false"></textarea>
+            <div class="dbar">
+              <span class="hint" id="dinfo" style="margin:0 auto 0 0"></span>
+              <button class="ghost" id="dundo">回到上一版</button>
+              <button class="go" id="dgo">確定，產生劇本</button>
+            </div>
+          </div>
+          <div class="dside">
+            <div class="box">
+              <h3 style="font-size:14px">請 AI 改</h3>
+              <textarea id="dask" aria-label="要改什麼" placeholder="例如：結局太溫和，讓放映師付出更大的代價"></textarea>
+              <button class="ghost" id="drev" style="width:100%">照這樣改</button>
+            </div>
+            <div class="box" id="daddbox">
+              <h3 style="font-size:14px">AI 自己加的</h3>
+              <ul id="dadd"></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="stream" id="stream" style="display:none">
     <div class="empty" id="empty">
       <span class="big">◈</span>
       貼上一篇故事，按「開始」。<br>
@@ -447,6 +593,7 @@ const hideEmpty = () => { const e = $("#empty"); if (e) e.style.display = "none"
 // A role is a stdin→stdout shell command. The selects only compose that string,
 // so anything expressible by hand stays expressible via 自訂.
 let PROVIDERS = {};
+const ROLES = ["t", "s", "w", "c", "k", "f"];
 const ROLE_DEFAULT = {};
 
 function composeCmd(role) {
@@ -457,6 +604,7 @@ function composeCmd(role) {
   const p = PROVIDERS[prov];
   if (!p) return "";
   const parts = [p.base];
+  if (p.roleArgs && p.roleArgs[role]) parts.push(p.roleArgs[role]);
   if (model) parts.push(p.modelFlag, model);
   if (p.suffix) parts.push(p.suffix);
   return parts.join(" ");
@@ -490,8 +638,9 @@ function setupRoles(d) {
     return "custom";
   };
   ROLE_DEFAULT.w = d.writerCmd; ROLE_DEFAULT.c = d.criticCmd; ROLE_DEFAULT.f = d.funCmd; ROLE_DEFAULT.k = d.condenseCmd;
+  ROLE_DEFAULT.t = d.chatCmd; ROLE_DEFAULT.s = d.storyCmd;
   $("#cabove").value = d.condenseAbove; $("#ctarget").value = d.condenseTarget; countChars();
-  ["w", "c", "k", "f"].forEach(role => {
+  ROLES.forEach(role => {
     const box = document.querySelector('.role[data-role=' + role + ']');
     const prov = box.querySelector('.prov');
     Object.keys(PROVIDERS).forEach(k => { const o = el("option", null, PROVIDERS[k].label); o.value = k; prov.appendChild(o); });
@@ -502,13 +651,38 @@ function setupRoles(d) {
     const mm = /--model\s+(\S+)/.exec(ROLE_DEFAULT[role] || "");
     if (mm && [...box.querySelector('.model').options].some(o => o.value === mm[1])) box.querySelector('.model').value = mm[1];
     refreshRole(role);
-    prov.onchange = () => { fillModels(role); refreshRole(role); };
+    prov.onchange = () => { box.dataset.touched = "1"; fillModels(role); refreshRole(role); };
     box.querySelector('.model').onchange = () => refreshRole(role);
     box.querySelector('.custom').oninput = () => refreshRole(role);
   });
 }
 
-fetch("/api/defaults").then(r => r.json()).then(setupRoles);
+let SECTIONS = [];
+const defaultsReady = fetch("/api/defaults").then(r => r.json()).then(d => { SECTIONS = d.sections; setupRoles(d); });
+
+// Only one CLI logged in? Use it for every role the user has not picked by
+// hand, instead of failing on the first step. The strongest model writes; a
+// different one reviews.
+function useWhatWorks(status) {
+  const on = Object.keys(PROVIDERS).filter(p => status[p] && status[p].loggedIn);
+  if (on.length !== 1) return;
+  const p = on[0], ms = PROVIDERS[p].models;
+  const best = p === "claude" ? "opus" : ms[0], quick = p === "claude" ? "sonnet" : (ms[1] || ms[0]);
+  let moved = false;
+  ROLES.forEach(role => {
+    const box = document.querySelector('.role[data-role=' + role + ']');
+    const prov = box.querySelector('.prov');
+    if (box.dataset.touched || prov.value === p || prov.value === "custom") return;
+    prov.value = p; fillModels(role);
+    box.querySelector('.model').value = role === "w" || role === "s" ? best : quick;
+    refreshRole(role); moved = true;
+  });
+  if (p === "codex") {   // roles that already used it: name the model, so writer and critic differ
+    const c = document.querySelector('.role[data-role=c]');
+    if (!c.dataset.touched && c.querySelector('.prov').value === p && !c.querySelector('.model').value) { c.querySelector('.model').value = quick; refreshRole("c"); }
+  }
+  if (moved) $("#cli").appendChild(el("div", "msg hint", "目前全部交給 " + PROVIDERS[p].label + "。"));
+}
 
 // ── past runs ───────────────────────────────────────────────────────────────
 // Replayed through the same attach()/handle() path as a live run, so history
@@ -555,7 +729,8 @@ async function checkCli() {
   let d;
   try { d = await (await fetch("/api/cli-status")).json(); }
   catch { host.appendChild(el("div", "msg", "無法檢查")); return; }
-  [["claude", "Claude"], ["codex", "Codex"]].forEach(([k, name]) => {
+  host.querySelectorAll(".r, .msg, .fix").forEach(n => n.remove());
+  [["claude", "Claude"], ["codex", "ChatGPT"]].forEach(([k, name]) => {
     const c = d[k];
     const r = el("div", "r");
     r.appendChild(el("span", "nm", name));
@@ -566,18 +741,26 @@ async function checkCli() {
     host.appendChild(r);
     if (c.installed && !c.loggedIn && c.hint) host.appendChild(el("div", "fix", c.hint));
   });
+  await defaultsReady;
+  useWhatWorks(d);
 }
-checkCli();
+// Anything that starts an AI step waits for this, so it uses a CLI that works.
+const cliReady = checkCli();
 $("#recheck").onclick = checkCli;
 
 // ── tabs ────────────────────────────────────────────────────────────────────
-document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
-  document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-selected", String(x === b)));
-  $("#pane-run").style.display = b.dataset.tab === "run" ? "grid" : "none";
-  $("#pane-val").style.display = b.dataset.tab === "val" ? "block" : "none";
-  $("#pane-past").style.display = b.dataset.tab === "past" ? "block" : "none";
-  if (b.dataset.tab === "past") loadRuns();
-});
+function showTab(tab) {
+  document.querySelectorAll("aside .tabs button").forEach(x => x.setAttribute("aria-selected", String(x.dataset.tab === tab)));
+  $("#pane-chat").style.display = tab === "chat" ? "grid" : "none";
+  $("#pane-run").style.display = tab === "run" ? "grid" : "none";
+  $("#pane-val").style.display = tab === "val" ? "block" : "none";
+  $("#pane-past").style.display = tab === "past" ? "block" : "none";
+  $("#chatview").style.display = tab === "chat" ? "" : "none";
+  stream.style.display = tab === "chat" ? "none" : "";
+  if (tab === "past") loadRuns();
+  if (tab === "chat") loadChats();
+}
+document.querySelectorAll("aside .tabs button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
 // ── story input ─────────────────────────────────────────────────────────────
 const story = $("#story");
@@ -637,26 +820,28 @@ async function grabUrl() {
 $("#grab").onclick = grabUrl;
 $("#url").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); grabUrl(); } });
 
-$("#pick").onclick = e => { e.preventDefault(); $("#file").click(); };
-$("#file").onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+let fileFor = "story";   // which box the shared file picker fills
+$("#pick").onclick = e => { e.preventDefault(); fileFor = "story"; $("#file").click(); };
+$("#seedpick").onclick = e => { e.preventDefault(); fileFor = "seed"; $("#file").click(); };
+$("#file").onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0], fileFor); e.target.value = ""; };
 
 // PDF and .docx are extracted on the server; plain text never leaves the page.
-async function loadFile(f) {
-  const stat = $("#fstat");
+async function loadFile(f, into = "story") {
+  const stat = $(into === "seed" ? "#seedstat" : "#fstat"), box = $("#" + into);
   const plain = /\.(md|markdown|txt)$/i.test(f.name);
   stat.textContent = "讀取 " + f.name + "…";
   stat.style.color = "var(--faint)";
   try {
     if (plain) {
-      story.value = await f.text();
+      box.value = await f.text();
     } else {
       const r = await fetch("/api/extract?name=" + encodeURIComponent(f.name), { method: "POST", body: f });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error);
-      story.value = d.text;
+      box.value = d.text;
     }
     countChars();
-    stat.textContent = "已讀入 " + f.name + "（" + story.value.length.toLocaleString() + " 字）";
+    stat.textContent = "已讀入 " + f.name + "（" + box.value.length.toLocaleString() + " 字）";
     stat.style.color = "var(--green)";
   } catch (err) {
     stat.textContent = err.message || "讀取失敗";
@@ -760,9 +945,9 @@ function findingCard(f, isSug) {
 
 function renderCritic(n, ev) {
   const nb = ev.blocking.length;
-  const inner = panel(n, "評審意見", ev.unparsed ? "輸出不是合法 JSON，本輪視為無意見"
-    : nb + " 條必修 · " + ev.suggestions.length + " 條建議", nb > 0);
-  if (ev.unparsed) { inner.appendChild(el("p", "hint", "評審沒有回傳可解析的 JSON，迴圈不會因此卡住。")); return; }
+  const inner = panel(n, "評審意見", ev.problem ? "沒有結論，這一輪不算通過"
+    : nb + " 條必修 · " + ev.suggestions.length + " 條建議", nb > 0 || !!ev.problem);
+  if (ev.problem) { inner.appendChild(el("p", "hint", ev.problem)); return; }
   if (!nb && !ev.suggestions.length) { inner.appendChild(el("p", "hint", "評審沒有找到問題。")); return; }
   if (nb) {
     inner.appendChild(el("p", "slabel", "必修"));
@@ -1322,6 +1507,7 @@ function finish(ev) {
   const left = el("div");
   const reasons = {
     "max-rounds": "跑滿輪數仍未通過。最後一版已存檔。可以照評審意見手動修，或直接從這裡接著再跑幾輪，不用從頭來。",
+    "critic-failed": "劇本通過了驗證器，但評審沒有給出結論，所以不算通過。確認評審的 CLI 能用（登入、額度），再按右邊接著跑——會直接重審這一版，不會重寫。",
     "writer-failed": "作者指令執行失敗。檢查該 CLI 是否已登入、指令是否讀 stdin。",
     "condense-failed": "濃縮步驟失敗，沒有進入作者階段。",
     "no-json": "作者輸出裡找不到合法 JSON。",
@@ -1345,7 +1531,7 @@ function finish(ev) {
   box.appendChild(left);
 
   const acts = el("div", "acts");
-  if (!ev.pass && ev.reason === "max-rounds" && runId) {
+  if (!ev.pass && (ev.reason === "max-rounds" || ev.reason === "critic-failed") && runId) {
     // Pick up where this run stopped instead of paying for rounds 1..N again.
     const more = el("div", "more");
     const n = el("input"); n.type = "number"; n.value = "2"; n.min = "1"; n.max = "10";
@@ -1397,6 +1583,269 @@ function finish(ev) {
   box.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
+// ── story chat ──────────────────────────────────────────────────────────────
+// The server owns the conversation; this only draws it. While the AI is busy
+// the page polls, so a reload or a closed tab never loses an answer.
+let chat = null, chatTimer = 0, picks = {}, editing = null, drawn = "", viewMode = "talk", draftDirty = false, saveTimer = 0;
+
+async function api(action, data) {
+  const r = await fetch("/api/chat/" + action, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || "出錯了");
+  return d;
+}
+// Every button goes through here: one place to show the new state or the error.
+async function chatDo(action, data) {
+  try { const d = await api(action, { id: chat && chat.id, ...data }); setChat(d); return true; }
+  catch (e) { alert(e.message); return false; }
+}
+
+async function loadChats() {
+  const host = $("#chatlist");
+  let d;
+  try { d = await (await fetch("/api/chats")).json(); } catch { host.textContent = "讀不到紀錄。"; return; }
+  host.innerHTML = "";
+  if (!d.chats.length) { host.appendChild(el("div", "hint", "還沒有。")); return; }
+  d.chats.forEach(c => {
+    const it = el("button", "runitem"); it.style.textAlign = "left"; it.style.color = "inherit";
+    const t = el("div", "t"); t.appendChild(el("span", "nm", c.title));
+    if (c.hasDraft) t.appendChild(el("span", "badge victory", "已寫成故事"));
+    it.appendChild(t);
+    const m = el("div", "meta2");
+    m.appendChild(el("span", null, "大綱 " + c.items + " 項"));
+    if (c.tokens) m.appendChild(el("span", null, k(c.tokens) + " tokens"));
+    m.appendChild(el("span", null, new Date(c.updated).toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })));
+    it.appendChild(m);
+    it.onclick = () => openChat(c.id);
+    host.appendChild(it);
+  });
+}
+
+async function openChat(id) {
+  showTab("chat");
+  await flushDraft();
+  const r = await fetch("/api/chat?id=" + encodeURIComponent(id));
+  if (!r.ok) { history.replaceState(null, "", location.pathname); return; }
+  await defaultsReady;
+  resetChatView();
+  const d = await r.json();
+  setChat(d);
+  setView(d.draft || (d.busy && d.busy.kind === "draft") ? "draft" : "talk");
+}
+
+function resetChatView() { chat = null; picks = {}; editing = null; drawn = ""; draftDirty = false; $("#say").value = ""; $("#dask").value = ""; }
+
+function setView(v) {
+  viewMode = v;
+  document.querySelectorAll("#cviews button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.view === v)));
+  $("#ctalk").style.display = v === "talk" ? "" : "none";
+  $("#cdraft").style.display = v === "draft" ? "" : "none";
+  if (v === "talk") $("#msgs").scrollTop = 1e9;
+}
+document.querySelectorAll("#cviews button").forEach(b => b.onclick = () => setView(b.dataset.view));
+
+function setChat(d) {
+  const was = chat;
+  chat = d;
+  history.replaceState(null, "", "#chat-" + d.id);
+  $("#cempty").style.display = "none"; $("#cmain").style.display = "";
+  $("#ctitle").textContent = d.title;
+  const key = JSON.stringify([d.messages, d.error, d.busy && d.busy.kind]);
+  if (key !== drawn) { if (!was || was.messages.length !== d.messages.length) picks = {}; drawn = key; drawMsgs(); }
+  if (!editing) drawOutline();
+  drawDraft(was);
+  if (was && (was.title !== d.title || was.items.length !== d.items.length || !was.draft !== !d.draft)) loadChats();
+  const busy = !!d.busy;
+  $("#send").disabled = $("#cfill").disabled = $("#cwrite").disabled = busy;
+  $("#cwrite").className = d.draft ? "ghost" : "go";
+  $("#cwrite").textContent = d.draft ? "照大綱重寫一次" : "寫成完整故事";
+  document.querySelectorAll(".celapsed").forEach(n => n.textContent = busy ? elapsedText(d.busy.seconds) : "");
+  clearTimeout(chatTimer);
+  if (busy) chatTimer = setTimeout(pollChat, 1500);
+}
+const elapsedText = s => (s >= 60 ? Math.floor(s / 60) + " 分 " : "") + (s % 60) + " 秒";
+
+async function pollChat() {
+  const id = chat && chat.id;
+  try {
+    const r = await fetch("/api/chat?id=" + id);
+    const d = await r.json();
+    if (!chat || chat.id !== id) return;   // moved to another chat meanwhile
+    if (!r.ok) throw new Error(d.error);
+    const wrote = chat.busy && chat.busy.kind === "draft" && !d.busy;
+    setChat(d);
+    if (wrote && !d.error) { setView("draft"); $("#draft").scrollTop = 0; }
+  } catch { chatTimer = setTimeout(pollChat, 4000); }   // server restarting; keep trying
+}
+
+function thinkRow(text) {
+  const t = el("div", "think");
+  t.appendChild(el("span", "spin")); t.appendChild(el("span", null, text)); t.appendChild(el("span", "celapsed"));
+  const s = el("button", "linkb", "停止"); s.onclick = () => chatDo("stop", {}); t.appendChild(s);
+  return t;
+}
+function errorRow(retry) {
+  const e = el("div", "cerr"); e.appendChild(el("span", null, chat.error || "上一句還沒有得到回覆。"));
+  if (retry) { const b = el("button", "ghost", "再試一次"); b.onclick = async () => { await cliReady; chatDo("retry", { cmd: composeCmd("t") }); }; e.appendChild(b); }
+  return e;
+}
+
+const CHANGE = { add: "加上", update: "改成", remove: "刪掉" };
+function drawMsgs() {
+  const host = $("#msgs"); host.innerHTML = "";
+  const seed = el("div", "msg user", chat.seed.length > 700 ? chat.seed.slice(0, 700) + "…" : chat.seed); host.appendChild(seed);
+  chat.messages.forEach((m, i) => {
+    const last = i === chat.messages.length - 1;
+    const box = el("div", "msg " + m.role, m.text);
+    (m.questions || []).forEach((q, qi) => {
+      const w = el("div", "q"); w.appendChild(el("b", null, q.q));
+      q.options.forEach(o => {
+        const b = el("button", "opt", o);
+        b.setAttribute("aria-pressed", "false");
+        b.disabled = !last || !!chat.busy;
+        b.onclick = () => {
+          const on = !(picks[qi] && picks[qi].o === o);
+          picks[qi] = on ? { q: q.q, o } : undefined;
+          w.querySelectorAll(".opt").forEach(x => x.setAttribute("aria-pressed", String(on && x === b)));
+          $("#say").focus();
+        };
+        w.appendChild(b);
+      });
+      box.appendChild(w);
+    });
+    if (m.changes && m.changes.length) {
+      const d = el("details", "chg"); d.appendChild(el("summary", null, "大綱動了 " + m.changes.length + " 處"));
+      const ul = el("ul");
+      m.changes.forEach(c => { const s = SECTIONS.find(x => x.key === c.section); ul.appendChild(el("li", null, CHANGE[c.op] + "［" + (s ? s.name : c.section) + "］" + c.text)); });
+      d.appendChild(ul); box.appendChild(d);
+    }
+    host.appendChild(box);
+  });
+  const lastMsg = chat.messages[chat.messages.length - 1];
+  const unanswered = !lastMsg || lastMsg.role === "user";
+  if (chat.busy) host.appendChild(thinkRow(chat.busy.kind === "draft" ? "正在寫完整故事" : "在想"));
+  else if (chat.error || unanswered) host.appendChild(errorRow(unanswered));
+  host.scrollTop = 1e9;
+}
+
+function drawOutline() {
+  const host = $("#outl"), top = host.scrollTop; host.innerHTML = "";
+  SECTIONS.forEach(s => {
+    const items = chat.items.filter(i => i.section === s.key), cov = chat.coverage.find(c => c.key === s.key);
+    const sec = el("div", "osec"), h = el("div", "oh");
+    h.appendChild(el("h3", null, s.name));
+    h.appendChild(el("span", "cov" + (cov.ok ? " ok" : ""), cov.ok ? "夠了" : cov.have + "／" + cov.min));
+    const plus = el("button", "plus", "＋ 自己加"); plus.onclick = () => editBox(sec, "", t => ({ op: "add", section: s.key, text: t })); h.appendChild(plus);
+    sec.appendChild(h);
+    if (!cov.ok) sec.appendChild(el("div", "need", s.need));
+    items.forEach(i => {
+      const b = el("div", "oitem " + i.by); b.appendChild(el("div", null, i.text));
+      const bar = el("div", "ob"); bar.appendChild(el("span", "who", i.by === "user" ? "你決定的" : "AI 建議"));
+      const act = (name, fn) => { const x = el("button", null, name); x.onclick = fn; bar.appendChild(x); };
+      if (i.by === "ai") act("採用", () => chatDo("edit", { op: "accept", item: i.id }));
+      act("改", () => editBox(b, i.text, t => ({ op: "edit", item: i.id, text: t })));
+      act("丟掉", () => chatDo("edit", { op: "remove", item: i.id }));
+      b.appendChild(bar); sec.appendChild(b);
+    });
+    host.appendChild(sec);
+  });
+  host.scrollTop = top;
+}
+
+// Redraws are held off while a box is open, or polling would wipe the typing.
+function editBox(at, text, make) {
+  if (editing) return editing.focus();
+  const w = el("div", "oedit"), t = el("textarea"); t.value = text; w.appendChild(t);
+  const bar = el("div", "dbar"); bar.style.marginTop = "6px";
+  const ok = el("button", "ghost", "儲存"), no = el("button", "linkb", "取消");
+  ok.onclick = async () => { const e = editing; editing = null; if (!await chatDo("edit", make(t.value))) editing = e; };
+  no.onclick = () => { editing = null; drawOutline(); };
+  bar.appendChild(ok); bar.appendChild(no); w.appendChild(bar); at.appendChild(w);
+  editing = t; t.focus();
+}
+
+async function sendMsg() {
+  if (!chat || chat.busy) return;
+  const chosen = Object.values(picks).filter(Boolean).map(p => p.q + " → " + p.o);
+  const text = [...chosen, $("#say").value.trim()].filter(Boolean).join("\n");
+  if (!text) return $("#say").focus();
+  $("#send").disabled = true;
+  await cliReady;
+  if (await chatDo("say", { text, cmd: composeCmd("t") })) $("#say").value = "";
+  else $("#send").disabled = false;
+}
+$("#send").onclick = sendMsg;
+// Enter also confirms a word in a Chinese input method; that must not send.
+$("#say").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendMsg(); } });
+
+$("#cnew").onclick = async () => {
+  const seed = $("#seed").value.trim();
+  if (seed.length < 5) { $("#seed").focus(); return; }
+  const b = $("#cnew"); b.disabled = true;
+  try {
+    await cliReady; await flushDraft();
+    const d = await api("new", { seed, cmd: composeCmd("t") });
+    resetChatView(); setChat(d); setView("talk"); $("#seed").value = ""; loadChats();
+  } catch (e) { alert(e.message); } finally { b.disabled = false; }
+};
+$("#cfill").onclick = async () => { await cliReady; setView("talk"); chatDo("say", { text: "剩下的你決定。", fill: true, cmd: composeCmd("t") }); };
+$("#cwrite").onclick = async () => {
+  const lack = chat.coverage.filter(c => !c.ok).map(c => c.name);
+  if (lack.length && !confirm("大綱還缺：" + lack.join("、") + "。\n現在寫的話，這些會由 AI 自己補。要寫嗎？")) return;
+  await flushDraft(); await cliReady;
+  chatDo("draft", { cmd: composeCmd("s") });
+};
+
+// ── the written story ──
+function drawDraft(was) {
+  const t = $("#draft"), busy = !!chat.busy;
+  if (!was || was.draft !== chat.draft) { if (!draftDirty && t.value !== chat.draft) t.value = chat.draft; }
+  t.readOnly = busy;
+  t.placeholder = busy ? "" : "還沒有寫。先聊一聊，再按右上角的「寫成完整故事」。";
+  draftInfo();
+  $("#dundo").style.display = chat.undoable ? "" : "none";
+  $("#dundo").disabled = $("#drev").disabled = $("#dgo").disabled = busy || !chat.draft;
+  const st = $("#dstat"), mode = busy ? "b" + chat.busy.kind : chat.error;
+  if (st.dataset.mode !== mode) {
+    st.dataset.mode = mode; st.innerHTML = "";
+    if (busy) st.appendChild(thinkRow(chat.busy.kind === "draft" ? "正在寫，要幾分鐘。可以先去做別的事" : "在想"));
+    else if (chat.error) st.appendChild(errorRow(false));
+    if (st.firstChild) st.firstChild.style.marginBottom = "12px";
+  }
+  $("#daddbox").style.display = chat.additions.length ? "" : "none";
+  const ul = $("#dadd"); ul.innerHTML = ""; chat.additions.forEach(a => ul.appendChild(el("li", null, a)));
+}
+function draftInfo() { $("#dinfo").textContent = $("#draft").value.length.toLocaleString() + " 字" + (draftDirty ? " · 還沒存" : chat && chat.draft ? " · 已存檔" : ""); }
+
+async function flushDraft() {
+  clearTimeout(saveTimer);
+  if (!chat || !draftDirty) return true;
+  const text = $("#draft").value;
+  try {
+    const d = await api("save-draft", { id: chat.id, text });
+    chat.draft = d.draft; draftDirty = $("#draft").value !== text; draftInfo();
+    return true;
+  } catch (e) { $("#dinfo").textContent = "沒有存成：" + e.message; return false; }
+}
+$("#draft").addEventListener("input", () => { draftDirty = true; draftInfo(); clearTimeout(saveTimer); saveTimer = setTimeout(flushDraft, 1200); });
+addEventListener("beforeunload", e => { if (draftDirty) e.preventDefault(); });
+$("#dundo").onclick = async () => { if (await flushDraft()) chatDo("undo-draft", {}); };
+$("#drev").onclick = async () => {
+  const ask = $("#dask").value.trim(); if (!ask) return $("#dask").focus();
+  if (!await flushDraft()) return;
+  await cliReady;
+  if (await chatDo("draft", { ask, cmd: composeCmd("s") })) $("#dask").value = "";
+};
+$("#dgo").onclick = async () => {
+  if (!await flushDraft()) return;
+  if ($("#go").disabled) return alert("另一個劇本還在產生中，等它跑完，或先到「產生劇本」按停止。");
+  story.value = chat.draft; countChars();
+  showTab("run"); $("#go").click();
+};
+loadChats();
+
 // ── start / stop ────────────────────────────────────────────────────────────
 $("#go").onclick = async () => {
   if (story.value.trim().length < 50) return alert("故事太短了，至少要 50 個字。");
@@ -1404,6 +1853,7 @@ $("#go").onclick = async () => {
   $("#loglines").innerHTML = ""; $("#logspin").style.display = "inline-block";
   $("#go").disabled = true; $("#go").textContent = "執行中…";
   $("#stop").style.display = "block";
+  await cliReady;
 
   const r = await fetch("/api/run", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -1438,11 +1888,14 @@ function attach(id) {
 // is a same-document navigation: nothing reloads and attach() never runs.
 addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
-  if (id && id !== runId) location.reload();   // attach() sets the hash itself; ignore that
+  if (id && id !== runId && id !== "chat-" + (chat && chat.id)) location.reload();   // attach() sets the hash itself; ignore that
 });
 
 // Reconnect to a run still in flight after a reload (the server replays it).
-if (location.hash.length > 1) {
+if (location.hash.startsWith("#chat-")) {
+  openChat(location.hash.slice(6));
+} else if (location.hash.length > 1) {
+  showTab("run");
   $("#go").disabled = true; $("#go").textContent = "執行中…";
   $("#stop").style.display = "block";
   $("#logspin").style.display = "inline-block";
