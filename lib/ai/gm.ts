@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { extractStructuredJson } from "./structured-json";
 import type { ScenarioObjective } from "@/lib/game/objectives-def";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI, type AiTarget } from "@/lib/ai/provider";
 import { narrativeStyleBlock } from "@/lib/ai/style";
 import { computeExits, locationShortName, classifyChoiceLocation, clueObject, type LocationGraph, type LocationState } from "@/lib/game/locations";
 
@@ -888,9 +888,10 @@ async function* sseLines(body: ReadableStream<Uint8Array>): AsyncGenerator<strin
 }
 
 async function callOpenAICompatibleStream(
-  apiKey: string, model: string, system: string, user: string, baseUrl: string,
+  ai: AiTarget, system: string, user: string,
   onNarrationText: (text: string) => void,
 ): Promise<string> {
+  const { provider, model, apiKey, baseUrl } = ai;
   const controller = new AbortController();
   const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 50000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -901,20 +902,16 @@ async function callOpenAICompatibleStream(
     // first narration token and eats the Vercel wall. The server owns all game
     // mechanics — the GM only narrates — so reasoning buys nothing here, and it
     // is disabled by default. Admins can flip it per call site at /admin
-    // (lib/ai/settings.ts); the flag is DeepSeek-only, an OpenAI request 400s.
-    const provider = process.env.AI_PROVIDER ?? "deepseek";
+    // (lib/ai/settings.ts). Per-model request fields live in lib/ai/provider.ts.
     const reqStart = Date.now(); // for first-token latency below
-    const thinking = await thinkingFragment("gm", provider);
+    const params = await chatParams(ai, "gm", Number(process.env.AI_MAX_TOKENS) || 2000, 0.8);
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        max_tokens: Number(process.env.AI_MAX_TOKENS) || 2000,
-        temperature: 0.8,
         stream: true,
-        ...thinking,
+        ...params,
       }),
       signal: controller.signal,
     });
@@ -935,7 +932,7 @@ async function callOpenAICompatibleStream(
       if (piece) {
         if (!firstTokenLogged) {
           firstTokenLogged = true;
-          console.log(`[gm:latency] first content token in ${Date.now() - reqStart}ms (model=${model}, thinking=${provider !== "deepseek" ? "n/a" : "thinking" in thinking ? "disabled" : "enabled"})`);
+          console.log(`[gm:latency] first content token in ${Date.now() - reqStart}ms (model=${model}, thinking=${provider !== "deepseek" ? "n/a" : "thinking" in params ? "disabled" : "enabled"})`);
         }
         full += piece;
         filter.feed(piece);
@@ -1010,9 +1007,8 @@ export async function generateGMResponseStreaming(
   input: GMAIInput,
   onNarrationChunk: (text: string) => void,
 ): Promise<GMResponseWithChoices> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("gm");
+  const { provider, model, apiKey } = ai;
 
   const isEn = (input.scenarioLanguage ?? "").trim().toLowerCase().startsWith("en");
   const streamFallbackText = isEn
@@ -1048,9 +1044,6 @@ export async function generateGMResponseStreaming(
   // meaningful slice of the budget remains.
   const RETRY_BUDGET_MS = Number(process.env.AI_TIMEOUT_MS) || 50000; // per-attempt cap
   const turnStart = Date.now();
-  const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-  const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-  const baseUrl = baseOverride ?? defaultBase;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let streamed = "";
@@ -1062,7 +1055,7 @@ export async function generateGMResponseStreaming(
       if (provider === "anthropic") {
         raw = await callAnthropicStream(apiKey, model, systemPrompt, userMessage, chunkCb);
       } else {
-        raw = await callOpenAICompatibleStream(apiKey, model, systemPrompt, userMessage, baseUrl, chunkCb);
+        raw = await callOpenAICompatibleStream(ai, systemPrompt, userMessage, chunkCb);
       }
       const { narration, dataRaw } = splitNarrationAndData(raw);
       if (!narration) throw new Error("Empty GM narration");

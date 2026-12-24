@@ -21,7 +21,7 @@ import { extractStructuredJson } from "./structured-json";
 // file. Every objective is TEAM-WIDE: one character completing it satisfies
 // the whole party.
 import type { ScenarioObjective } from "@/lib/game/objectives-def";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 
 /** A trackable objective. Same shape as the creator-defined ScenarioObjective. */
 export type Objective = ScenarioObjective;
@@ -220,11 +220,11 @@ export async function callAI(
   /** Optional per-request HTTP timeout in ms. Omit for no timeout (default). */
   timeoutMs?: number,
 ): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  // Use AI_CLASSIFY_MODEL (fast non-thinking model) — objective checking is
-  // a simple classification task; a reasoning model wastes time and budget here.
-  const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
-  const apiKey = process.env.AI_API_KEY;
+  // This helper serves more than one logical call site, so the site is derived
+  // from the label the caller already passes.
+  const site = label.startsWith("scene-choices") ? "scene_choices" : "objectives";
+  const ai = await resolveAI(site);
+  const { provider, model, apiKey, baseUrl } = ai;
   if (!apiKey) {
     // Distinguishes "AI disabled / misconfigured" from a genuine empty verdict.
     console.warn(`[${label}] callAI skipped: AI_API_KEY is not set — returning empty result.`);
@@ -264,29 +264,22 @@ export async function callAI(
       return text;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     // Reasoning is off by default for these classification/JSON calls: the
     // hidden tokens compete with max_tokens and can produce an HTTP 200 with
-    // EMPTY content. Admin-toggleable per call site at /admin. This helper
-    // serves more than one logical call site, so the site is derived from the
-    // label the caller already passes.
-    const site = label.startsWith("scene-choices") ? "scene_choices" : "objectives";
-    const thinking = await thinkingFragment(site, provider);
+    // EMPTY content. Admin-toggleable per call site at /admin.
+    const params = await chatParams(ai, site, maxTokens, temperature);
+    const thinkingOn = provider === "deepseek" && !("thinking" in params);
 
-    // `thinking` is resolved ONCE and reused by the retry below, which flips it
-    // off. Returns the parsed body so the caller can inspect usage.
+    // `params` is resolved ONCE and reused by the retry below, which flips
+    // reasoning off. Returns the parsed body so the caller can inspect usage.
     const post = async (frag: Record<string, unknown>) => {
       const signal = makeSignal();
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          model,
           messages: [{ role: "system", content: system }, { role: "user", content: user }],
-          max_tokens: maxTokens,
-          temperature,
+          ...params,
           ...frag,
         }),
         ...(signal ? { signal } : {}),
@@ -294,7 +287,7 @@ export async function callAI(
       return res;
     };
 
-    let res = await post(thinking);
+    let res = await post({});
     if (!res.ok) {
       console.error(`[${label}] callAI HTTP ${res.status} ${res.statusText} (model=${model}) — returning empty result.`);
       return "";
@@ -311,10 +304,10 @@ export async function callAI(
     // anyway. This fires whatever the cause: an admin left the site's toggle
     // on, or the provider ignored our disable flag for this model.
     const burnedOnReasoning = Number(data.usage?.completion_tokens_details?.reasoning_tokens ?? 0);
-    if (!content && burnedOnReasoning > 0) {
+    if (!content && burnedOnReasoning > 0 && provider === "deepseek") {
       console.warn(
         `[${label}] callAI: reasoning consumed ${burnedOnReasoning}/${maxTokens} tokens and left no content ` +
-        `(thinking was ${Object.keys(thinking).length === 0 ? "ENABLED" : "explicitly disabled"} for site "${site}"). ` +
+        `(thinking was ${thinkingOn ? "ENABLED" : "explicitly disabled"} for site "${site}"). ` +
         `Retrying once with reasoning forced off.`
       );
       const retry = await post({ thinking: { type: "disabled" } });
@@ -327,7 +320,7 @@ export async function callAI(
 
     if (!content) {
       const choice = data.choices?.[0];
-      console.error(`[${label}] callAI got HTTP 200 but EMPTY content (model=${model}, provider=${provider}, thinking=${Object.keys(thinking).length === 0 ? "enabled" : "disabled"}). finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} apiError=${JSON.stringify(data.error ?? null)}. If finish_reason="length" or this model "thinks", maxTokens=${maxTokens} is too small; if the model name is wrong the provider may return an error/empty body.`);
+      console.error(`[${label}] callAI got HTTP 200 but EMPTY content (model=${model}, provider=${provider}, thinking=${thinkingOn ? "enabled" : "disabled"}). finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} apiError=${JSON.stringify(data.error ?? null)}. If finish_reason="length" or this model "thinks", maxTokens=${maxTokens} is too small; if the model name is wrong the provider may return an error/empty body.`);
     }
     return content;
   } catch (err) {

@@ -4,16 +4,15 @@ import { extractStructuredJson } from "./structured-json";
 // creator's description directive is expanded using the actual story history.
 
 import type { ScenarioEnding } from "@/lib/game/endings";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 import { narrativeStyleBlock } from "@/lib/ai/style";
 import type { LedgerEntry } from "@/lib/ai/gm";
 
 // ── AI call (same pattern as objectives.ts) ───────────────────────────────────
 
 async function callAI(system: string, user: string, maxTokens: number): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("ending_narration");
+  const { provider, model, apiKey, baseUrl } = ai;
   if (!apiKey) {
     console.warn("[ending-narration] missing AI_API_KEY");
     return "";
@@ -42,19 +41,13 @@ async function callAI(system: string, user: string, maxTokens: number): Promise<
       return content;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        max_tokens: maxTokens,
-        temperature: 0.7,
         // Reasoning off by default; admin-toggleable at /admin.
-        ...(await thinkingFragment("ending_narration", provider)),
+        ...(await chatParams(ai, "ending_narration", maxTokens, 0.7)),
       }),
     });
     if (!res.ok) throw new Error(`AI HTTP ${res.status}`);

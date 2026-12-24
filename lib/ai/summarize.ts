@@ -4,7 +4,7 @@
  * regardless of how long the game has been running.
  */
 
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 
 export interface LedgerEntry {
   turn: number;
@@ -21,8 +21,8 @@ export async function refreshStorySummary(
   scenarioTitle: string,
   language: string | null | undefined,
 ): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("summarize");
+  const { apiKey, baseUrl } = ai;
   if (!apiKey) return currentSummary ?? "";
 
   const langNote = language && language !== "auto"
@@ -58,30 +58,23 @@ ${logText}
 Respond with ONLY the 4 lines above, no extra text.`;
 
   try {
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
-    // Use AI_CLASSIFY_MODEL (fast non-thinking model) for this cheap summarisation
-    // call so it doesn't block behind a reasoning model's thinking time.
-    const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "user", content: prompt }],
-        max_tokens: 220,
-        temperature: 0.3,
-        // Explicit rather than relying on AI_CLASSIFY_MODEL being a
-        // non-thinking model. 220 max_tokens leaves ~no room for hidden
-        // thinking tokens anyway. Admin-toggleable at /admin.
-        ...(await thinkingFragment("summarize", provider)),
+        // 220 leaves ~no room for hidden thinking tokens. Admin-toggleable at /admin.
+        ...(await chatParams(ai, "summarize", 220, 0.3)),
       }),
     });
-    if (!res.ok) return currentSummary ?? "";
+    if (!res.ok) {
+      console.error(`[summarize] HTTP ${res.status} (model=${ai.model}) — keeping the previous summary.`);
+      return currentSummary ?? "";
+    }
     const data = await res.json();
     return data.choices?.[0]?.message?.content?.trim() ?? currentSummary ?? "";
-  } catch {
+  } catch (err) {
+    console.error(`[summarize] failed (model=${ai.model}) — keeping the previous summary:`, err instanceof Error ? err.message : err);
     return currentSummary ?? "";
   }
 }

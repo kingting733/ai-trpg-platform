@@ -13,7 +13,7 @@ import {
   CHOICE_COUNT,
 } from "@/lib/ai/gm";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 import {
   coerceLocationGraph,
   coerceLocationState,
@@ -118,9 +118,8 @@ async function generateOpening(
   characters: PartyMember[],
   language?: string | null
 ): Promise<OpeningScene> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  const model = process.env.AI_MODEL ?? "deepseek-chat";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("gm");
+  const { provider, model, apiKey, baseUrl } = ai;
 
   const partySize = characters.length;
   const charList = buildPartyRoster(characters);
@@ -168,7 +167,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
   // thinking and returned an empty string. JSON.parse("") then threw straight
   // into the silent catch below, which is why round 1 was ALWAYS the English
   // placeholder rather than occasionally.
-  const thinking = await thinkingFragment("gm", provider);
+  const params = await chatParams(ai, "gm", OPENING_MAX_TOKENS, 0.85);
 
   try {
     let raw = "";
@@ -190,18 +189,12 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
       const data = await res.json();
       raw = data.content?.[0]?.text?.trim() ?? "";
     } else {
-      const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "");
-      const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-      const baseUrl = baseOverride ?? defaultBase;
       const res = await fetch(`${baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify({
-          model,
           messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userMessage }],
-          max_tokens: OPENING_MAX_TOKENS,
-          temperature: 0.85,
-          ...thinking,
+          ...params,
         }),
       });
       const data = await res.json();
@@ -210,7 +203,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
         const choice = data.choices?.[0];
         console.error(
           `[opening] HTTP 200 but EMPTY content (model=${model}, provider=${provider}, ` +
-          `thinking=${Object.keys(thinking).length === 0 ? "enabled" : "disabled"}). ` +
+          `thinking=${provider !== "deepseek" ? "n/a" : "thinking" in params ? "disabled" : "enabled"}). ` +
           `finish_reason=${choice?.finish_reason} usage=${JSON.stringify(data.usage)} ` +
           `apiError=${JSON.stringify(data.error ?? null)}. ` +
           `reasoning_tokens at or near max_tokens=${OPENING_MAX_TOKENS} means reasoning ate the budget.`

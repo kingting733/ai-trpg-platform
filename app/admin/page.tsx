@@ -3,7 +3,8 @@ import { Lock } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import { AdminClient, AdminScenario, AdminRoom, DailyDraft } from "./AdminClient";
 import { coerceSeedConfig, type DailySeedConfig } from "@/lib/ai/daily-scenario";
-import { getThinkingStatus, type AiThinkingConfig } from "@/lib/ai/settings";
+import { currentSiteEnv, getAiStatus, type AiThinkingConfig } from "@/lib/ai/settings";
+import { hasLunaKey } from "@/lib/ai/provider";
 
 // Server-side gate: only users whose role = 'admin' may see this page. The data
 // fetch and the delete API routes are protected again by RLS + server checks.
@@ -93,7 +94,7 @@ export default async function AdminPage() {
 
   // Per-call-site AI reasoning switches. Falls back to "off everywhere" if the
   // ai_settings migration has not been applied yet, so the page still renders.
-  const aiStatus = await getThinkingStatus();
+  const aiStatus = await getAiStatus();
   const aiThinking: AiThinkingConfig = aiStatus.config;
 
   return (
@@ -104,6 +105,9 @@ export default async function AdminPage() {
       seedConfig={seedConfig}
       aiThinking={aiThinking}
       aiThinkingAvailable={aiStatus.available}
+      aiModel={aiStatus.model}
+      aiSiteEnv={currentSiteEnv()}
+      lunaKeySet={hasLunaKey()}
     />
   );
 }

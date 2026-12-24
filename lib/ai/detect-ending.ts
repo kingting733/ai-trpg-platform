@@ -2,7 +2,7 @@ import { extractStructuredJson } from "./structured-json";
 // Server-side only. Checks whether a player action + GM narration satisfies
 // one of the scenario's ending conditions.
 
-import { thinkingFragment } from "@/lib/ai/settings";
+import { chatParams, resolveAI } from "@/lib/ai/provider";
 
 export type EndingType = "best" | "normal" | "bad" | "failure";
 
@@ -18,11 +18,8 @@ const NULL_RESULT: EndingResult = { triggered: false, type: null, title: null, s
 const VALID_TYPES: EndingType[] = ["best", "normal", "bad", "failure"];
 
 async function callAI(system: string, user: string): Promise<string> {
-  const provider = process.env.AI_PROVIDER ?? "deepseek";
-  // Use AI_CLASSIFY_MODEL (fast non-thinking model) — ending detection is a
-  // simple yes/no classification and doesn't need a reasoning model.
-  const model = process.env.AI_CLASSIFY_MODEL ?? process.env.AI_MODEL ?? "deepseek-v4-flash";
-  const apiKey = process.env.AI_API_KEY;
+  const ai = await resolveAI("detect_ending");
+  const { provider, model, apiKey, baseUrl } = ai;
   if (!apiKey) {
     console.warn("[detect-ending] missing AI_API_KEY");
     return "{}";
@@ -51,20 +48,14 @@ async function callAI(system: string, user: string): Promise<string> {
       return content;
     }
 
-    const baseOverride = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
-    const defaultBase = provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com";
-    const baseUrl = baseOverride ?? defaultBase;
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
-        model,
         messages: [{ role: "system", content: system }, { role: "user", content: user }],
-        max_tokens: 900,
-        temperature: 0.1,
         // A JSON-classification call — reasoning is off by default and
         // admin-toggleable per call site at /admin (lib/ai/settings.ts).
-        ...(await thinkingFragment("detect_ending", provider)),
+        ...(await chatParams(ai, "detect_ending", 900, 0.1)),
       }),
     });
     if (!res.ok) throw new Error(`AI HTTP ${res.status}`);

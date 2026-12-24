@@ -3,7 +3,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { Check, X } from "lucide-react";
 import type { DailySeedConfig } from "@/lib/ai/daily-scenario";
-import { AI_CALL_SITES, THINKING_CACHE_TTL_MS, type AiThinkingConfig } from "@/lib/ai/settings";
+import { AI_CALL_SITES, THINKING_CACHE_TTL_MS, type AiModelChoice, type AiSiteEnv, type AiThinkingConfig } from "@/lib/ai/settings";
 
 export interface AdminScenario {
   id: string;
@@ -63,6 +63,9 @@ export function AdminClient({
   seedConfig: initialSeed,
   aiThinking: initialThinking,
   aiThinkingAvailable,
+  aiModel: initialModel,
+  aiSiteEnv,
+  lunaKeySet,
 }: {
   scenarios: AdminScenario[];
   rooms: AdminRoom[];
@@ -70,10 +73,15 @@ export function AdminClient({
   seedConfig: DailySeedConfig;
   aiThinking: AiThinkingConfig;
   aiThinkingAvailable: boolean;
+  aiModel: AiModelChoice;
+  aiSiteEnv: AiSiteEnv;
+  lunaKeySet: boolean;
 }) {
   const [tab, setTab] = useState<"scenarios" | "rooms" | "daily" | "ai">("scenarios");
   const [thinking, setThinking] = useState<AiThinkingConfig>(initialThinking);
   const [thinkingSaving, setThinkingSaving] = useState(false);
+  const [aiModel, setAiModel] = useState<AiModelChoice>(initialModel);
+  const [modelSaving, setModelSaving] = useState<AiModelChoice | null>(null);
   const [scenarios, setScenarios] = useState(initialScenarios);
   const pendingCount = scenarios.filter((s) => s.status === "pending").length;
   const [rooms, setRooms] = useState(initialRooms);
@@ -198,6 +206,25 @@ export function AdminClient({
       setError(e?.message ?? "儲存失敗");
     } finally {
       setThinkingSaving(false);
+    }
+  }
+
+  async function saveModel(model: AiModelChoice) {
+    setModelSaving(model); setError(null); setNotice(null);
+    try {
+      const res = await fetch("/api/admin/ai-settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) { setError(json?.error ?? "切換失敗"); return; }
+      setAiModel(model);
+      setNotice(`${aiSiteEnv === "production" ? "正式站" : "測試站"}已改用 ${model === "luna" ? "GPT-6 Luna" : "DeepSeek"}，最多約 ${Math.round(THINKING_CACHE_TTL_MS / 1000)} 秒後生效。`);
+    } catch (e: any) {
+      setError(e?.message ?? "切換失敗");
+    } finally {
+      setModelSaving(null);
     }
   }
 
@@ -416,13 +443,23 @@ export function AdminClient({
       )}
 
       {tab === "ai" ? (
-        <AiSettingsPanel
-          thinking={thinking}
-          setThinking={setThinking}
-          saving={thinkingSaving}
-          available={aiThinkingAvailable}
-          onSave={saveThinking}
-        />
+        <>
+          <AiModelPanel
+            model={aiModel}
+            siteEnv={aiSiteEnv}
+            lunaKeySet={lunaKeySet}
+            available={aiThinkingAvailable}
+            saving={modelSaving}
+            onChoose={saveModel}
+          />
+          <AiSettingsPanel
+            thinking={thinking}
+            setThinking={setThinking}
+            saving={thinkingSaving}
+            available={aiThinkingAvailable}
+            onSave={saveThinking}
+          />
+        </>
       ) : tab === "daily" ? (
         <DailyPanel
           pending={pendingDaily}
@@ -542,6 +579,61 @@ type SeedForm = {
   min_players: number; max_players: number; play_time_min: number; play_time_max: number;
   today_idea: string;
 };
+
+function AiModelPanel({
+  model, siteEnv, lunaKeySet, available, saving, onChoose,
+}: {
+  model: AiModelChoice;
+  siteEnv: AiSiteEnv;
+  lunaKeySet: boolean;
+  available: boolean;
+  saving: AiModelChoice | null;
+  onChoose: (m: AiModelChoice) => void;
+}) {
+  const siteName = siteEnv === "production" ? "正式站" : "測試站";
+  const options: Array<{ id: AiModelChoice; name: string; hint: string; blocked: string | null }> = [
+    { id: "default", name: "DeepSeek（預設）", hint: "平日 9:00–12:00、14:00–18:00 收雙倍價，其他時間半價。", blocked: null },
+    {
+      id: "luna", name: "GPT-6 Luna", hint: "全天同價。用 OpenAI API 的餘額，ChatGPT 月費不包含。",
+      blocked: lunaKeySet ? null : "要先在 Vercel 加入 OPENAI_API_KEY 並重新部署。",
+    },
+  ];
+  return (
+    <div className="bg-slate-800/50 border border-slate-700 rounded-xl p-5 mb-4">
+      <h2 className="text-white font-semibold mb-1">遊戲用哪個 AI</h2>
+      <p className="text-slate-400 text-sm mb-4">
+        只影響{siteName}。開場、說故事、建議行動、任務判斷、摘要和結局都會用選中的 AI；匯入劇本和每日劇本不變。
+      </p>
+      <div role="radiogroup" aria-label="遊戲用哪個 AI" className="grid gap-3 sm:grid-cols-2">
+        {options.map((o) => {
+          const on = model === o.id;
+          return (
+            <button
+              key={o.id}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              disabled={saving !== null || !available || (!on && o.blocked !== null)}
+              onClick={() => { if (!on) onChoose(o.id); }}
+              className={`text-left rounded-lg border px-4 py-3 transition-colors disabled:cursor-not-allowed ${
+                on ? "border-[#c9a96e] bg-[#c9a96e]/10" : "border-slate-700 hover:border-slate-500 disabled:opacity-60 disabled:hover:border-slate-700"
+              }`}
+            >
+              <span className="flex items-center justify-between gap-2 text-sm text-white">
+                {o.name}
+                <span className={`text-xs ${on ? "text-[#c9a96e]" : "text-slate-400"}`}>
+                  {saving === o.id ? (o.id === "luna" ? "測試連線中…" : "切換中…") : on ? "使用中" : ""}
+                </span>
+              </span>
+              <span className="block text-xs text-slate-400 mt-1 leading-relaxed">{o.hint}</span>
+              {o.blocked && <span className="block text-xs text-amber-300 mt-1 leading-relaxed">{o.blocked}</span>}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 function AiSettingsPanel({
   thinking, setThinking, saving, available, onSave,
