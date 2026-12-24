@@ -8,13 +8,13 @@ import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, InjurySeverity,
   resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
-  detectAttackTypeForTargets, detectNamedStrike, resolveFuzzyNpcTarget, findNamedNonCandidate, isBareNameLike, resolveSanCheck,
+  detectAttackTypeForTargets, detectNamedStrike, opensFire, resolveFuzzyNpcTarget, findNamedNonCandidate, isBareNameLike, resolveSanCheck,
   matchInjuredNpc,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
 import { refreshStorySummary } from "@/lib/ai/summarize";
-import { coerceEndings, evaluateEndings, type ScenarioEnding } from "@/lib/game/endings";
+import { coerceEndings, evaluateEndings, endingWaitingAt, type ScenarioEnding } from "@/lib/game/endings";
 import { generateEndingNarration } from "@/lib/ai/ending-narration";
 import {
   decomposeObjectives,
@@ -33,6 +33,8 @@ import {
   coerceLocationState,
   resolveTravelIntent,
   looksLikeTravel,
+  actsOnTheSpot,
+  searchNamesPlace,
   matchEvidence,
   performedClues,
   unshownClueObjects,
@@ -53,6 +55,9 @@ import {
   evaluateNpcPlacements,
   npcPlacementNode,
   evalUnlockConditions,
+  type ClueContext,
+  type LocationNode,
+  type LocationState,
   buildLocationBlock,
   locationShortName,
   resolveMoveTarget,
@@ -67,6 +72,7 @@ import {
   applyItemEvents,
   addEvidenceItem,
   buildInventoryBlock,
+  holdsFirearm,
   type InventoryItem,
 } from "@/lib/game/inventory";
 
@@ -397,6 +403,16 @@ export async function POST(request: Request) {
     mythosCast = cast;
   }
 
+  // === NO GUN, NO SHOT === Refused before anything is rolled or written, so
+  // the turn is not spent. The gun has to be in the party's bag first.
+  const armed = holdsFirearm(coerceInventory((room as any).inventory));
+  if (!armed && resolvedActor && !mythosCast && (forcedSkill === "firearms" || opensFire(actionText))) {
+    console.info(`[attack:no-gun] room=${roomId} actor=${resolvedActor.name} action=${JSON.stringify(actionText.slice(0, 60))}`);
+    return NextResponse.json({
+      error: "你手上沒有能開火的武器。先在故事裡找到並拿到它，或改用別的方式。（這次不會用掉你的回合）",
+    }, { status: 400 });
+  }
+
   // === ATOMIC TURN LEASE LOCK (Finding 2, Version 2B) ===
   // Acquired after all 400 validation refusals (e.g. Mythos cast errors) and
   // before any dice/HP/story_logs mutations. Self-expires in 75s (just above
@@ -440,7 +456,10 @@ export async function POST(request: Request) {
   const keywordAttackType = resolvedActor && !mythosCast
     ? detectAttackTypeForTargets(actionText, combatantNames)
     : null;
-  const attackType = keywordAttackType ?? namedStrike?.type ?? null;
+  const wordedAttackType = keywordAttackType ?? namedStrike?.type ?? null;
+  // Shooting words that are not the actor firing (「把他轟出去」「阻止他開槍」):
+  // with no gun in the party they can never be a shot.
+  const attackType = wordedAttackType === "ranged" && !armed ? null : wordedAttackType;
   const aimedAt = namedStrike?.target ?? null;
   if (namedStrike && !keywordAttackType) {
     console.info(`[attack:detect] actor=${resolvedActor?.name} named strike → ${namedStrike.type} at ${namedStrike.target}`);
@@ -762,9 +781,12 @@ export async function POST(request: Request) {
     // needed no check could never award a clue, so 「查看告示」 read the notice
     // aloud and recorded nothing.) A non-search check — picking a lock, talking
     // somebody round — still has to be passed.
-    if (resolvedActor && combatGraph && combatLocState && !looksLikeTravel(actionText) &&
+    if (resolvedActor && combatGraph && combatLocState && actsOnTheSpot(actionText, combatGraph, combatActorNode) &&
         checkKindOf(actionText, forcedSkill) !== "other") {
-      cluesPerformed = performedClues(actionText, combatGraph, combatLocState, combatActorNode).map((e) => e.id);
+      cluesPerformed = performedClues(actionText, combatGraph, combatLocState, combatActorNode, {
+        round: room.current_round, progress: combatObjProgress, roster: npcRoster,
+        npcsHere: evaluateNpcPlacements(combatGraph, combatLocState, room.current_round, combatObjProgress, combatActorNode, npcRoster),
+      }).map((e) => e.id);
     }
     roll = resolvedActor
       ? resolveAction(actionText, resolvedActor, sceneContext, forcedSkill, cluesPerformed.length > 0)
@@ -952,6 +974,27 @@ export async function POST(request: Request) {
     }
   };
 
+  // One merged player-visible line per batch; the GM ledger keeps per-node facts.
+  const announceUnlocks = async (nodes: LocationNode[], round: number): Promise<LedgerEntry[]> => {
+    if (nodes.length === 0) return [];
+    await admin.from("story_logs").insert({
+      room_id: roomId,
+      round_number: round,
+      entry_type: "system",
+      content: `🗺 新地點解鎖：${nodes.map((n) => locationShortName(n.name)).join("、")}`,
+    });
+    return nodes.map((n) => ({
+      turn: round,
+      type: "event" as const,
+      character: resolvedActor?.name ?? "Unknown",
+      fact: `解鎖新地點「${locationShortName(n.name)}」`,
+    }));
+  };
+  /** Clue rules as of now, at a node. */
+  const clueCtxAt = (node: string | null | undefined): ClueContext => ({
+    round: room.current_round, progress: objProgress, roster: npcRoster, npcsHere: npcsStandingAt(node ?? null),
+  });
+
   // Split-party: everything below is relative to the ACTING character's node.
   let actorNode: string | null = null;
   if (locationGraph && locState) {
@@ -965,17 +1008,27 @@ export async function POST(request: Request) {
         content: `👣 ${npcDisplayName(a.npc, npcRoster)} 追上來了。`,
       });
     }
+    // Doors open BEFORE the move is judged. Unlocks used to be re-evaluated only
+    // after travel, so a way out that opens "one round after arriving" refused
+    // the very player running for it, then opened behind the monster's strike.
+    {
+      const early = evaluateUnlocks(locationGraph, locState, room.current_round, objProgress);
+      if (early.unlocked.length) {
+        locationProgress = true;
+        locationLedgerEntries.push(...(await announceUnlocks(early.unlocked, room.current_round)));
+      }
+    }
     // A search that NAMES another location should relocate the ACTOR there
     // first, then search it — players expect "偵查 B" (while in A) to search B,
     // not A. Reuses the travel machinery below; if the named place is locked,
     // the normal soft-wall/unknown directives fire and nobody moves.
     // Handling a clue that is right HERE is never travel, even when its wording
     // resembles another place (「查看員工通道門上的告示」 → 員工休息室).
-    const searchElsewhere =
-      cluesPerformed.length === 0 &&
-      !looksLikeTravel(actionText) &&
-      isSearchAction &&
-      resolveTravelIntent(actionText, locationGraph, locState, actorNode) != null;
+    const travelWords = cluesPerformed.length === 0 && looksLikeTravel(actionText);
+    const searchTarget = cluesPerformed.length === 0 && !travelWords && isSearchAction
+      ? resolveTravelIntent(actionText, locationGraph, locState, actorNode)
+      : null;
+    const searchElsewhere = searchTarget != null && searchNamesPlace(actionText, searchTarget.node, locationGraph);
 
     // BARE-NAME TRAVEL: typing just a location's name ("1404門口" — what the
     // click-to-fill panel produces) has no travel verb, so it used to depend on
@@ -986,7 +1039,7 @@ export async function POST(request: Request) {
     // punctuation, at most 4 chars may remain — mentioning a place mid-sentence
     // still never teleports.
     let bareNameTravel = false;
-    if (cluesPerformed.length === 0 && !looksLikeTravel(actionText) && !searchElsewhere) {
+    if (cluesPerformed.length === 0 && !travelWords && !searchElsewhere) {
       const probe = resolveTravelIntent(actionText, locationGraph, locState, actorNode);
       if (probe) {
         let residue = actionText;
@@ -1003,7 +1056,7 @@ export async function POST(request: Request) {
           if (nm) residue = residue.split(nm).join("");
         }
         residue = residue.replace(/[\s，,。．.!！?？、:：;；「」『』()（）]/g, "");
-        bareNameTravel = residue.length <= 4;
+        bareNameTravel = residue.length <= 4 && (!isSearchAction || searchNamesPlace(actionText, probe.node, locationGraph));
       }
     }
 
@@ -1015,7 +1068,7 @@ export async function POST(request: Request) {
     //    adjacency: "go" only comes back for destinations reachable via open
     //    paths, container names resolve to their entry node, and hidden places
     //    never match at all.
-    if (looksLikeTravel(actionText) || searchElsewhere || bareNameTravel) {
+    if (travelWords || searchElsewhere || bareNameTravel) {
       const intent = resolveTravelIntent(actionText, locationGraph, locState, actorNode);
       if (intent) {
         if (intent.kind === "go") {
@@ -1095,10 +1148,10 @@ export async function POST(request: Request) {
       // Evidence lives where the ACTOR now stands (after any travel this turn).
       const matched = passedCheck
         ? [
-            ...matchEvidence(actionText, locationGraph, locState, isSearchAction, actorNode),
-            ...performedClues(actionText, locationGraph, locState, actorNode),
+            ...matchEvidence(actionText, locationGraph, locState, isSearchAction, actorNode, clueCtxAt(actorNode)),
+            ...performedClues(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode)),
           ]
-        : performedClues(actionText, locationGraph, locState, actorNode)
+        : performedClues(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode))
             .filter((e) => cluesPerformed.includes(e.id));
       const found = Array.from(new Map(matched.map((e) => [e.id, e])).values());
       for (const ev of found) {
@@ -1138,25 +1191,11 @@ export async function POST(request: Request) {
       }
     }
 
-    // 3. UNLOCKS — pure-code re-evaluation of every gated node. One merged
-    //    player-visible line; the GM ledger keeps per-node facts.
+    // 3. UNLOCKS — again, for whatever this move or find has just opened.
     const changes = evaluateUnlocks(locationGraph, locState, room.current_round, objProgress);
     if (changes.unlocked.length) {
       locationProgress = true;
-      await admin.from("story_logs").insert({
-        room_id: roomId,
-        round_number: room.current_round,
-        entry_type: "system",
-        content: `🗺 新地點解鎖：${changes.unlocked.map((n) => locationShortName(n.name)).join("、")}`,
-      });
-      for (const n of changes.unlocked) {
-        locationLedgerEntries.push({
-          turn: room.current_round,
-          type: "event",
-          character: resolvedActor?.name ?? "Unknown",
-          fact: `解鎖新地點「${locationShortName(n.name)}」`,
-        });
-      }
+      locationLedgerEntries.push(...(await announceUnlocks(changes.unlocked, room.current_round)));
     }
 
     // 4. NPC ENCOUNTERS — one-shot triggers that fire when conditions are met.
@@ -1634,6 +1673,30 @@ export async function POST(request: Request) {
         )
       : null;
 
+  // Somebody has reached the place an ending waits at, others have not: the GM
+  // must not wrap the story up on its own.
+  const party = sortedByDex.filter((c: any) => c.hp > 0 && c.san > 0);
+  const waitPlace = locationGraph && locState
+    ? endingWaitingAt(
+        coerceEndings(scenario?.endings), locState, locationGraph,
+        npcStateNow as Record<string, { alive: boolean }>, objProgress as Record<string, { done?: boolean }>,
+        room.current_round, npcRoster, party.map((c: any) => c.id),
+      )
+    : null;
+  const stillAway = waitPlace
+    ? party.filter((c: any) => positionOf(locState!, c.id, locationGraph!) !== waitPlace).map((c: any) => c.name)
+    : [];
+  const gatherNote = stillAway.length
+    ? `\nPARTY NOT TOGETHER: ${stillAway.join("、")} has not reached ${locationShortName(locationGraph!.nodes.find((n) => n.id === waitPlace)?.name ?? "")} yet. The story is NOT over: do not narrate anyone being finally safe, going home, or an epilogue.`
+    : "";
+
+  // The start place is never "arrived at"; the opening plays its first-visit
+  // beat. If that failed (AI down → placeholder opening), round 1 still can.
+  const startPlace = locationGraph?.nodes.find((n) => n.initial === "unlocked");
+  const startBeatNote = room.current_round <= 1 && startPlace?.on_enter && actorNode === startPlace.id
+    ? `\nSTARTING BEAT (GM-internal): the opening scene should already have shown this. If STORY SO FAR does not show it, make it happen now; if it does, do not repeat it: ${startPlace.on_enter}`
+    : "";
+
   // NPC status for the GM prompt — attach display names since state may be
   // keyed by stable id rather than name.
   const npcStatesForPrompt = Object.keys(npcStateNow).length
@@ -1742,7 +1805,7 @@ export async function POST(request: Request) {
     storyLogSoFar,
     npcStates: npcStatesForPrompt,
     objectiveDirective,
-    locationDirective,
+    locationDirective: locationDirective ? locationDirective + startBeatNote + gatherNote : locationDirective,
     inventoryDirective: buildInventoryBlock(inventory),
     pursuitDirective: chaseLines.length
       ? `PURSUIT (authoritative — narrate it):\n${chaseLines.map((l) => `- ${l}`).join("\n")}`
@@ -1808,6 +1871,16 @@ export async function POST(request: Request) {
       : null,
   };
 
+  /** The map as the NEXT actor will find it: a way out that opens with the new
+   *  round belongs on their buttons now. A copy — the real state changes at the
+   *  handoff. */
+  const mapForNext = (state: LocationState): LocationState => {
+    if (!locationGraph) return state;
+    const next: LocationState = { ...state, status: { ...state.status } };
+    evaluateUnlocks(locationGraph, next, nextRound, objProgress);
+    return next;
+  };
+
   // === SCENE-LOCKED CHOICES (split party) ===
   // When the next actor stands in a DIFFERENT location, their 3 choices are
   // generated by a SEPARATE micro-call whose entire context is THEIR scene —
@@ -1827,7 +1900,7 @@ export async function POST(request: Request) {
     const npcsHere = evaluateNpcPlacements(locationGraph, locState, room.current_round, objProgress, nextActorNode, npcRoster)
       .filter((ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false)
       .map((ref) => npcDisplayName(ref, npcRoster));
-    const openExits = computeExits(locationGraph, locState, nextActorNode).open;
+    const openExits = computeExits(locationGraph, mapForNext(locState), nextActorNode).open;
     const exitsOpen = openExits.map((n) => locationShortName(n.name));
     const exitsUnvisited = partitionExitsByNovelty(openExits, locState).fresh
       .map((n) => locationShortName(n.name));
@@ -1984,7 +2057,7 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           nextActorNode,
-          unshownClueObjects(locationGraph, locState, nextActorNode, shownText),
+          unshownClueObjects(locationGraph, locState, nextActorNode, shownText, clueCtxAt(nextActorNode)),
           sceneFallbacks,
         );
         if (sanitizedIso.kept > 0) {
@@ -2018,7 +2091,7 @@ export async function POST(request: Request) {
           locationGraph,
           locState,
           choicesNode,
-          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText) : undefined,
+          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText, clueCtxAt(choicesNode)) : undefined,
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
@@ -2281,7 +2354,7 @@ export async function POST(request: Request) {
             locationGraph,
             locState,
             newNextNode,
-            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration) : undefined,
+            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration, clueCtxAt(newNextNode)) : undefined,
             newFallbacks,
           ).choices;
     }
@@ -2297,7 +2370,7 @@ export async function POST(request: Request) {
           const st = npcStateEntry(ref, npcRoster, npcStateNow);
           return st?.alive !== false && isNpcHostile(st, coerceDisposition((resolveNpc(ref, scenarioNpcs) as any)?.disposition));
         });
-      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, locState, escapeNode).open, locState);
+      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, mapForNext(locState), escapeNode).open, locState);
       const way = fresh[0] ?? seen[0];
       if (enemyHere && way) {
         gmResponse.choices = [`逃往${locationShortName(way.name)}`, ...gmResponse.choices].slice(0, CHOICE_COUNT);
@@ -2311,8 +2384,8 @@ export async function POST(request: Request) {
       const at = positionOf(locState, nextActor.id, locationGraph);
       gmResponse.choices = gmResponse.choices.map((choice) => {
         const body = choice.replace(/^\s*[\[【][^\]】]*[\]】]\s*/, "");
-        return body !== choice && checkKindOf(body, null) !== "other" && !looksLikeTravel(body) &&
-          performedClues(body, locationGraph, locState!, at).length > 0 ? body : choice;
+        return body !== choice && checkKindOf(body, null) !== "other" && actsOnTheSpot(body, locationGraph, at) &&
+          performedClues(body, locationGraph, locState!, at, clueCtxAt(at)).length > 0 ? body : choice;
       });
     }
 
@@ -2350,6 +2423,16 @@ export async function POST(request: Request) {
     const inventoryChanged =
       evidenceAwardedThisTurn.length > 0 || invResult.added.length > 0 || invResult.removed.length > 0;
     inventory = invResult.next;
+    // A shot the server would refuse must not be a button.
+    if (!holdsFirearm(inventory) && gmResponse.choices.some((c) => opensFire(c) || /[\[【]射擊[\]】]/.test(c))) {
+      const at = locationGraph && locState && nextActor ? positionOf(locState, nextActor.id, locationGraph) : null;
+      const spare = at && locationGraph && locState
+        ? composeSceneChoices(locationGraph, locState, at, room.current_round, objProgress, npcRoster,
+            (ref) => npcStateEntry(ref, npcRoster, npcStateNow)?.alive !== false, 9)
+        : ["[聆聽] 貼著牆聽動靜", "[潛行] 貼著暗處挪動", "[偵查] 翻找角落的雜物"];
+      const keep = gmResponse.choices.filter((c) => !opensFire(c) && !/[\[【]射擊[\]】]/.test(c));
+      gmResponse.choices = [...keep, ...spare.filter((s) => !keep.includes(s))].slice(0, CHOICE_COUNT);
+    }
     if (inventoryChanged) {
       await admin.from("rooms").update({ inventory }).eq("id", roomId);
       for (const it of invResult.added) {
@@ -2602,6 +2685,10 @@ export async function POST(request: Request) {
     // creator defines no victory ending, we synthesise a default one from the
     // required objectives ("all key objectives done → victory") so the story can
     // still reach a satisfying close. Creator endings always win over it.
+    // Everyone still standing: an ending that depends on reaching a place waits
+    // until all of them are there.
+    const livingIds: string[] = sortedByDex.filter((c: any) => c.hp > 0 && c.san > 0).map((c: any) => c.id);
+    let waitingAt: string | null = null;
     if (!ending.triggered && !allDead) {
       const hasCreatorVictory = scenarioEndings.some(
         (e) => e.type === "victory" && e.condition.length > 0
@@ -2634,6 +2721,13 @@ export async function POST(request: Request) {
           sharedProgress as Record<string, { done?: boolean }>,
           room.current_round,
           npcRoster,
+          livingIds,
+        );
+        waitingAt = firedEnding || !locState ? null : endingWaitingAt(
+          effectiveEndings, locState, locationGraph,
+          npcStateNow as Record<string, { alive: boolean }>,
+          sharedProgress as Record<string, { done?: boolean }>,
+          room.current_round, npcRoster, livingIds,
         );
         if (firedEnding) {
           const endingFallback = {
@@ -2730,6 +2824,30 @@ export async function POST(request: Request) {
         entry_type: "system",
         content: `── 第 ${nextRound} 回合 ──`,
       });
+    }
+
+    // Ways that open with the new round (or with what the judge has just ruled)
+    // open NOW, so the next player sees them on the map before choosing.
+    if (locationGraph && locState) {
+      const opened = evaluateUnlocks(locationGraph, locState, nextRound, sharedProgress);
+      const facts = await announceUnlocks(opened.unlocked, nextRound);
+      if (facts.length) {
+        const { error: ledgerErr } = await admin.from("rooms").update({ story_ledger: [...ledgerToStore, ...facts] }).eq("id", roomId);
+        if (ledgerErr) console.error(`[locations] failed to save unlock facts for room=${roomId}:`, ledgerErr);
+      }
+      // Somebody is out, others are not. Said when it happens and once a round.
+      if (waitingAt && (nextRound !== room.current_round || travelDirective?.kind === "arrived")) {
+        const place = locationShortName(locationGraph.nodes.find((n) => n.id === waitingAt)?.name ?? "");
+        const missing = sortedByDex
+          .filter((c: any) => livingIds.includes(c.id) && positionOf(locState!, c.id, locationGraph) !== waitingAt)
+          .map((c: any) => c.name);
+        if (place && missing.length) {
+          await admin.from("story_logs").insert({
+            room_id: roomId, round_number: nextRound, entry_type: "system",
+            content: `⏳ 「${place}」還在等 ${missing.join("、")}。`,
+          });
+        }
+      }
     }
 
     const { error: handoffErr } = await admin.from("rooms").update({

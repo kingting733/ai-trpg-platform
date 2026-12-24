@@ -12,6 +12,7 @@ import {
   CHOICE_COUNT,
 } from "@/lib/ai/gm";
 import { resolveScenarioObjectives } from "@/lib/game/objectives-def";
+import { opensFire } from "@/lib/game/resolution";
 import { thinkingFragment } from "@/lib/ai/settings";
 import {
   coerceLocationGraph,
@@ -118,7 +119,10 @@ async function generateOpening(
   rules: string | null,
   gmContext: ScenarioGMContext | null,
   characters: PartyMember[],
-  language?: string | null
+  language?: string | null,
+  /** The place the party starts in. Nobody ever "arrives" there, so its
+   *  first-visit beat has to be played here or it never happens. */
+  start?: { name: string; desc: string; onEnter: string } | null,
 ): Promise<OpeningScene> {
   const provider = process.env.AI_PROVIDER ?? "deepseek";
   const model = process.env.AI_MODEL ?? "deepseek-chat";
@@ -135,11 +139,19 @@ async function generateOpening(
     ? `Use the "Opening Scene to narrate" above as the basis for your opening narration — expand it into a vivid 6-8 sentence scene, rich in atmosphere and sensory detail, that introduces all party members.`
     : `Write the opening scene. Describe the environment vividly in 6-8 sentences, rich in atmosphere and sensory detail, placing all party members in the world.`;
 
+  const startBlock = start
+    ? `\nSTARTING LOCATION (GM-internal instructions — play them, never quote or explain them): ${start.name}${start.desc ? ` — ${start.desc}` : ""}${
+        start.onEnter
+          ? `\nFIRST-VISIT BEAT — REQUIRED: this happens in THIS opening scene, on screen, before the scene ends. If it contains words somebody says, broadcasts or has written down, the players must hear or read those words exactly: ${start.onEnter}`
+          : ""
+      }\n`
+    : "";
+
   const systemPrompt = `You are an AI Game Master starting a multiplayer TRPG adventure called "${scenarioTitle}".
 ${langBlock}${objective ? `Objective: ${objective}` : ""}
 ${rules ? `Special Rules: ${rules}` : ""}
 ${gmCtxBlock}
-
+${startBlock}
 ${ROSTER_CONSTRAINT}
 
 PARTY ROSTER (${partySize} character${partySize > 1 ? "s" : ""}) — the only valid character names are: ${names}
@@ -366,19 +378,27 @@ export async function POST(request: Request) {
     sourceDocument: scenario.source_document ?? null,
   } : null;
 
+  const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
+  // The same node init-turns puts everyone on.
+  const openingNode = locationGraph
+    ? locationGraph.nodes.find((n) => n.id === initLocationState(locationGraph).current)
+    : undefined;
+
   const opening = await generateOpening(
     scenario?.title ?? "Unknown Scenario",
     scenario?.objective ?? null,
     scenario?.rules ?? null,
     gmContext,
     party,
-    scenario?.language ?? null
+    scenario?.language ?? null,
+    openingNode
+      ? { name: locationShortName(openingNode.name), desc: openingNode.desc, onEnter: openingNode.on_enter }
+      : null,
   );
 
   // Location state is now seeded deterministically by /init-turns. Never
   // overwrite an existing non-null location_state; only build a fallback in
   // memory if room.location_state is still null (legacy/direct calls).
-  const locationGraph = coerceLocationGraph((room as any).scenarios?.location_graph);
   const existingLocState =
     locationGraph && room.location_state != null
       ? coerceLocationState(room.location_state, locationGraph)
@@ -415,7 +435,8 @@ export async function POST(request: Request) {
     }
   }
   const sanitizedChoices = sanitizeChoices(
-    opening.choices,
+    // Nobody starts with a gun, and the server refuses a shot without one.
+    opening.choices.filter((c) => typeof c === "string" && !opensFire(c) && !/[\[【]射擊[\]】]/.test(c)),
     party.map((p) => p.name),
     locationGraph,
     effectiveLocState,

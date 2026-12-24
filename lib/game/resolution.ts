@@ -329,6 +329,18 @@ export function detectAttackType(text: string): AttackType | null {
   return null;
 }
 
+/** Words that say, beyond doubt, that a trigger is being pulled. Bare 轟 is left
+ *  out (「把他轟出去」 = throw him out). */
+const OPENS_FIRE_RE = /射擊|開槍|開火|射殺|扣下扳機|一槍|shoot|shot at|gun down|fire at|open fire/i;
+/** …but not by the actor, or not at all: 「阻止他開槍」「別開槍」「躲開槍口」. */
+const NOT_FIRING_RE = /不|別|勿|沒|阻止|制止|防止|避免|攔|勸|叫|讓|如果|要是|萬一|假裝|躲|閃|避|聽|問|趁|(?<![向對朝往])[他她]開|對方|誰/;
+
+/** Is the actor pulling a trigger here and now? Quoted speech is ignored. */
+export function opensFire(text: string): boolean {
+  return text.replace(QUOTED, "").split(CLAUSE_BREAK)
+    .some((clause) => OPENS_FIRE_RE.test(clause) && !NOT_FIRING_RE.test(clause));
+}
+
 /**
  * Attack detection for scenes with named combatants. A combatant NAME that
  * contains an attack keyword (殺人犯, 刺青師傅) must not turn every mention of

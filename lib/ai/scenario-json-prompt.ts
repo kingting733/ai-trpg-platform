@@ -15,7 +15,7 @@ import { IMPORT_GENRES, IMPORT_DIFFICULTIES } from "@/lib/ai/import-scenario";
 
 /** Bump when the prompt's contract changes materially. Shown to creators so a
  *  stale copy in someone's chat history is identifiable. */
-export const PROMPT_VERSION = "1.0";
+export const PROMPT_VERSION = "1.1";
 
 /** The six unlock terms evalTerm() actually supports (lib/game/locations.ts).
  *  An LLM inventing a seventh is the single most common import failure. */
@@ -82,25 +82,34 @@ const EXAMPLE = `{
         "id": "corridor", "name": "14樓走廊", "initial": "unlocked",
         "desc": "燈管接觸不良，地上有拖行痕跡。",
         "on_enter": "描述閃爍的燈與香灰味。",
-        "discovers": ["door"], "unlock": [], "evidence": []
+        "discovers": ["door"], "unlock": [],
+        "evidence": [
+          { "id": "e3", "name": "王伯的備用鑰匙", "how": "向王伯拿備用鑰匙", "tags": [], "when": [["item:e1"]],
+            "reveal_text": "一把磨得發亮的銅鑰匙，繫著褪色的紅繩。" }
+        ]
       },
       {
-        "id": "door", "name": "1404門口", "initial": "unlocked", "container": "flat1404",
+        "id": "door", "name": "1404門口", "initial": "discovered", "container": "flat1404",
         "desc": "門虛掩著，門縫透出暗紅色的光。",
-        "unlock": [], "discovers": [],
+        "locked_narration": "門後有人用力抵著，推不開。",
+        "unlock": [["visit:corridor"]], "discovers": [],
         "evidence": [
           { "id": "e1", "name": "發黃剪報", "how": "搜查門邊的鞋櫃", "tags": ["chen_identity"],
             "reveal_text": "剪報日期是 1985 年 7 月，標題寫著「祥安樓倫常慘案」。" }
         ]
       },
       {
-        "id": "shrine", "name": "1404神位", "initial": "unlocked", "container": "flat1404",
+        "id": "shrine", "name": "1404神位", "initial": "discovered", "container": "flat1404",
         "desc": "供桌上香灰堆得極厚，牌位只刻了一個「陳」字。",
-        "unlock": [], "discovers": [], "evidence": []
+        "unlock": [["visit:door"]], "discovers": [],
+        "evidence": [
+          { "id": "e2", "name": "未燒完的符紙", "how": "撿起香爐裡的符紙", "tags": ["ritual"],
+            "reveal_text": "符紙燒到一半，剩下的部分寫著四個名字，第五格是空的。" }
+        ]
       },
       {
         "id": "attic", "name": "閣樓", "initial": "hidden", "container": "flat1404",
-        "desc": "天花板暗門後的夾層，儀式的真正現場。",
+        "desc": "天花板暗門後的夾層，積灰上有新的腳印。",
         "locked_narration": "天花板看起來只是普通的石膏板。",
         "unlock": [["item:e1", "visit:shrine"]], "discovers": [], "evidence": []
       }
@@ -265,10 +274,15 @@ ${terms}
 
 【設計要點】
 - 起點只有一個：nodes 的第一個地點就是開場地點，initial 用 unlocked；其他地點不要一開始就 unlocked（自由移動時等於多個起點），用 discovered 加 unlock 條件或 hidden 加 discovers 帶到。需要條件才能進的用 discovered（並寫 locked_narration 解釋為什麼進不去）；
-  真正的祕密處用 hidden，並讓某個地點的 discovers 陣列指向它，或給它 unlock 條件。
+  真正的祕密處用 hidden。**不是 unlocked 的地點一定要有 unlock 條件**，否則玩家永遠進不去；discovers 只會讓地點以「進不去」的樣子出現在地圖上，不會開門。
+- 每個結局都要真的走得到：需要的證物不能鎖在要靠它才能打開的地方；失敗期限（round:N）要比最快的贏法寬鬆至少三分之一，而且 priority 要低於勝利結局。
+- 起點如果有敵對 NPC，他出現之前一定要有至少一個地點已經能去。
+- 結局條件裡的 visit:<地點> 代表「全隊（還活著的人）都到了」；一個人先到不會結束遊戲。
 - 證物的 reveal_text 只寫玩家拿到那一刻看到、讀到的東西（外觀、狀態、上面的字）；不寫它代表什麼、不說真相、不寫 NPC 的反應。地點的 desc 同理。
 - 證物的 how 是「玩家要做什麼才拿得到」。寫「搜查…」「翻查…」類的，玩家搜索成功就能拿到；
   寫特定動作（例如「撬開保險箱」）就必須做那個動作。這句話會被系統拿來比對玩家的行動文字。
+- 證物的 when（選填）是「什麼時候才拿得到」，寫法和 unlock 一樣；不寫就是一開始就拿得到。東西在還沒打開的玻璃後面、或 NPC 要先答應才肯給，就一定要寫（例如 [["objective:obj_break_glass"]]），不然玩家打「拿職員卡」就直接拿走了。
+- 玩家手上沒有槍就不能開槍。故事需要槍，就放一件名稱裡有「槍」的證物。
 - NPC 觸發事件（npc_encounters）在 when 成立的**那一回合**就觸發，預設「無論隊伍在哪裡」都會出現——這只適合電話、託夢、鬼魂這類真的能隨時找上門的情況。
   一般 NPC 請加 at（地點或區域 id）：條件成立後，等隊伍到了那裡他才現身；加 delay（回合數）可以讓他晚幾回合才來。
   ✗ 玩家在岩洞拿到日誌，鎮長下一回合出現在岩洞。✓ at 設鎮公所：玩家回到鎮公所時，鎮長已經在等。

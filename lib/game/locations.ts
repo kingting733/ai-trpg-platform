@@ -33,6 +33,10 @@ export interface EvidenceDef {
   tags: string[];
   /** How it can be obtained — matched against the player's action text. */
   how: string;
+  /** Optional gate (same grammar as a node's unlock): until it holds the item
+   *  cannot be obtained, whatever the player types — e.g. a card held by
+   *  somebody still behind the glass. Absent/empty = obtainable from the start. */
+  when?: UnlockTerm[][];
   /** Optional image revealed to the players the moment this evidence is awarded. */
   reveal_image?: string;
   /** Optional text revealed to the players the moment this evidence is awarded. */
@@ -159,6 +163,9 @@ export interface LocationState {
   status: Record<string, LocationStatus>;
   /** SHARED party knowledge: first visit BY ANYONE counts. */
   visited: string[];
+  /** WHO has been to each node (nodeId → character ids). Endings that depend on
+   *  reaching a place wait for the whole party — see partyGathered(). */
+  visited_by: Record<string, string[]>;
   /** Round on which ANYONE first entered each node (for after: gates). */
   entered_round: Record<string, number>;
   evidence_found: string[];
@@ -221,14 +228,18 @@ function coerceEvidence(v: unknown): EvidenceDef[] {
   if (!Array.isArray(v)) return [];
   return v
     .filter((e) => e && typeof e === "object" && asStr((e as any).id))
-    .map((e: any) => ({
-      id: asStr(e.id),
-      name: asStr(e.name) || asStr(e.id),
-      tags: asStrArr(e.tags),
-      how: asStr(e.how),
-      reveal_image: asStr(e.reveal_image) || undefined,
-      reveal_text: asStr(e.reveal_text) || undefined,
-    }))
+    .map((e: any) => {
+      const when = coerceUnlock(e.when);
+      return {
+        id: asStr(e.id),
+        name: asStr(e.name) || asStr(e.id),
+        tags: asStrArr(e.tags),
+        how: asStr(e.how),
+        ...(when.length ? { when } : {}),
+        reveal_image: asStr(e.reveal_image) || undefined,
+        reveal_text: asStr(e.reveal_text) || undefined,
+      };
+    })
     .slice(0, GRAPH_CAPS.evidence_per_node);
 }
 
@@ -404,6 +415,10 @@ export function validateLocationGraph(
         const kind = parts[0];
         if (kind === "visit" || kind === "after") {
           if (!ids.has(parts[1] ?? "")) warnings.push(`${context} 引用了不存在的地點 id：${term}`);
+          // Number("") is 0, so 「after:lake」 would silently mean something else.
+          if (kind === "after" && !(parts[2]?.trim() && Number.isFinite(Number(parts[2])))) {
+            warnings.push(`${context} 的 after 條件缺少回合數，永遠不會成立：${term}`);
+          }
         } else if (kind === "item") {
           if (!evidenceIds.has(parts[1] ?? "")) warnings.push(`${context} 引用了不存在的證物 id：${term}`);
         } else if (kind === "count") {
@@ -425,8 +440,15 @@ export function validateLocationGraph(
       if (!ids.has(ref)) warnings.push(`地點「${n.name}」的 discovers 引用了不存在的地點 id：${ref}`);
     }
     validateTerms(n.unlock, `地點「${n.name}」的解鎖條件`);
-    if (n.initial !== "unlocked" && n.unlock.length === 0 && !graph.nodes.some((m) => m.discovers.includes(n.id))) {
-      warnings.push(`地點「${n.name}」被鎖定但沒有任何解鎖條件，也沒有其他地點能發現它 — 玩家永遠到不了。`);
+    for (const e of n.evidence) if (e.when) validateTerms(e.when, `證物「${e.name}」的取得條件`);
+    if (n.initial !== "unlocked" && n.unlock.length === 0) {
+      // `discovers` only puts a place on the map as 🔒; it never opens it. This
+      // used to be exempted here, so a "discovered" dead end passed as fine.
+      warnings.push(
+        graph.nodes.some((m) => m.discovers.includes(n.id))
+          ? `地點「${n.name}」只靠 discovers 顯示在地圖上，但沒有 unlock 條件 — 玩家看得到、進不去。要讓人進去，請加 unlock（例如 visit:<上一個地點>）。`
+          : `地點「${n.name}」沒有任何解鎖條件，也沒有其他地點能發現它 — 玩家永遠到不了。`
+      );
     }
   }
 
@@ -513,6 +535,7 @@ export function initLocationState(graph: LocationGraph): LocationState {
     positions: {},
     status,
     visited: first ? [first.id] : [],
+    visited_by: {},
     entered_round: first ? { [first.id]: 1 } : {},
     evidence_found: [],
     stuck_counter: 0,
@@ -543,6 +566,14 @@ export function coerceLocationState(raw: any, graph: LocationGraph): LocationSta
     positions,
     status,
     visited: asStrArr(raw.visited).filter((id) => status[id] !== undefined),
+    visited_by:
+      raw.visited_by && typeof raw.visited_by === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.visited_by as Record<string, unknown>)
+              .filter(([k]) => status[k] !== undefined)
+              .map(([k, v]) => [k, asStrArr(v)])
+          )
+        : {},
     entered_round:
       raw.entered_round && typeof raw.entered_round === "object"
         ? Object.fromEntries(
@@ -638,7 +669,7 @@ function condSatisfied(
 // simply return false against these empties, which is the safe "still locked"
 // default for a scenario that gates on evidence it has no location system for.
 const EMPTY_LOCATION_STATE: LocationState = {
-  current: null, positions: {}, status: {}, visited: [], entered_round: {}, evidence_found: [],
+  current: null, positions: {}, status: {}, visited: [], visited_by: {}, entered_round: {}, evidence_found: [],
   stuck_counter: 0, encounters_fired: [], encounters_armed: {}, npc_moves: {}, npc_chases: {}, clues_shown: [],
 };
 const EMPTY_LOCATION_GRAPH: LocationGraph = {
@@ -902,11 +933,25 @@ export function applyActorMove(
   if (!state.positions) state.positions = {};
   state.positions[characterId] = nodeId;
   state.current = nodeId; // legacy mirror
+  if (!state.visited_by) state.visited_by = {};
+  const beenHere = state.visited_by[nodeId] ?? (state.visited_by[nodeId] = []);
+  if (!beenHere.includes(characterId)) beenHere.push(characterId);
   if (state.visited.includes(nodeId)) return { firstVisit: false, discovered: [] };
   state.visited.push(nodeId);
   state.entered_round[nodeId] = currentRound;
   const discovered = applyDiscovers(graph, state, nodeId);
   return { firstVisit: true, discovered };
+}
+
+/** Has the WHOLE party (living members only) made it to this place? Nobody may
+ *  still be on the way: if one stands there, all must. When nobody stands there
+ *  any more, everyone must have been there at some point. */
+export function partyGathered(state: LocationState, graph: LocationGraph, nodeId: string, members: string[]): boolean {
+  if (members.length === 0) return state.visited.includes(nodeId);
+  const there = members.filter((id) => positionOf(state, id, graph) === nodeId);
+  if (there.length > 0) return there.length === members.length;
+  const start = graph.nodes.find((n) => n.initial === "unlocked")?.id;
+  return nodeId === start || members.every((id) => state.visited_by?.[nodeId]?.includes(id));
 }
 
 /** Solo-combat rule: a hostile NPC attacks only characters located at ITS node
@@ -1312,6 +1357,35 @@ export function looksLikeTravel(actionText: string): boolean {
   return TRAVEL_RE.test(actionText);
 }
 
+/** Verbs for stepping up to something in the same room. */
+const APPROACH_RE = /走過去|行過去|走上前|走近|行近|行埋|靠近|走到|行到|走向|步向|過去|上前/g;
+
+/** Is this done where the actor already stands? 「走近查看告示」 steps up to a
+ *  notice in the room — it used to count as travel, so it neither moved anyone
+ *  nor read the notice. Still travel when it names another place in full
+ *  (「走到熊貓館查看告示」). */
+export function actsOnTheSpot(actionText: string, graph: LocationGraph, atNode: string | null | undefined): boolean {
+  if (!looksLikeTravel(actionText)) return true;
+  if (looksLikeTravel(actionText.replace(APPROACH_RE, ""))) return false;
+  const text = actionText.toLowerCase();
+  return !graph.nodes.some((n) => n.id !== atNode && text.includes(shortName(n.name).toLowerCase())) &&
+    !graph.containers.some((c) => entryNodeOf(graph, c.id)?.id !== atNode && text.includes(shortName(c.name).toLowerCase()));
+}
+
+/** Does a SEARCH really name this place? A place is named by the end of its
+ *  name (「搜查餐廳」 = 海龍王餐廳), not by a word it happens to start with:
+ *  「檢查員工通道」 used to walk the player into 員工休息室. */
+export function searchNamesPlace(actionText: string, node: LocationNode, graph: LocationGraph): boolean {
+  const text = actionText.toLowerCase();
+  const names = [node.name, ...graph.containers.filter((c) => entryNodeOf(graph, c.id)?.id === node.id).map((c) => c.name)];
+  return names.some((name) => {
+    const sn = shortName(name).toLowerCase();
+    if (!sn) return false;
+    if (text.includes(sn)) return true;
+    return (sn.match(/[㐀-鿿]+/g) ?? []).some((run) => run.length >= 2 && text.includes(run.slice(-2)));
+  });
+}
+
 // ── Choice ↔ scene binding ────────────────────────────────────────────────────
 // A suggested choice may legitimately name a place OTHER than the acting
 // character's own node — but ONLY as a travel destination. "Go to the living
@@ -1428,12 +1502,19 @@ function howIsGenericSearch(how?: string): boolean {
 
 const CLUE_VERB_RE = /^(?:用手電筒|仔細|小心|認真)*(?:查看|翻看|翻查|搜查|檢查|觀察|閱讀|撿起|拾起|拿起|拿走|拿取|取下|取走|取得|撬開|打開|掀開|向|照|翻|看|讀|搜|撿|拿|取|撬|查)+/;
 const CLUE_PLACE_RE = /^.{1,4}?[上下旁邊後前裡內中](?=.{2,}$)/;
-const CLUE_TOUCH_RE = /撿|拾|拿|取|執|攞|看|睇|望|查|翻|讀|閱|照|搜|撬|打開|掀|摸|檢|觀察|研究|收起|帶走|抄|拍|pick|take|grab|read|look|examin|inspect|search|open/i;
+const CLUE_TOUCH_RE = /走近|靠近|行近|撿|拾|拿|取|執|攞|看|睇|望|查|翻|讀|閱|照|搜|撬|打開|掀|摸|檢|觀察|研究|收起|帶走|抄|拍|pick|take|grab|read|look|examin|inspect|search|open/i;
+const CLUE_REFUSE_RE = /不要|不去|不想|不看|不拿|不碰|不理|別|唔好|唔去|唔理/;
 const CLUE_NOT_ME_RE = /不要|不去|不想|不看|不拿|不碰|不理|別|唔好|唔去|唔理|問|叫|請|告訴|說|講|談/;
+
+/** 取得方式 without its closing full stop: 「翻查日結簿。」 made the object
+ *  「日結簿。」, which no player ever types. */
+function plainHow(how: string | undefined): string {
+  return (how ?? "").trim().replace(/[。．.!！?？…；;，,\s]+$/, "");
+}
 
 /** The thing a clue's 取得方式 acts on, e.g. 撿起湖邊的殘頁 → 殘頁. "" if none. */
 export function clueObject(how: string): string {
-  const h = (how ?? "").trim();
+  const h = plainHow(how);
   if (!h) return "";
   const tail = h.split(/[的之]/).pop()!.trim();
   const noVerb = (tail === h ? h.replace(CLUE_VERB_RE, "") : tail).trim();
@@ -1449,6 +1530,30 @@ function namesObject(text: string, obj: string): boolean {
   return text.includes(obj) || (obj.length >= 4 && (text.includes(obj.slice(-3)) || text.includes(obj.slice(-2))));
 }
 
+/** What is needed to judge whether a clue can be had right now. */
+export interface ClueContext {
+  round: number;
+  progress: ObjectiveProgressLike;
+  roster?: NpcRef[];
+  /** NPC refs standing at the actor's node. */
+  npcsHere?: string[];
+}
+
+/** Can this clue be obtained at all right now? No while its own `when` is
+ *  unmet, nor while the roster NPC it must be got from is somewhere else. */
+export function clueAvailable(e: EvidenceDef, graph: LocationGraph, state: LocationState, ctx?: ClueContext): boolean {
+  if (!ctx) return !e.when?.length;
+  if (e.when?.length && !condSatisfied(e.when, state, graph, ctx.round, ctx.progress)) return false;
+  const roster = ctx.roster ?? [];
+  const how = (e.how ?? "").trim();
+  if (!ctx.npcsHere || !CLUE_HELD_RE.test(how)) return true;
+  const holder = roster.filter((n) => n.name && how.includes(n.name)).sort((a, b) => b.name.length - a.name.length)[0];
+  if (!holder) return true;
+  const key = npcStateKey(holder.name, roster);
+  const placed = graph.npc_placements.some((p) => npcStateKey(p.npc, roster) === key);
+  return !placed || ctx.npcsHere.some((ref) => npcStateKey(ref, roster) === key);
+}
+
 /** Clues whose 取得方式 this action PERFORMS: the player handles the very object
  *  the creator named. Those need no dice. Conservative — a negation, a question
  *  to somebody, or an object shared by two unfound clues matches nothing. */
@@ -1457,16 +1562,32 @@ export function performedClues(
   graph: LocationGraph,
   state: LocationState,
   atNode: string | null | undefined,
+  ctx?: ClueContext,
 ): EvidenceDef[] {
   const node = graph.nodes.find((n) => n.id === atNode);
   const text = actionText.trim();
   if (!node || !text) return [];
   const unfound = node.evidence.filter((e) => e.how?.trim() && !state.evidence_found.includes(e.id));
-  const exact = unfound.filter((e) => text.includes(e.how.trim()));
-  if (exact.length) return exact;
-  if (!CLUE_TOUCH_RE.test(text) || CLUE_NOT_ME_RE.test(text)) return [];
-  const hits = unfound.filter((e) => namesObject(text, clueObject(e.how)));
-  return hits.length === 1 ? hits : [];
+  const exact = unfound.filter((e) => plainHow(e.how) && text.includes(plainHow(e.how)));
+  if (exact.length) return exact.filter((e) => clueAvailable(e, graph, state, ctx));
+  if (CLUE_REFUSE_RE.test(text)) return [];
+  const touching = CLUE_TOUCH_RE.test(text);
+  const requesting = /要|索|借|討|交/.test(text);
+  if (!touching && !requesting) return [];
+  const asking = CLUE_NOT_ME_RE.test(text);
+  // Asking for something IS the way to get what somebody holds — provided the
+  // person named is the one holding it, or at least is here.
+  const named = (ctx?.roster ?? []).filter((n) => n.name && text.includes(n.name));
+  const hits = unfound.filter((e) => {
+    if (!namesObject(text, clueObject(e.how))) return false;
+    const held = CLUE_HELD_RE.test(e.how.trim());
+    if (!touching && !held) return false;
+    if (!asking) return true;
+    if (!held) return false;
+    return named.every((n) => e.how.includes(n.name) ||
+      (ctx?.npcsHere ?? []).some((ref) => npcStateKey(ref, ctx!.roster ?? []) === npcStateKey(n.name, ctx!.roster ?? [])));
+  });
+  return hits.length === 1 ? hits.filter((e) => clueAvailable(e, graph, state, ctx)) : [];
 }
 
 // ── What the players can SEE of a clue ───────────────────────────────────────
@@ -1484,7 +1605,7 @@ const CLUE_SPOT_RE = /[底下後裡內旁]$/;
 interface ClueSight { id: string; object: string; phrase: string; spot: boolean }
 
 function clueSight(e: EvidenceDef): ClueSight | null {
-  const how = (e.how ?? "").trim();
+  const how = plainHow(e.how);
   const object = clueObject(how);
   if (!object || CLUE_HIDDEN_RE.test(how) || CLUE_HELD_RE.test(how)) return null;
   const phrase = how.replace(CLUE_VERB_RE, "").trim();
@@ -1501,11 +1622,13 @@ export function undescribedSights(
   npcRoster: NpcRef[] = [],
   npcsHere: string[] = [],
 ): ClueSight[] {
+  // Something still out of reach (`when` unmet) is not volunteered as scenery.
+  // No round/objective context here, so any gate at all counts as unmet.
   const node = graph.nodes.find((n) => n.id === nodeId);
   if (!node) return [];
   const here = new Set(npcsHere.map((ref) => npcDisplayName(ref, npcRoster)));
   return node.evidence
-    .filter((e) => !state.evidence_found.includes(e.id) && !state.clues_shown.includes(e.id))
+    .filter((e) => !e.when?.length && !state.evidence_found.includes(e.id) && !state.clues_shown.includes(e.id))
     .map(clueSight)
     .filter((s): s is ClueSight => !!s && !npcRoster.some((n) => n.name && s.phrase.includes(n.name) && !here.has(n.name)));
 }
@@ -1558,8 +1681,11 @@ export function unshownClueObjects(
   state: LocationState,
   nodeId: string | null | undefined,
   shownText: string,
+  ctx?: ClueContext,
 ): string[] {
-  const known = (e: EvidenceDef) => state.evidence_found.includes(e.id) || state.clues_shown.includes(e.id);
+  // Shown but out of reach (behind the glass) is not a button either.
+  const known = (e: EvidenceDef) => state.evidence_found.includes(e.id) ||
+    (state.clues_shown.includes(e.id) && clueAvailable(e, graph, state, ctx));
   const here = graph.nodes.find((n) => n.id === nodeId)?.evidence ?? [];
   const visibleHere = here.filter(known).map((e) => clueObject(e.how)).filter(Boolean);
   const objects = [
@@ -1640,13 +1766,14 @@ export function matchEvidence(
   graph: LocationGraph,
   state: LocationState,
   isSearch: boolean,
-  atNode?: string | null
+  atNode?: string | null,
+  ctx?: ClueContext,
 ): EvidenceDef[] {
   const scene = atNode ?? state.current;
   if (!scene) return [];
   const node = graph.nodes.find((n) => n.id === scene);
   if (!node) return [];
-  const unfound = node.evidence.filter((e) => !state.evidence_found.includes(e.id));
+  const unfound = node.evidence.filter((e) => !state.evidence_found.includes(e.id) && clueAvailable(e, graph, state, ctx));
   if (unfound.length === 0) return [];
   const a = actionText.toLowerCase();
 
@@ -1728,6 +1855,10 @@ export function composeSceneChoices(
   //    Only once the story has shown its object (see clues_shown).
   for (const how of (node?.evidence ?? [])
     .filter((e) => !state.evidence_found.includes(e.id) && state.clues_shown.includes(e.id))
+    .filter((e) => clueAvailable(e, graph, state, {
+      round: currentRound, progress: objectiveProgress, roster: npcRoster,
+      npcsHere: evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, nodeId, npcRoster),
+    }))
     .map((e) => e.how.trim())
     .filter(Boolean)) {
     out.push(`[偵查] ${clip(how)}`);
@@ -1818,7 +1949,18 @@ export function buildLocationBlock(
     } else {
       lines.push(`CURRENT LOCATION: ${crumb}${current.desc ? ` — ${current.desc}` : ""}`);
     }
-    const unfound = current.evidence.filter((e) => !state.evidence_found.includes(e.id));
+    const clueCtx: ClueContext = {
+      round: currentRound, progress: objectiveProgress, roster: npcRoster,
+      npcsHere: evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, current.id, npcRoster),
+    };
+    const allUnfound = current.evidence.filter((e) => !state.evidence_found.includes(e.id));
+    const unfound = allUnfound.filter((e) => clueAvailable(e, graph, state, clueCtx));
+    const outOfReach = allUnfound.filter((e) => !unfound.includes(e));
+    if (outOfReach.length) {
+      lines.push(
+        `NOT OBTAINABLE YET (GM-internal — the system refuses these for now): ${outOfReach.map((e) => e.name).join("、")}. If the player tries for one, narrate an in-world reason it is still out of reach; never narrate them getting it.`
+      );
+    }
     if (unfound.length) {
       lines.push(
         `EVIDENCE OBTAINABLE HERE (GM-internal; do NOT volunteer what any of it says or means — the system awards it): ${unfound

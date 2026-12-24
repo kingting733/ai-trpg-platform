@@ -366,8 +366,15 @@ export function extractFirstJSON(s: string): string {
   const start = s.indexOf("{");
   if (start === -1) return s;
   let depth = 0;
+  let inString = false; // a brace inside text (「請按 } 鍵」) closes nothing
   for (let i = start; i < s.length; i++) {
-    if (s[i] === "{") depth++;
+    if (inString) {
+      if (s[i] === "\\") i++;
+      else if (s[i] === '"') inString = false;
+      continue;
+    }
+    if (s[i] === '"') inString = true;
+    else if (s[i] === "{") depth++;
     else if (s[i] === "}") {
       depth--;
       if (depth === 0) return s.slice(start, i + 1);
