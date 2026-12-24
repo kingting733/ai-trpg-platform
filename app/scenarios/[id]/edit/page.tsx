@@ -2,7 +2,7 @@
 import { StoryRelations } from "@/components/StoryRelations";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { Lock, ArrowLeft, Map, Theater, Sparkles } from "lucide-react";
 import type { NpcEntry } from "@/lib/ai/gm";
 import { CoverImageUpload } from "@/components/CoverImageUpload";
@@ -90,7 +90,7 @@ export default function EditScenarioPage({ params }: { params: { id: string } })
   useEffect(() => {
     async function load() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) { router.push("/login"); return; }
 
       const { data } = await supabase
@@ -178,7 +178,7 @@ export default function EditScenarioPage({ params }: { params: { id: string } })
     setSuccess(null);
 
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
 
     const tagList = tags.split(",").map((t) => t.trim()).filter(Boolean);

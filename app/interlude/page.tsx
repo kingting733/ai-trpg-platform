@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeftRight, ArrowRight, BookOpen, Check, MessageCircle, Moon, Sparkles, Swords, X, type LucideIcon } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import {
   INTERLUDE_MISSIONS,
   INTERLUDE_WEEKLY_GROWTH_CAP,
@@ -84,7 +84,7 @@ export default function InterludePage() {
 
   async function load() {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
     const [{ data: u }, { data: cardRows }, { data: missions }, { data: inRooms }, { data: hist }] = await Promise.all([
       supabase.from("users").select("points").eq("id", user.id).single(),

@@ -6,7 +6,10 @@ import { NavbarLinks } from "./NavbarLinks";
 
 export async function Navbar() {
   const supabase = createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  // Checks the token's signature without a trip to the auth server: this runs on
+  // every page and only decides which links to show.
+  const { data: auth } = await supabase.auth.getClaims();
+  const user = auth?.claims;
 
   let username: string | null = null;
   let isAdmin = false;
@@ -14,7 +17,7 @@ export async function Navbar() {
     const { data } = await supabase
       .from("users")
       .select("username, role")
-      .eq("id", user.id)
+      .eq("id", user.sub)
       .single();
     username = data?.username ?? user.email ?? null;
     isAdmin = data?.role === "admin";

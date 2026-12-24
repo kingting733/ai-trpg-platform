@@ -2,7 +2,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 interface Player {
   user_id: string;
@@ -34,15 +34,14 @@ export default function LobbyPage({ params }: { params: { id: string } }) {
 
   const fetchData = useCallback(async () => {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
     setCurrentUserId(user.id);
 
-    const { data: roomData } = await supabase
-      .from("rooms")
-      .select("*")
-      .eq("id", params.id)
-      .single();
+    const [{ data: roomData }, { data: rpData }] = await Promise.all([
+      supabase.from("rooms").select("*").eq("id", params.id).single(),
+      supabase.from("room_players").select("user_id").eq("room_id", params.id),
+    ]);
     if (!roomData) { router.push("/play/hub"); return; }
     setRoom(roomData);
 
@@ -50,11 +49,6 @@ export default function LobbyPage({ params }: { params: { id: string } }) {
       router.push(`/rooms/${params.id}/select-card`);
       return;
     }
-
-    const { data: rpData } = await supabase
-      .from("room_players")
-      .select("user_id")
-      .eq("room_id", params.id);
 
     const userIds = (rpData ?? []).map((r: { user_id: string }) => r.user_id);
     if (userIds.length === 0) { setPlayers([]); return; }

@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { CardRollReveal, RevealCard } from "@/components/CardRollReveal";
 import { CardDetail, CardFace, RARITY, type CharacterCard as BaseCard } from "@/components/InvestigatorCard";
 import { Dices } from "lucide-react";
@@ -40,7 +40,7 @@ export default function CharactersPage() {
 
   async function loadCards() {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
     const { data } = await supabase
       .from("character_cards")

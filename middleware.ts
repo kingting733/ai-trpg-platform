@@ -55,8 +55,11 @@ export async function middleware(request: NextRequest) {
     }
   );
 
-  // Refresh session cookie on every request.
-  const { data: { user } } = await supabase.auth.getUser();
+  // Refreshes an expired session cookie, then checks the token's signature here
+  // instead of asking the auth server on every request. This only decides who is
+  // sent to /login; API routes and /admin still ask the auth server.
+  const { data } = await supabase.auth.getClaims();
+  const user = data?.claims;
 
   const { pathname } = request.nextUrl;
 

@@ -10,7 +10,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 
 export function JoinRoomModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const router = useRouter();
@@ -36,7 +36,7 @@ export function JoinRoomModal({ open, onClose }: { open: boolean; onClose: () =>
     setError(null);
 
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login?next=/play/hub"); return; }
 
     const { data: room, error: roomError } = await supabase

@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState, useCallback, useRef, useMemo, type CSSProperties, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { currentSkillValue, SKILL_KEY_BY_ZH, SKILL_ZH_BY_KEY } from "@/lib/game/skills";
 import { endingAllowsGrowth } from "@/lib/game/endings";
 import { MYTHOS_SPELLS, MYTHOS_ZH_BY_KEY, MYTHOS_KEY_BY_ZH, MYTHOS_MP_COST, mythosSuccessRate } from "@/lib/game/mythos";
@@ -197,19 +197,18 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
 
   const loadAll = useCallback(async (): Promise<RoomSnapshot | null> => {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return null; }
 
-    const { data: roomData } = await supabase.from("rooms").select("*").eq("id", params.id).single();
-    if (!roomData) { router.push("/play/hub"); return null; }
-
     // Independent queries — run them together rather than in sequence.
-    const [{ data: rp }, { data: chars }, { data: logs }] = await Promise.all([
+    const [{ data: roomData }, { data: rp }, { data: chars }, { data: logs }] = await Promise.all([
+      supabase.from("rooms").select("*").eq("id", params.id).single(),
       supabase.from("room_players").select("user_id, character_id, turn_order").eq("room_id", params.id),
       supabase.from("characters").select("*").eq("room_id", params.id),
       supabase.from("story_logs").select("*, characters(name)").eq("room_id", params.id)
         .order("created_at", { ascending: true }),
     ]);
+    if (!roomData) { router.push("/play/hub"); return null; }
 
     return {
       user: { id: user.id, email: user.email ?? null },

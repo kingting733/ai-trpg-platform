@@ -29,6 +29,9 @@ const OCCUPATION_ART: Record<string, string> = {
   "退役軍人": "veteran", "YouTuber": "youtuber", "前邪教成員": "cultist", "賭徒": "gambler", "走私司機": "smuggler",
 };
 
+/** Only our own uploads may be resized; an imported story can point anywhere. */
+const COVER_STORAGE = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/storage/v1/object/public/scenario-covers/`;
+
 /** Below this many scenarios you can see them all, so filters only add noise. */
 const FILTERS_FROM = 7;
 
@@ -47,7 +50,7 @@ function Hero({ onJoin, onHelp }: { onJoin: () => void; onHelp: () => void }) {
   return (
     <section className={`${FULL_BLEED} -mt-8 overflow-hidden border-b border-surface-border`}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src="/home-hero.webp" alt="" className="absolute inset-x-0 top-0 h-[370px] w-full object-cover object-[92%_50%] sm:h-full sm:object-[60%_45%]" />
+      <img src="/home-hero.webp" alt="" {...{ fetchpriority: "high" }} className="absolute inset-x-0 top-0 h-[370px] w-full object-cover object-[92%_50%] sm:h-full sm:object-[60%_45%]" />
       <div className="absolute inset-0 bg-gradient-to-t from-surface-dark from-35% via-surface-dark/60 via-50% to-transparent sm:from-0% sm:bg-gradient-to-r sm:from-surface-dark/85 sm:via-surface-dark/45 sm:to-transparent" />
       <div className="relative mx-auto flex min-h-[590px] max-w-6xl flex-col justify-end px-4 pb-10 pt-40 sm:min-h-[min(620px,72vh)] sm:justify-center sm:py-16">
         <h1 className="font-serif font-black text-gold leading-[1.12] text-[2.6rem] sm:text-6xl sm:leading-[1.12] lg:text-7xl lg:leading-[1.12]">
@@ -78,11 +81,12 @@ function Cover({ s, wide }: { s: HomeScenario; wide: boolean }) {
   const size = s.title.length > 12 ? "text-2xl" : s.title.length > 4 ? "text-[1.75rem]" : wide ? "text-[2rem] sm:text-[2.6rem]" : "text-[2rem]";
   return (
     <div className="relative aspect-[16/10] overflow-hidden bg-surface-dark">
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img
+      <Image
         src={hasCover ? s.cover_image_url! : "/home-hero.webp"}
         alt=""
-        loading="lazy"
+        fill
+        unoptimized={hasCover && !s.cover_image_url!.startsWith(COVER_STORAGE)}
+        sizes={wide ? "(min-width: 768px) 560px, 100vw" : "(min-width: 1024px) 370px, (min-width: 768px) 560px, 100vw"}
         onError={() => setBroken(true)}
         className={`absolute inset-0 h-full w-full object-cover transition-transform duration-500 motion-safe:group-hover:scale-[1.03] ${hasCover ? "brightness-125" : "object-left"}`}
       />
@@ -233,7 +237,7 @@ function HowToPlay({ open, onClose }: { open: boolean; onClose: () => void }) {
         <ul className="mt-5 grid grid-cols-3 gap-x-3 gap-y-5 sm:grid-cols-4">
           {OCCUPATIONS.map((o) => (
             <li key={o.name} className="text-center">
-              <Image src={`/${OCCUPATION_ART[o.name]}.png`} alt="" width={224} height={214} sizes="112px" className="mx-auto aspect-[17/16] w-full max-w-[104px] object-contain" />
+              <Image src={`/${OCCUPATION_ART[o.name]}.webp`} alt="" width={224} height={214} sizes="112px" className="mx-auto aspect-[17/16] w-full max-w-[104px] object-contain" />
               <p className="mt-2 font-serif text-base font-bold leading-snug text-gold-light">{o.name}</p>
               {o.buffs.map((b) => <p key={b} className="text-sm leading-relaxed text-zinc-400">{SKILL_ZH_BY_KEY[b] ?? b}</p>)}
             </li>

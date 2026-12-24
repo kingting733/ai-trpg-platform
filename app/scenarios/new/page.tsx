@@ -2,7 +2,7 @@
 import { StoryRelations } from "@/components/StoryRelations";
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { Sparkles, Lock, Map, Theater } from "lucide-react";
 import Link from "next/link";
 import type { ImportedScenario } from "@/lib/ai/import-scenario";
@@ -252,7 +252,7 @@ export default function NewScenarioPage() {
     setSuccess(null);
 
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
 
     const tagList = tags.split(",").map((t) => t.trim()).filter(Boolean);

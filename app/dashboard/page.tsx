@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { BookOpen, ArrowRight } from "lucide-react";
 import { useCreateRoom } from "@/components/useCreateRoom";
 
@@ -27,7 +27,7 @@ export default function DashboardPage() {
 
   async function load() {
     const supabase = createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const user = await currentUser(supabase);
     if (!user) { router.push("/login"); return; }
     const { data } = await supabase
       .from("scenarios")

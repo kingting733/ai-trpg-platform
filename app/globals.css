@@ -1,5 +1,3 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Serif+TC:wght@600;700;900&family=Cormorant:wght@500;600;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -142,7 +140,7 @@ body:has(.il-go) .active-game-popup { bottom: 96px; }
 @keyframes il-scroll { to { transform: translateX(-50%); } }
 @keyframes il-fade { from { opacity: 0; } }
 .il-shade { position: absolute; inset: 0 -1px; background: radial-gradient(ellipse 27cqh 46cqh at 50% 64%, rgba(12,10,7,.82), rgba(12,10,7,.5) 55%, transparent), linear-gradient(90deg, #0c0a07 1px, transparent 12%, transparent 88%, #0c0a07 calc(100% - 3px)); }
-/* Nine 544x716 frames in one row: 0-7 are two steps, 8 is standing. The 2.1s
+/* Nine equal frames in one row: 0-7 are two steps, 8 is standing. The 2.1s
    cycle and --loop are set together so the feet keep up with the ground;
    change one and recompute the other. */
 .il-walker { position: absolute; left: 50%; bottom: 8%; height: 66cqh; aspect-ratio: 544/716; transform: translateX(-46%); }

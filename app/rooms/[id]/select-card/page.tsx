@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Layers, ArrowRight } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { CardDetail, CardFace, type CharacterCard } from "@/components/InvestigatorCard";
 
 export default function SelectCardPage({ params }: { params: { id: string } }) {
@@ -20,26 +20,24 @@ export default function SelectCardPage({ params }: { params: { id: string } }) {
   useEffect(() => {
     async function load() {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) { router.push("/login"); return; }
 
-      const { data: existing } = await supabase
-        .from("characters").select("id")
-        .eq("user_id", user.id).eq("room_id", params.id).single();
+      const [{ data: existing }, { data }, { data: missions }] = await Promise.all([
+        supabase.from("characters").select("id")
+          .eq("user_id", user.id).eq("room_id", params.id).single(),
+        supabase.from("character_cards").select("*")
+          .eq("user_id", user.id)
+          .order("total_stats", { ascending: false }),
+        supabase.from("card_missions").select("card_id")
+          .eq("user_id", user.id)
+          .is("claimed_at", null),
+      ]);
       if (existing) { router.push(`/rooms/${params.id}`); return; }
 
-      const { data } = await supabase
-        .from("character_cards").select("*")
-        .eq("user_id", user.id)
-        .order("total_stats", { ascending: false });
       setCards((data as CharacterCard[]) ?? []);
       // Cards away on an interlude mission can't join a room (a DB trigger
       // also enforces this server-side; here we just grey them out).
-      const { data: missions } = await supabase
-        .from("card_missions")
-        .select("card_id")
-        .eq("user_id", user.id)
-        .is("claimed_at", null);
       setBusyCardIds(new Set((missions ?? []).map((m: any) => m.card_id as string)));
       setLoading(false);
 

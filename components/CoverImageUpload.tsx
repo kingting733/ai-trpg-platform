@@ -1,6 +1,6 @@
 "use client";
 import { useRef, useState } from "react";
-import { createClient } from "@/lib/supabase/client";
+import { createClient, currentUser } from "@/lib/supabase/client";
 import { ImageIcon } from "lucide-react";
 
 interface Props {
@@ -23,7 +23,7 @@ export function CoverImageUpload({ value, onChange }: Props) {
     setUploading(true);
     try {
       const supabase = createClient();
-      const { data: { user } } = await supabase.auth.getUser();
+      const user = await currentUser(supabase);
       if (!user) { setError("請先登入。"); setUploading(false); return; }
 
       const ext = file.name.split(".").pop()?.toLowerCase() || "jpg";
