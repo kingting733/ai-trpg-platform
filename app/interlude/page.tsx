@@ -1,34 +1,24 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Compass, Sparkles, ArrowRight, PersonStanding, Drama, ArrowLeftRight, CircleX, Moon, BookOpen, MessageCircle, Swords, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, ArrowRight, BookOpen, Check, MessageCircle, Moon, Sparkles, Swords, X, type LucideIcon } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import {
   INTERLUDE_MISSIONS,
+  INTERLUDE_WEEKLY_GROWTH_CAP,
   missionByKey,
   bestRelevantSkill,
   successRate,
   pointsFor,
+  type InterludeMission,
 } from "@/lib/game/interlude";
+import { CardFace, type CharacterCard } from "@/components/InvestigatorCard";
 import { GrowthRollReveal, type Growth } from "@/components/GrowthRollReveal";
 import { SKILL_ZH_BY_KEY, currentSkillValue } from "@/lib/game/skills";
-import { computeMissionModifiers, applyRateBonus, applyPointsMult, itemById } from "@/lib/game/items";
+import { PRAY_COST, applyPointsMult, applyRateBonus, computeMissionModifiers, effectText, itemById } from "@/lib/game/items";
 
-// Occupation portrait icons (mirrors select-card / CardRollReveal).
-const OCCUPATION_ICON: Record<string, string> = {
-  "記者": "/reporter.png", "警探": "/detective.png", "大學生": "/student.png",
-  "醫生": "/doctor.png", "黑幫成員": "/gangster.png", "風水師": "/fengshui.png",
-  "退役軍人": "/veteran.png", "YouTuber": "/youtuber.png", "前邪教成員": "/cultist.png",
-  "賭徒": "/gambler.png", "走私司機": "/smuggler.png",
-};
-const RARITY_CHIP: Record<string, string> = {
-  Common: "border-zinc-600 text-zinc-400", Rare: "border-sky-600/70 text-sky-300",
-  Epic: "border-purple-500/70 text-purple-300", Legendary: "border-amber-500/70 text-amber-300",
-};
-// Mirrors INTERLUDE_MISSIONS' key order (lib/game/interlude.ts) — the mission
-// data still carries its own `emoji` field (used only as a fallback key here),
-// but the UI renders these icons instead.
 const MISSION_ICON: Record<string, LucideIcon> = {
   night_patrol: Moon,
   case_research: BookOpen,
@@ -36,23 +26,6 @@ const MISSION_ICON: Record<string, LucideIcon> = {
   physical_training: Swords,
 };
 
-// Asset paths — drop files here and they light up automatically.
-const BG_SRC = "/interlude/bg-street.png";
-const CHAR_IDLE = "/interlude/char-idle.png";
-// Walking is a CSS sprite sheet (8 frames) rather than a GIF: crisp alpha (GIF
-// is 1-bit, which fringes against the dark street), a third of the size, and
-// the speed is controllable from code. Both assets are cut from the same
-// uploaded sheet, so the standing and walking character are the same drawing.
-const CHAR_CELL_W = 86;   // 171x300 source cell, shown 150 tall
-const CHAR_CELL_H = 150;
-
-interface Card {
-  id: string; name: string; rarity: string; occupation: string | null;
-  skills: Record<string, number> | null;
-  str: number; con: number; siz: number; dex: number; app: number;
-  int: number; pow: number; edu: number; luck: number;
-  equipped_item: string | null;
-}
 interface ActiveMission {
   id: string; card_id: string; mission_type: string;
   success_rate: number; points_on_success: number; started_at: string; claimable_at: string;
@@ -65,25 +38,49 @@ interface HistoryRow {
   claimed_at: string; outcome: Outcome | null;
 }
 
+/** Same maths as /api/interlude/dispatch, so the numbers shown are the real ones. */
+function odds(card: CharacterCard, m: InterludeMission, skill: string) {
+  const mods = computeMissionModifiers(card.equipped_item ?? null, m.key);
+  const value = currentSkillValue(skill, card.skills, { dex: card.dex ?? 50, app: card.app ?? 50 });
+  const points = applyPointsMult(pointsFor(value), mods.pointsMult);
+  return { value, rate: applyRateBonus(successRate(value), mods.rateBonus), points, failPoints: Math.ceil(points * mods.failFloor) };
+}
+const bestSkill = (card: CharacterCard, m: InterludeMission) => bestRelevantSkill(card, m).key;
+const bestMission = (card: CharacterCard) =>
+  [...INTERLUDE_MISSIONS].sort((a, b) => odds(card, b, bestSkill(card, b)).rate - odds(card, a, bestSkill(card, a)).rate)[0].key;
+
+const DAY = 24 * 60 * 60 * 1000;
+/** 「明天下午 3:05」 */
+function clock(t: number) {
+  const d = new Date(t), h = d.getHours();
+  const days = Math.round((new Date(t).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / DAY);
+  const day = days <= 0 ? "今天" : days === 1 ? "明天" : `${d.getMonth() + 1}月${d.getDate()}日`;
+  const part = h < 5 ? "凌晨" : h < 12 ? "早上" : h < 13 ? "中午" : h < 18 ? "下午" : "晚上";
+  return `${day}${part} ${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function countdown(ms: number) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return [s / 3600, (s % 3600) / 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+}
+
 export default function InterludePage() {
   const router = useRouter();
   const [loading, setLoading] = useState(true);
   const [points, setPoints] = useState(0);
-  const [cards, setCards] = useState<Card[]>([]);
-  const [busyCardIds, setBusyCardIds] = useState<Set<string>>(new Set());
+  const [cards, setCards] = useState<CharacterCard[]>([]);
+  const [inRoomIds, setInRoomIds] = useState<Set<string>>(new Set());
   const [active, setActive] = useState<ActiveMission | null>(null);
   const [history, setHistory] = useState<HistoryRow[]>([]);
-  const [featuredId, setFeaturedId] = useState<string>("");
-  const [selectedMission, setSelectedMission] = useState<string | null>(null);
-  const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
-  const [switching, setSwitching] = useState(false);
+  const [cardId, setCardId] = useState("");
+  // null = the best fit for the chosen card.
+  const [pickedMission, setPickedMission] = useState<string | null>(null);
+  const [pickedSkill, setPickedSkill] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<Outcome | null>(null);
-  const [growthRevealed, setGrowthRevealed] = useState(true);
+  const [result, setResult] = useState<{ outcome: Outcome; cardId: string } | null>(null);
   const [now, setNow] = useState(Date.now());
-  const [charError, setCharError] = useState(false);
-  const [bgError, setBgError] = useState(false);
 
   async function load() {
     const supabase = createClient();
@@ -91,20 +88,20 @@ export default function InterludePage() {
     if (!user) { router.push("/login"); return; }
     const [{ data: u }, { data: cardRows }, { data: missions }, { data: inRooms }, { data: hist }] = await Promise.all([
       supabase.from("users").select("points").eq("id", user.id).single(),
-      supabase.from("character_cards").select("id,name,rarity,occupation,skills,str,con,siz,dex,app,int,pow,edu,luck,equipped_item").eq("user_id", user.id).order("created_at", { ascending: false }),
+      supabase.from("character_cards").select("*").eq("user_id", user.id).order("created_at", { ascending: false }),
       supabase.from("card_missions").select("id,card_id,mission_type,success_rate,points_on_success,started_at,claimable_at").is("claimed_at", null).eq("user_id", user.id),
       supabase.from("characters").select("source_card_id, rooms!inner(status)").eq("user_id", user.id).in("rooms.status", ["waiting", "in_progress"]),
       supabase.from("card_missions").select("id,card_id,mission_type,cancelled,claimed_at,outcome").not("claimed_at", "is", null).eq("cancelled", false).eq("user_id", user.id).order("claimed_at", { ascending: false }).limit(3),
     ]);
+    const list = (cardRows as CharacterCard[]) ?? [];
+    const busy = new Set<string>((inRooms ?? []).map((r: any) => r.source_card_id).filter(Boolean));
     setPoints(u?.points ?? 0);
-    const list = (cardRows as Card[]) ?? [];
     setCards(list);
-    const act = (missions?.[0] as ActiveMission) ?? null;
-    setActive(act);
-    setBusyCardIds(new Set((inRooms ?? []).map((r: any) => r.source_card_id).filter(Boolean)));
+    setInRoomIds(busy);
+    setActive((missions?.[0] as ActiveMission) ?? null);
     setHistory((hist as HistoryRow[]) ?? []);
-    // Feature the mission's card if one is out, else keep/choose the first idle card.
-    setFeaturedId((prev) => act?.card_id ?? (prev && list.some((c) => c.id === prev) ? prev : list[0]?.id ?? ""));
+    setCardId((prev) => (list.some((c) => c.id === prev && !busy.has(c.id)) ? prev : (list.find((c) => !busy.has(c.id)) ?? list[0])?.id ?? ""));
+    setNow(Date.now());
     setLoading(false);
   }
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -115,418 +112,352 @@ export default function InterludePage() {
     return () => clearInterval(t);
   }, [active]);
 
-  // Default the training skill to the card's best when a mission/card is chosen.
-  useEffect(() => {
-    if (!selectedMission) { setSelectedSkill(null); return; }
-    const m = missionByKey(selectedMission);
-    const card = cards.find((c) => c.id === featuredId);
-    if (!m || !card) return;
-    setSelectedSkill(bestRelevantSkill({ skills: card.skills, dex: card.dex, app: card.app }, m).key);
-  }, [selectedMission, featuredId, cards]);
-
-  // Retry the character art when switching walk↔idle (one may exist, one not).
-  useEffect(() => { setCharError(false); }, [
-    // walking depends on active+claimable; recompute inline to avoid ordering issues
-    active?.id, active ? new Date(active.claimable_at).getTime() <= now : false,
-  ]);
-
-  async function dispatch(missionKey: string) {
-    if (!featuredId || working) return;
+  /** POST, then refresh. Returns the reply, or null when it failed (the reason is on screen). */
+  async function send(path: string, body: object, fallback: string) {
+    if (working) return null;
     setWorking(true); setError(null);
     try {
-      const res = await fetch("/api/interlude/dispatch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cardId: featuredId, missionType: missionKey, growthSkill: selectedSkill }) });
+      const res = await fetch(`/api/interlude/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const data = await res.json();
-      if (!res.ok) setError(data.error ?? "出發失敗。"); else { setResult(null); setSelectedMission(null); await load(); }
-    } catch { setError("網路錯誤，請再試一次。"); }
-    setWorking(false);
+      if (!res.ok) { setError(data.error ?? fallback); return null; }
+      await load();
+      return data;
+    } catch (err) {
+      console.error(`[interlude] ${path} failed:`, err);
+      setError("網路錯誤，請再試一次。");
+      return null;
+    } finally {
+      setWorking(false);
+    }
   }
+
+  function chooseCard(id: string) {
+    setCardId(id); setPickedMission(null); setPickedSkill(null); setPicking(false); setError(null);
+  }
+
+  if (loading) return <p className="text-center text-zinc-400 py-24">載入幕間任務中…</p>;
+
+  const header = (
+    <header className="flex items-end justify-between gap-4 mb-5">
+      <h1 className="font-serif font-black text-gold text-3xl sm:text-4xl tracking-wide">幕間任務</h1>
+      <p className="text-right text-sm text-zinc-300">
+        <b className="text-gold-light text-xl tabular-nums">{points}</b> 點
+        {points >= PRAY_COST
+          ? <Link href="/pray" className="block text-[13px] text-gold-light underline underline-offset-4">可以去祈願了</Link>
+          : <span className="block text-[13px] text-zinc-400">再 {PRAY_COST - points} 點可祈願</span>}
+      </p>
+    </header>
+  );
+
+  if (cards.length === 0) return (
+    <div className="max-w-5xl mx-auto">
+      {header}
+      <div className="text-center py-16 rounded-xl border border-surface-border bg-surface">
+        <p className="text-zinc-300 mb-5">你還沒有調查員，先抽一位再來派任務。</p>
+        <Link href="/characters" className="il-btn px-7">去抽調查員 <ArrowRight size={17} /></Link>
+      </div>
+    </div>
+  );
+
+  const card = cards.find((c) => c.id === cardId) ?? cards[0];
+  const best = bestMission(card);
+  const mission = missionByKey(pickedMission ?? best)!;
+  const skill = pickedSkill && mission.skills.includes(pickedSkill) ? pickedSkill : bestSkill(card, mission);
+  const chance = odds(card, mission, skill);
+  const item = itemById(card.equipped_item);
+  const allInRooms = cards.every((c) => inRoomIds.has(c.id));
+
+  const start = active ? new Date(active.started_at).getTime() : 0;
+  const end = active ? new Date(active.claimable_at).getTime() : 0;
+  const walking = !!active && end > now;
+  const progress = active ? Math.max(0, Math.min(100, ((now - start) / (end - start)) * 100)) : 0;
+  const awayName = cards.find((c) => c.id === active?.card_id)?.name ?? "調查員";
+  const awayMission = active ? missionByKey(active.mission_type)?.name ?? "任務" : "";
+  const problem = error && <p role="alert" className="text-sm text-red-300">{error}</p>;
+
   async function claim() {
-    if (!active || working) return;
-    setWorking(true); setError(null);
-    try {
-      const res = await fetch("/api/interlude/claim", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ missionId: active.id }) });
-      const data = await res.json();
-      if (!res.ok) setError(data.error ?? "領取失敗。");
-      else {
-        const outcome = (data.outcome as Outcome) ?? null;
-        setResult(outcome);
-        const g = outcome?.growth;
-        setGrowthRevealed(!(g && !g.capped && typeof g.d100 === "number"));
-        await load();
-      }
-    } catch { setError("網路錯誤，請再試一次。"); }
-    setWorking(false);
+    if (!active) return;
+    const { id, card_id } = active;
+    const data = await send("claim", { missionId: id }, "領取失敗。");
+    if (!data) return;
+    if (data.outcome) setResult({ outcome: data.outcome, cardId: card_id });
+    else setError("這個任務已經結束了。");
+    setPickedMission(null); setPickedSkill(null);
   }
   async function cancel() {
-    if (!active || working) return;
-    if (!window.confirm("取消任務會放棄所有獎勵，確定讓調查員提前回來？")) return;
-    setWorking(true); setError(null);
-    try {
-      const res = await fetch("/api/interlude/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ missionId: active.id }) });
-      if (!res.ok) setError((await res.json()).error ?? "取消失敗。"); else await load();
-    } catch { setError("網路錯誤，請再試一次。"); }
-    setWorking(false);
+    if (active && await send("cancel", { missionId: active.id }, "取消失敗。")) setAsking(false);
   }
 
-  const featured = cards.find((c) => c.id === featuredId) ?? null;
-  const idleCards = cards.filter((c) => !busyCardIds.has(c.id) && c.id !== active?.card_id);
-  const activeMission = active ? missionByKey(active.mission_type) : null;
-  const activeCard = active ? cards.find((c) => c.id === active.card_id) : null;
-  const remainMs = active ? new Date(active.claimable_at).getTime() - now : 0;
-  const claimable = active !== null && remainMs <= 0;
-  const progressPct = active
-    ? Math.max(0, Math.min(100, Math.round(((now - new Date(active.started_at).getTime()) / (new Date(active.claimable_at).getTime() - new Date(active.started_at).getTime())) * 100)))
-    : 0;
-  const walking = active !== null && !claimable;
-
-  const fmt = (ms: number) => {
-    const s = Math.max(0, Math.floor(ms / 1000));
-    return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-  };
-
-  if (loading) return <div className="text-center text-zinc-600 py-24">載入幕間任務中…</div>;
-
   return (
-    <div className="max-w-6xl mx-auto pb-16">
-      {/* Header */}
-      <div className="flex items-start justify-between gap-4 flex-wrap pt-2 pb-5">
-        <div className="flex items-center gap-4">
-          <Compass size={36} strokeWidth={1.5} className="opacity-70 text-zinc-300" />
-          <div>
-            <h1 className="font-serif text-gold leading-none mb-1.5" style={{ fontSize: "clamp(1.8rem,3.5vw,2.5rem)", letterSpacing: "0.08em" }}>幕間任務</h1>
-            <p className="text-zinc-500 text-sm">派遣調查員執行 24 小時的幕間任務，離線也能持續推進。</p>
+    <div className="max-w-5xl mx-auto">
+      {header}
+
+      {active ? (
+        <>
+          <div className="rounded-xl overflow-hidden border border-surface-border bg-surface">
+            <Scene mission={active.mission_type} walking={walking} className="h-[250px] sm:h-[320px]" />
+            <div className="px-5 pt-5 pb-6 text-center">
+              {walking ? (
+                <>
+                  <p className="text-[15px] text-zinc-200"><b className="text-gold-light">{awayName}</b> 正在進行「{awayMission}」</p>
+                  <p className="font-serif font-black text-4xl sm:text-5xl text-[#f0e6cf] tabular-nums mt-1.5">{countdown(end - now)}</p>
+                  <p className="text-sm text-zinc-300 mt-1.5">{clock(end)} 回來</p>
+                  <div className="h-1.5 rounded-full bg-black/60 overflow-hidden mt-4 max-w-md mx-auto" role="progressbar" aria-label="任務進度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress)}>
+                    <div className="h-full bg-gold rounded-full" style={{ width: `${Math.max(1, progress)}%` }} />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="font-serif font-black text-2xl sm:text-3xl text-gold-light">{awayName}回來了</p>
+                  <p className="text-sm text-zinc-300 mt-1.5 mb-5">「{awayMission}」結束了，看看有什麼收穫。</p>
+                  <button type="button" onClick={claim} disabled={working} className="il-btn is-glowing px-12">{working ? "領取中…" : "領取成果"}</button>
+                </>
+              )}
+              {problem && <div className="mt-4">{problem}</div>}
+            </div>
           </div>
-        </div>
-        <div className="flex items-center gap-2 px-4 py-2 rounded-xl" style={{ background: "rgba(22,19,16,0.8)", border: "1px solid rgba(201,169,110,0.35)" }}>
-          <Sparkles size={14} strokeWidth={2} className="text-gold" />
-          <span className="text-sm text-zinc-400">點數</span>
-          <span className="text-gold font-bold tabular-nums text-lg">{points}</span>
-        </div>
-      </div>
-
-      {error && <div className="text-xs rounded-lg px-3 py-2 mb-4" style={{ background: "rgba(127,29,29,0.2)", border: "1px solid rgba(185,28,28,0.5)", color: "#fca5a5" }}>{error}</div>}
-
-      {cards.length === 0 ? (
-        <div className="text-center py-20 rounded-xl" style={{ border: "1px dashed #2e2416", background: "#0e0c08" }}>
-          <p className="text-zinc-400">你還沒有任何調查員。</p>
-          <button onClick={() => router.push("/characters")} className="mt-3 text-sm text-gold underline decoration-dotted inline-flex items-center gap-1">去抽取調查員 <ArrowRight size={13} strokeWidth={2} /></button>
-        </div>
+          {walking && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-zinc-300">成功率 {active.success_rate}%，成功可得 {active.points_on_success} 點。關掉網頁也會繼續。</p>
+              {asking ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm text-red-200">現在叫回來就沒有獎勵。</span>
+                  <button type="button" onClick={cancel} disabled={working} className="h-11 px-4 rounded-lg bg-red-900 text-red-100 text-sm font-bold disabled:opacity-60">{working ? "處理中…" : "叫回來"}</button>
+                  <button type="button" onClick={() => setAsking(false)} disabled={working} className="il-line px-4">繼續任務</button>
+                </div>
+              ) : (
+                <button type="button" onClick={() => setAsking(true)} className="h-11 text-sm text-zinc-400 underline underline-offset-4 hover:text-red-300">提早叫回來</button>
+              )}
+            </div>
+          )}
+          <History rows={history} cards={cards} />
+        </>
       ) : (
         <>
-          {/* Animated mission scene */}
-          <div className="rounded-xl overflow-hidden mb-4" style={{ background: "rgba(16,13,9,0.9)", border: "1px solid #2a2418" }}>
-            <div className="flex items-center justify-between px-4 py-2 border-b" style={{ borderColor: "#2a2418" }}>
-              <span className="text-sm text-gold">{active ? "任務進行中" : "尚未出發"}</span>
-              {active && <span className="text-[11px] text-emerald-400/80 flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />{claimable ? "已歸來" : "離線進行中…"}</span>}
-            </div>
+          <Scene mission={mission.key} walking={false} className="h-[170px] sm:h-[210px] rounded-xl" />
+          <p className="text-sm text-zinc-300 mt-3 mb-6">派一位調查員出門 24 小時，賺點數，也可能練強一項技能。</p>
 
-            {/* The scene. bg is 2131×360; shown near native height for crisp
-                pixels. Scroll speed tuned to a stroll (adjustable). */}
-            <div className="il-scene" style={{ height: 300, background: "#0b0e14" }}>
-              {bgError ? (
-                <div className="absolute inset-0" style={{ background: "linear-gradient(180deg,#12233a,#0a0d14)" }} />
-              ) : (
-                <div className={`il-track ${walking ? "" : "il-paused"}`} style={{ ["--il-speed" as any]: "30s" }}>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={BG_SRC} alt="" className="il-tile" onError={() => setBgError(true)} />
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={BG_SRC} alt="" className="il-tile" aria-hidden />
-                </div>
-              )}
-              <div className="absolute inset-0 pointer-events-none" style={{ background: "linear-gradient(180deg, rgba(8,10,16,0.35), rgba(8,10,16,0.15) 40%, rgba(8,10,16,0.55))" }} />
-              <div className="absolute left-1/2 bottom-3 -translate-x-1/2 z-10">
-                {charError ? (
-                  <div className={`il-char ${walking ? "" : "il-paused"}`} style={{ height: CHAR_CELL_H, display: "flex", alignItems: "center" }}>
-                    <PersonStanding size={72} strokeWidth={1.5} className="text-zinc-300" />
-                  </div>
-                ) : walking ? (
-                  <div
-                    className="il-walk"
-                    role="img"
-                    aria-label="調查員行走中"
-                    style={{
-                      ["--il-walk-w" as string]: `${CHAR_CELL_W}px`,
-                      ["--il-walk-h" as string]: `${CHAR_CELL_H}px`,
-                    }}
-                  />
-                ) : (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={CHAR_IDLE}
-                    alt="調查員"
-                    style={{ height: CHAR_CELL_H }}
-                    onError={() => setCharError(true)}
-                  />
-                )}
-              </div>
-              {!active && (
-                <div className="absolute inset-0 flex items-center justify-center z-20" style={{ background: "rgba(8,7,4,0.55)" }}>
-                  <p className="text-zinc-400 text-sm">選擇下方任務，派出 <span className="text-gold">{featured?.name ?? "調查員"}</span> 出發</p>
-                </div>
-              )}
-            </div>
-
-            {active && (
-              <div className="flex items-center gap-4 px-4 py-3 flex-wrap">
-                <div className="flex items-center gap-2 min-w-[160px]">
-                  {activeMission && (() => { const Icon = MISSION_ICON[activeMission.key] ?? Compass; return <Icon size={20} strokeWidth={2} className="text-gold shrink-0" />; })()}
-                  <div><p className="text-sm text-zinc-200">{activeMission?.name}</p><p className="text-[11px] text-zinc-600">成功率 {active.success_rate}%</p></div>
-                </div>
-                <div className="flex-1 min-w-[160px]">
-                  <div className="flex justify-between text-[11px] text-zinc-500 mb-1"><span>進度</span><span>{progressPct}%</span></div>
-                  <div className="h-2 rounded-full overflow-hidden" style={{ background: "#0e0c08" }}>
-                    <div className="h-full rounded-full transition-all" style={{ width: `${progressPct}%`, background: "linear-gradient(90deg,#a8884f,#c9a96e)" }} />
-                  </div>
-                </div>
-                <div className="text-center">
-                  <p className="text-[11px] text-zinc-600">剩餘時間</p>
-                  <p className="font-mono text-lg tabular-nums" style={{ color: claimable ? "#6ee7b7" : "#e4d8be" }}>{claimable ? "已完成" : fmt(remainMs)}</p>
-                </div>
-                {claimable ? (
-                  <button type="button" onClick={claim} disabled={working} className="px-5 py-2.5 rounded-lg font-serif text-sm transition-all disabled:opacity-40 hover:brightness-110" style={{ background: "linear-gradient(180deg,#c9a96e,#a8884f)", color: "#0c0a07" }}>{working ? "..." : "領取成果"}</button>
-                ) : (
-                  <button type="button" onClick={cancel} disabled={working} className="px-4 py-2.5 rounded-lg text-xs transition-colors disabled:opacity-40" style={{ border: "1px solid rgba(185,28,28,0.4)", color: "#f87171" }}>取消任務</button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Top row: featured card · mission picker · rules */}
-          <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr_240px] gap-4 mb-4">
-            {/* Featured investigator */}
-            <div className="rounded-xl p-4" style={{ background: "rgba(22,19,16,0.8)", border: "1px solid #2a2418" }}>
-              <div className="flex items-center gap-3 mb-3">
-                {featured?.occupation && OCCUPATION_ICON[featured.occupation] ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={OCCUPATION_ICON[featured.occupation]} alt="" width={56} height={56} className="rounded-lg shrink-0" style={{ objectFit: "cover", border: "1px solid rgba(201,169,110,0.25)" }} />
-                ) : <div className="w-14 h-14 rounded-lg shrink-0 flex items-center justify-center" style={{ background: "rgba(14,12,8,0.6)", border: "1px solid rgba(201,169,110,0.2)" }}><Drama size={24} strokeWidth={1.5} className="opacity-40" /></div>}
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="font-serif truncate" style={{ color: "#e4d8be" }}>{featured?.name ?? "—"}</h3>
-                    {featured && <span className={`text-[10px] px-1.5 py-0.5 rounded border bg-black/30 shrink-0 ${RARITY_CHIP[featured.rarity] ?? ""}`}>{featured.rarity}</span>}
-                  </div>
-                  {featured?.occupation && <p className="text-xs mt-0.5" style={{ color: "rgba(201,169,110,0.65)" }}>{featured.occupation}</p>}
-                </div>
-              </div>
-              {featured && (
-                <div className="grid grid-cols-3 gap-x-3 gap-y-1 mb-3 text-xs">
-                  {([["STR", featured.str], ["CON", featured.con], ["DEX", featured.dex], ["INT", featured.int], ["EDU", featured.edu], ["LUK", featured.luck]] as const).map(([k, v]) => (
-                    <div key={k} className="flex justify-between"><span className="text-zinc-600">{k}</span><span className="text-zinc-200 font-semibold">{v}</span></div>
-                  ))}
-                </div>
-              )}
-              {featured && (
-                <p className="text-[11px] mb-2 inline-flex items-center gap-1" style={{ color: featured.equipped_item ? "#cbb890" : "#52525b" }}>
-                  <Sparkles size={11} strokeWidth={2} />
-                  {featured.equipped_item ? `裝備：${itemById(featured.equipped_item)?.name ?? "未知物品"}` : "未裝備任何物品"}
+          <div className="grid gap-6 md:grid-cols-[190px_minmax(0,1fr)] md:gap-8 items-start">
+            <section aria-label="調查員" className="grid grid-cols-[116px_minmax(0,1fr)] md:grid-cols-1 gap-4 items-center">
+              <button type="button" onClick={() => setPicking(true)} aria-label={`目前是${card.name}，換人`} className="gtap il-slot"><CardFace card={card} /></button>
+              <div className="min-w-0">
+                <p className="md:hidden font-serif font-black text-lg text-[#f0e6cf] leading-snug break-words">{card.name}</p>
+                <p className="text-sm text-zinc-300 mt-1 md:mt-0">
+                  {item
+                    ? <><span className="text-gold-light">{item.name}</span><span className="block text-[13px] text-zinc-400 mt-0.5">{effectText(item)}</span></>
+                    : "沒有裝備"}
                 </p>
-              )}
-              <button type="button" onClick={() => setSwitching((s) => !s)} disabled={!!active} className="w-full text-xs py-2 rounded-lg transition-colors disabled:opacity-40 inline-flex items-center justify-center gap-1" style={{ border: "1px solid #2e2416", color: "#c9a96e" }}>
-                切換調查員 <ArrowLeftRight size={11} strokeWidth={2} />
-              </button>
-              {switching && !active && (
-                <div className="mt-2 max-h-40 overflow-y-auto flex flex-col gap-1">
-                  {idleCards.length === 0 && <p className="text-[11px] text-zinc-600 px-1">沒有其他可派出的調查員。</p>}
-                  {idleCards.map((c) => (
-                    <button key={c.id} type="button" onClick={() => { setFeaturedId(c.id); setSwitching(false); }} className="text-left text-xs px-2 py-1.5 rounded hover:brightness-125" style={{ background: c.id === featuredId ? "rgba(201,169,110,0.12)" : "transparent", color: "#cbb890" }}>{c.name} <span className="text-zinc-600">· {c.rarity}</span></button>
-                  ))}
-                </div>
-              )}
-              {active && <p className="text-[11px] text-zinc-600 mt-2">任務進行中不能切換。</p>}
-            </div>
+                <button type="button" onClick={() => setPicking(true)} className="il-line mt-3 px-5 md:w-full"><ArrowLeftRight size={15} />換人</button>
+              </div>
+            </section>
 
-            {/* Mission picker */}
-            <div className="rounded-xl p-4" style={{ background: "rgba(22,19,16,0.8)", border: "1px solid #2a2418" }}>
-              <p className="text-sm text-gold mb-3">選擇任務 <span className="text-zinc-600 text-xs">每次執行需 24 小時（離線進行）</span></p>
-              {active ? (
-                <p className="text-zinc-600 text-sm py-6 text-center">調查員正在執行任務中，歸來後才能派出新任務。</p>
-              ) : (
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                  {INTERLUDE_MISSIONS.map((m) => {
-                    const best = featured ? bestRelevantSkill({ skills: featured.skills, dex: featured.dex, app: featured.app }, m) : null;
-                    // Include the equipped item's bonus — must match dispatch math.
-                    const gridMods = featured ? computeMissionModifiers(featured.equipped_item, m.key) : null;
-                    const rate = best && gridMods ? applyRateBonus(successRate(best.value), gridMods.rateBonus) : null;
-                    const isSel = selectedMission === m.key;
-                    return (
-                      <button
-                        key={m.key}
-                        type="button"
-                        disabled={!featured || working}
-                        onClick={() => setSelectedMission(isSel ? null : m.key)}
-                        className="text-left rounded-lg p-3 transition-all disabled:opacity-40 hover:brightness-110"
-                        style={{
-                          background: isSel ? "rgba(201,169,110,0.14)" : "rgba(26,21,14,0.6)",
-                          border: `1px solid ${isSel ? "rgba(201,169,110,0.6)" : "#2e2416"}`,
-                        }}
-                      >
-                        <p className="text-sm mb-1 inline-flex items-center gap-1.5" style={{ color: isSel ? "#e4d8be" : "#d4d4d8" }}>
-                          {(() => { const Icon = MISSION_ICON[m.key] ?? Compass; return <Icon size={14} strokeWidth={2} />; })()}
-                          {m.name}
-                        </p>
-                        <p className="text-[11px] text-zinc-600 leading-snug mb-2 min-h-[2.5em]">{m.desc}</p>
-                        {rate != null ? (
-                          <p className="text-[11px] text-gold">
-                            最高成功率 {rate}%
-                            {gridMods && gridMods.rateBonus > 0 && <span className="text-emerald-400/80 ml-1 inline-flex items-center gap-0.5">（<Sparkles size={10} strokeWidth={2} />+{gridMods.rateBonus}%）</span>}
-                          </p>
-                        ) : <p className="text-[11px] text-zinc-700">選擇調查員查看</p>}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {/* Selected-mission detail + confirm (replaces the static rules panel) */}
-            <div className="rounded-xl p-4 text-xs" style={{ background: "rgba(22,19,16,0.8)", border: "1px solid #2a2418" }}>
-              {active ? (
-                <>
-                  <p className="text-gold mb-3">任務進行中</p>
-                  <p className="text-zinc-500 leading-relaxed">{activeCard?.name} 正在執行「{activeMission?.name}」，歸來後即可領取。</p>
-                </>
-              ) : !featured ? (
-                <p className="text-zinc-600 py-8 text-center">先選擇一位調查員。</p>
-              ) : !selectedMission ? (
-                <p className="text-zinc-600 py-8 text-center">從左側選擇一個任務，這裡會顯示預期的成功與失敗結果。</p>
-              ) : (() => {
-                const m = missionByKey(selectedMission)!;
-                const attrs = { dex: featured.dex, app: featured.app };
-                // The chosen training skill drives everything.
-                const chosenKey = selectedSkill && m.skills.includes(selectedSkill) ? selectedSkill : bestRelevantSkill({ skills: featured.skills, dex: featured.dex, app: featured.app }, m).key;
-                const chosenVal = currentSkillValue(chosenKey, featured.skills, attrs);
-                // Mirror the dispatch route: equipped-item modifiers baked in.
-                const mods = computeMissionModifiers(featured.equipped_item, m.key);
-                const rate = applyRateBonus(successRate(chosenVal), mods.rateBonus);
-                const pts = applyPointsMult(pointsFor(chosenVal), mods.pointsMult);
-                const equippedDef = itemById(featured.equipped_item);
+            <section aria-label="任務" className="grid gap-2.5">
+              {INTERLUDE_MISSIONS.map((m) => {
+                const on = m.key === mission.key, sk = on ? skill : bestSkill(card, m), y = odds(card, m, sk), Icon = MISSION_ICON[m.key] ?? BookOpen;
                 return (
-                  <>
-                    <p className="text-gold mb-1 inline-flex items-center gap-1.5">
-                      {(() => { const Icon = MISSION_ICON[m.key] ?? Compass; return <Icon size={14} strokeWidth={2} />; })()}
-                      {m.name}
-                    </p>
-                    <p className="text-[11px] text-zinc-600 leading-snug mb-3">{m.desc}</p>
-
-                    <p className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1">選擇要鍛鍊的技能</p>
-                    <p className="text-[10px] text-zinc-600 mb-1.5">
-                      技能越高 <ArrowRight size={9} strokeWidth={2} className="inline align-[-1px]" /> 成功率／點數越高，但成長越難；
-                      技能越低 <ArrowRight size={9} strokeWidth={2} className="inline align-[-1px]" /> 風險高，但更容易成長。
-                    </p>
-                    <div className="flex flex-col gap-1 mb-3">
-                      {m.skills.map((k) => {
-                        const v = currentSkillValue(k, featured.skills, attrs);
-                        const sel = k === chosenKey;
-                        return (
-                          <button
-                            key={k}
-                            type="button"
-                            onClick={() => setSelectedSkill(k)}
-                            className="flex justify-between items-center px-2 py-1.5 rounded-lg text-left transition-colors"
-                            style={{
-                              background: sel ? "rgba(201,169,110,0.14)" : "rgba(14,12,8,0.5)",
-                              border: `1px solid ${sel ? "rgba(201,169,110,0.5)" : "#2e2416"}`,
-                            }}
-                          >
-                            <span className={sel ? "text-gold" : "text-zinc-400"}>{SKILL_ZH_BY_KEY[k] ?? k}</span>
-                            <span className="flex items-center gap-2">
-                              <span className={sel ? "text-gold font-semibold" : "text-zinc-500"}>{v}</span>
-                              <span className="text-[10px] text-zinc-600">成功 {applyRateBonus(successRate(v), mods.rateBonus)}%</span>
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-zinc-400">本次成功率</span>
-                      <span className="text-gold font-bold text-sm">{rate}%</span>
-                    </div>
-                    {equippedDef && (
-                      <p className="text-[10px] text-zinc-600 mb-2 inline-flex items-center gap-1">
-                        <Sparkles size={10} strokeWidth={2} />
-                        已裝備「{equippedDef.name}」{mods.rateBonus > 0 || mods.pointsMult !== 1 || mods.failFloor !== 0.1 || mods.growthBonus > 0 ? "（效果已計入）" : "（此任務無效果）"}
-                      </p>
-                    )}
-                    <div className="mb-2" />
-
-                    <div className="rounded-lg p-2.5 mb-2" style={{ background: "rgba(6,78,59,0.18)", border: "1px solid rgba(16,94,66,0.5)" }}>
-                      <p style={{ color: "#6ee7b7" }} className="inline-flex items-center gap-1"><Sparkles size={11} strokeWidth={2} />成功時</p>
-                      <ul className="text-[11px] text-zinc-400 mt-1 space-y-0.5">
-                        <li>· 獲得 <span className="text-gold">{pts}</span> 點數</li>
-                        <li>· 對「{SKILL_ZH_BY_KEY[chosenKey] ?? chosenKey}」進行成長檢定（擲高於 {chosenVal} 則 +1）</li>
-                        <li className="text-zinc-600">· 每名調查員每週最多成長 2 次</li>
-                      </ul>
-                    </div>
-                    <div className="rounded-lg p-2.5 mb-3" style={{ background: "rgba(127,29,29,0.15)", border: "1px solid rgba(153,27,27,0.45)" }}>
-                      <p style={{ color: "#fca5a5" }} className="inline-flex items-center gap-1"><CircleX size={11} strokeWidth={2} />失敗時</p>
-                      <ul className="text-[11px] text-zinc-400 mt-1 space-y-0.5">
-                        <li>· 僅獲得 <span className="text-zinc-300">{Math.ceil(pts * mods.failFloor)}</span> 點數（{Math.round(mods.failFloor * 100)}%）</li>
-                        <li>· 不進行成長檢定</li>
-                        <li className="text-zinc-600">· 沒有任何其他損失</li>
-                      </ul>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => dispatch(m.key)}
-                      disabled={working}
-                      className="w-full py-2.5 rounded-lg font-serif text-sm transition-all disabled:opacity-40 hover:brightness-110 inline-flex items-center justify-center gap-1"
-                      style={{ background: "linear-gradient(180deg,#c9a96e,#a8884f)", color: "#0c0a07" }}
-                    >
-                      {working ? "派遣中…" : <>派 {featured.name} 出發 <ArrowRight size={14} strokeWidth={2} /></>}
+                  <div key={m.key} className={`il-mission ${on ? "is-on" : ""}`}>
+                    <button type="button" aria-pressed={on} onClick={() => { setPickedMission(m.key); setPickedSkill(null); }} className="w-full text-left flex items-center gap-3.5 px-4 py-3.5">
+                      <Icon size={22} strokeWidth={1.7} className={`shrink-0 ${on ? "text-gold-light" : "text-zinc-400"}`} />
+                      <span className="min-w-0 flex-1">
+                        <span className="font-serif font-bold text-[17px] text-[#f0e6cf]">
+                          {m.name}{m.key === best && <span className="ml-2 font-sans text-xs font-semibold text-emerald-300">最適合</span>}
+                        </span>
+                        <span className="block text-[13px] text-zinc-300 mt-0.5">{on ? `練${SKILL_ZH_BY_KEY[sk] ?? sk}` : `可練${m.skills.map((s) => SKILL_ZH_BY_KEY[s] ?? s).join("、")}`}</span>
+                      </span>
+                      <span className="text-right shrink-0">
+                        <b className={`text-xl tabular-nums ${on ? "text-gold-light" : "text-zinc-200"}`}>{y.rate}%</b>
+                        <span className="block text-[13px] text-zinc-400">{y.points} 點</span>
+                      </span>
                     </button>
-                  </>
+                    {on && (
+                      <div className="px-4 pb-4">
+                        <p className="text-[13px] text-zinc-400 mb-2">想練哪一項？數字低的比較難成功，但更容易成長。</p>
+                        <div role="group" aria-label="練習的技能" className="flex flex-wrap gap-2">
+                          {m.skills.map((s) => (
+                            <button key={s} type="button" aria-pressed={s === skill} onClick={() => { setPickedMission(m.key); setPickedSkill(s); }}
+                              className={`h-11 px-4 rounded-lg border text-sm ${s === skill ? "border-gold bg-gold/15 text-gold-light font-bold" : "border-surface-border text-zinc-300 hover:border-gold/50"}`}>
+                              {SKILL_ZH_BY_KEY[s] ?? s} {odds(card, m, s).value}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 );
-              })()}
-            </div>
+              })}
+              <details className="il-rules mt-1">
+                <summary>成功和失敗會怎樣？</summary>
+                <ul className="text-sm text-zinc-300 leading-relaxed mt-2 grid gap-1.5">
+                  <li>成功：得到全部點數，再擲一次骰，擲贏技能就 +1。</li>
+                  <li>失敗：這次得到 {chance.failPoints} 點，沒有其他損失。</li>
+                  <li>每位調查員 7 天內最多成長 {INTERLUDE_WEEKLY_GROWTH_CAP} 次。</li>
+                  <li>一次只能派一位。出門時不能帶他進房間。</li>
+                </ul>
+              </details>
+            </section>
           </div>
 
-          {/* Claim result */}
-          {result && (
-            <div className="rounded-lg p-4 mb-4" style={{ background: "rgba(20,16,11,0.7)", border: "1px solid rgba(201,169,110,0.3)" }}>
-              <p className="text-xs uppercase tracking-wider mb-2 inline-flex items-center gap-1" style={{ color: result.success ? "#6ee7b7" : "#fdba74" }}>
-                {result.success ? <Sparkles size={12} strokeWidth={2} /> : <CircleX size={12} strokeWidth={2} />}
-                {result.success ? "任務成功" : "不太順利"}
-              </p>
-              <p className="text-sm text-zinc-300 leading-relaxed mb-3">{result.narration}</p>
-              <div className="flex items-center gap-4 text-xs flex-wrap mb-2"><span className="text-gold">＋{result.points} 點數</span>{result.growth?.capped && <span className="text-zinc-500">本週成長已達上限</span>}</div>
-              {result.growth && !result.growth.capped && (
-                growthRevealed
-                  ? ((result.growth.gain ?? 0) > 0
-                      ? <p className="text-xs inline-flex items-center gap-1" style={{ color: "#6ee7b7" }}><Sparkles size={11} strokeWidth={2} />「{result.growth.skillName}」{result.growth.old} → {result.growth.new}</p>
-                      : <p className="text-xs text-zinc-500">成長檢定未通過（{result.growth.d100} ≤ {result.growth.old}）</p>)
-                  : <GrowthRollReveal growth={result.growth} onRevealed={() => setGrowthRevealed(true)} />
-              )}
-              <button type="button" onClick={() => setResult(null)} className="mt-3 block text-xs text-zinc-500 hover:text-zinc-300 underline decoration-dotted">收起</button>
-            </div>
-          )}
+          <History rows={history} cards={cards} hideGrowth={!!result} />
 
-          {/* History */}
-          {history.length > 0 && (
-            <div className="rounded-xl p-4" style={{ background: "rgba(22,19,16,0.8)", border: "1px solid #2a2418" }}>
-              <p className="text-sm text-gold mb-3">近期任務紀錄</p>
-              <div className="flex flex-col gap-1.5">
-                {history.map((h) => {
-                  const m = missionByKey(h.mission_type);
-                  const o = h.outcome;
-                  const name = cards.find((c) => c.id === h.card_id)?.name ?? "調查員";
-                  const grew = o?.growth && (o.growth.gain ?? 0) > 0;
-                  return (
-                    <div key={h.id} className="flex items-center gap-3 text-xs py-1.5 border-b last:border-0" style={{ borderColor: "rgba(42,36,24,0.6)" }}>
-                      <span className={`px-1.5 py-0.5 rounded shrink-0 ${o?.success ? "text-emerald-300" : "text-rose-300"}`} style={{ border: `1px solid ${o?.success ? "rgba(16,94,66,0.6)" : "rgba(153,27,27,0.6)"}`, background: o?.success ? "rgba(6,78,59,0.3)" : "rgba(127,29,29,0.25)" }}>{o?.success ? "成功" : "失敗"}</span>
-                      <span className="shrink-0">{m && (() => { const Icon = MISSION_ICON[m.key] ?? Compass; return <Icon size={13} strokeWidth={2} className="text-zinc-500" />; })()}</span>
-                      <span className="text-zinc-300 w-24 truncate shrink-0">{m?.name}</span>
-                      <span className="text-zinc-500 flex-1 truncate">{name} · {o ? `+${o.points} 點` : "—"}{grew ? `，${o?.growth?.skillName} +1` : ""}</span>
-                      <span className="text-gold tabular-nums shrink-0">＋{o?.points ?? 0}</span>
-                    </div>
-                  );
-                })}
+          <div className="il-go">
+            <div className="px-4 py-3">
+              {problem && <div className="mb-2">{problem}</div>}
+              <div className="flex items-center gap-4">
+                <p className="min-w-0 flex-1 text-sm text-zinc-300">
+                  <span className="block truncate font-bold text-zinc-100">{card.name}，{mission.name}</span>
+                  {allInRooms ? "所有調查員都在冒險中，暫時不能派出。" : <>成功率 {chance.rate}%，{chance.points} 點</>}
+                </p>
+                <button type="button" disabled={working || inRoomIds.has(card.id)} className="il-btn px-7 sm:px-10 shrink-0"
+                  onClick={async () => { if (await send("dispatch", { cardId: card.id, missionType: mission.key, growthSkill: skill }, "出發失敗。")) window.scrollTo(0, 0); }}>
+                  {working ? "出發中…" : <>出發 <ArrowRight size={17} /></>}
+                </button>
               </div>
             </div>
-          )}
+          </div>
         </>
       )}
+
+      {picking && !active && <Roster cards={cards} inRoomIds={inRoomIds} chosen={card.id} onPick={chooseCard} onClose={() => setPicking(false)} />}
+      {result && (
+        <Result outcome={result.outcome} total={points} onClose={() => setResult(null)} onPray={() => router.push("/pray")}
+          onAgain={() => { if (cards.some((c) => c.id === result.cardId) && !inRoomIds.has(result.cardId)) chooseCard(result.cardId); setResult(null); }} />
+      )}
     </div>
+  );
+}
+
+/** One mission = one place, and one lantern-lit investigator walking through it. */
+function Scene({ mission, walking, className = "" }: { mission: string; walking: boolean; className?: string }) {
+  const src = `/interlude/bg-${mission}.webp`;
+  return (
+    <div className={`il-scene ${walking ? "is-walking" : ""} ${className}`} role="img" aria-label={`${missionByKey(mission)?.name ?? "任務"}的場景，提燈的調查員${walking ? "正在走路" : "站著"}`}>
+      <div key={mission} className="il-track" style={{ ["--loop" as string]: mission === "physical_training" ? "22s" : "20s" }}>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        {[0, 1, 2, 3].map((n) => <img key={n} src={src} alt="" className={n % 2 ? "is-mirror" : ""} />)}
+      </div>
+      <div className="il-shade" />
+      <div className="il-walker"><span className="il-lamp" /><span className="il-step"><span className="il-body" /></span></div>
+    </div>
+  );
+}
+
+function Sheet({ label, onClose, children, wide }: { label: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = ref.current;
+    if (d && !d.open) d.showModal();
+    document.documentElement.style.overflow = "hidden";
+    return () => { document.documentElement.style.overflow = ""; };
+  }, []);
+  const close = () => ref.current?.close();
+  return (
+    <dialog ref={ref} aria-label={label} onClose={onClose} onClick={(e) => { if (e.target === ref.current) close(); }} className={`il-sheet ${wide ? "is-wide" : ""}`}>
+      <div className="relative p-5 sm:p-7">
+        <button type="button" aria-label="關閉" onClick={close} className="icon-btn !absolute top-3 right-3 z-10"><X size={20} /></button>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+
+function Roster({ cards, inRoomIds, chosen, onPick, onClose }: {
+  cards: CharacterCard[]; inRoomIds: Set<string>; chosen: string; onPick: (id: string) => void; onClose: () => void;
+}) {
+  return (
+    <Sheet label="選擇調查員" onClose={onClose} wide>
+      <h2 className="font-serif font-black text-gold text-xl pr-12">派誰去？</h2>
+      <p className="text-sm text-zinc-300 mt-1 mb-5">冒險中的調查員不能派出。</p>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+        {cards.map((c) => {
+          const busy = inRoomIds.has(c.id);
+          return (
+            <button key={c.id} type="button" disabled={busy} aria-pressed={c.id === chosen} aria-label={`${c.name}，${c.occupation ?? "調查員"}${busy ? "，冒險中" : ""}`}
+              onClick={() => onPick(c.id)} className={`gtap ${busy ? "opacity-60" : ""}`}>
+              <span className="relative block">
+                <CardFace card={c} selected={c.id === chosen && !busy} />
+                {busy && <span className="absolute inset-x-0 top-[38%] grid place-items-center"><span className="text-[13px] px-3 py-1.5 rounded-full bg-surface-dark border border-gold/50 text-gold-light">冒險中</span></span>}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </Sheet>
+  );
+}
+
+function useCountUp(to: number) {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { setN(to); return; }
+    const t0 = performance.now(); let id = 0;
+    const tick = () => { const p = Math.min(1, (performance.now() - t0) / 900); setN(Math.round(to * (1 - (1 - p) ** 3))); if (p < 1) id = requestAnimationFrame(tick); };
+    id = requestAnimationFrame(tick);
+    // A background tab draws no frames; the number must still end up right.
+    const finish = setTimeout(() => setN(to), 1200);
+    return () => { cancelAnimationFrame(id); clearTimeout(finish); };
+  }, [to]);
+  return n;
+}
+
+/** The server has already rolled and saved everything; this only shows it. */
+function Result({ outcome, total, onAgain, onPray, onClose }: { outcome: Outcome; total: number; onAgain: () => void; onPray: () => void; onClose: () => void }) {
+  const { success, growth, narration, points } = outcome;
+  const [rolled, setRolled] = useState(!(growth && !growth.capped && typeof growth.d100 === "number"));
+  const shown = useCountUp(points);
+  const grew = (growth?.gain ?? 0) > 0;
+  return (
+    <Sheet label="任務成果" onClose={onClose}>
+      <div className="text-center pt-6">
+        <span className={`il-stamp ${success ? "text-gold-light border-gold" : "text-zinc-300 border-zinc-500"}`}>{success ? "任務成功" : "不太順利"}</span>
+        <p className="text-[15px] leading-loose text-zinc-200 mt-6 text-left">{narration}</p>
+        <p className="mt-5 font-serif font-black text-gold-light text-4xl tabular-nums">＋{shown}<span className="text-base font-bold ml-1.5">點</span></p>
+        {!success && <p className="text-sm text-zinc-300 mt-3">這次沒有成長，但也沒有任何損失。</p>}
+        {growth && (
+          <div className="mt-6 pt-5 border-t border-surface-border">
+            {growth.capped ? <p className="text-sm text-zinc-300">這位調查員 7 天內已經成長 {INTERLUDE_WEEKLY_GROWTH_CAP} 次，這次不擲成長骰。</p>
+              : !rolled ? <GrowthRollReveal growth={growth} onRevealed={() => setRolled(true)} />
+              : (
+                <div role="status">
+                  <p className={`font-serif font-black text-2xl ${grew ? "text-emerald-300" : "text-zinc-200"}`}>
+                    {growth.skillName} {growth.old}{grew ? <> <ArrowRight size={20} className="inline align-[-2px]" /> {growth.new}</> : "，沒有變"}
+                  </p>
+                  <p className="text-sm text-zinc-300 mt-2">擲出 {growth.d100}，{grew ? "高於" : "沒有高於"} {growth.old}</p>
+                </div>
+              )}
+          </div>
+        )}
+        {rolled && (
+          <div className="mt-6 grid gap-3">
+            <button type="button" onClick={onAgain} className="il-btn w-full">再派一次</button>
+            {total >= PRAY_COST && <button type="button" onClick={onPray} className="il-line w-full">你有 {total} 點，去祈願</button>}
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** hideGrowth: while the result is open, do not give the growth roll away behind it. */
+function History({ rows, cards, hideGrowth }: { rows: HistoryRow[]; cards: CharacterCard[]; hideGrowth?: boolean }) {
+  if (rows.length === 0) return <div className="h-8" />;
+  return (
+    <section className="mt-9 mb-10">
+      <h2 className="font-serif font-bold text-gold text-base mb-1">最近的任務</h2>
+      <ul className="divide-y divide-surface-border">
+        {rows.map((h, i) => {
+          const o = h.outcome, grew = (o?.growth?.gain ?? 0) > 0 && !(hideGrowth && i === 0);
+          return (
+            <li key={h.id} className="py-3 flex items-center gap-3 text-sm">
+              {o?.success ? <Check size={17} className="text-emerald-300 shrink-0" aria-label="成功" /> : <X size={17} className="text-zinc-400 shrink-0" aria-label="失敗" />}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-zinc-200">{cards.find((c) => c.id === h.card_id)?.name ?? "調查員"}，{missionByKey(h.mission_type)?.name ?? "任務"}</span>
+                {grew && <span className="text-[13px] text-emerald-300 inline-flex items-center gap-1"><Sparkles size={12} />{o?.growth?.skillName} +1</span>}
+              </span>
+              <b className="text-gold tabular-nums">＋{o?.points ?? 0}</b>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

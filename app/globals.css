@@ -95,53 +95,66 @@ body {
 }
 @keyframes gm-caret-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 
-/* ─── 幕間任務 idle scene ─────────────────────────────────────────────────
-   Two identical background copies sit side by side in a track; translating the
-   track by exactly -50% scrolls one full copy past and loops seamlessly — works
-   at any scale, so no pixel width is needed. The character stays centered; only
-   the world moves. Pixel art stays crisp. */
-.il-scene { position: relative; overflow: hidden; }
-.il-track {
-  position: absolute; inset: 0; display: flex; width: max-content;
-  animation: il-scroll var(--il-speed, 40s) linear infinite;
-  will-change: transform;
+/* ─── 幕間任務 (app/interlude/page.tsx) ──────────────────────────────────────
+   Buttons, mission rows and the two pop-ups, then the walking scene. */
+.il-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 48px; border-radius: 10px; background: #c9a96e; color: #0c0a07; font-family: 'Noto Serif TC', serif; font-weight: 900; font-size: 16px; white-space: nowrap; }
+.il-btn:hover { background: #d4b87a; }
+.il-btn:active, .il-line:active { transform: scale(.98); }
+.il-btn:disabled { opacity: .6; cursor: not-allowed; }
+.il-btn.is-glowing { height: 56px; font-size: 18px; animation: il-glow 2.4s ease-in-out infinite; }
+@keyframes il-glow { 0%, 100% { box-shadow: 0 0 10px rgba(212,184,122,.25); } 50% { box-shadow: 0 0 30px rgba(212,184,122,.6); } }
+.il-line { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 44px; border-radius: 10px; border: 1px solid rgba(201,169,110,.45); color: #d4b87a; font-size: 14px; white-space: nowrap; }
+.il-line:hover { background: rgba(201,169,110,.1); }
+.il-btn:focus-visible, .il-line:focus-visible, .il-mission button:focus-visible, .il-rules summary:focus-visible { outline: 2px solid #d4b87a; outline-offset: 2px; }
+.il-mission { border: 1px solid #2a2418; border-radius: 12px; background: #13100b; transition: border-color .15s; }
+.il-mission:hover { border-color: rgba(201,169,110,.4); }
+.il-mission.is-on { border-color: #c9a96e; background: #1c1710; }
+.il-rules summary { cursor: pointer; color: #d4b87a; font-size: 14px; padding: 12px 2px; list-style: none; text-decoration: underline; text-underline-offset: 4px; text-decoration-color: rgba(201,169,110,.4); }
+.il-rules summary::-webkit-details-marker { display: none; }
+.il-go { position: sticky; bottom: 0; z-index: 20; margin: 0 -16px; background: #0c0a07; border-top: 1px solid #2a2418; }
+/* 「返回遊戲」 must not sit on top of 出發. */
+body:has(.il-go) .active-game-popup { bottom: 96px; }
+.il-slot .gcard .text-base { font-size: 14px; }
+@media (max-width: 767px) {
+  .il-slot .gcard .pb-4 { padding-bottom: 12px; }
+  .il-slot .gcard .text-base { font-size: 13px; }
+  .il-slot .gcard .text-\[13px\] { font-size: 12px; }
 }
-.il-tile { height: 100%; width: auto; display: block; image-rendering: pixelated; }
-@keyframes il-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
-/* Gentle up/down bob so the character reads as walking even from a single GIF. */
-.il-char { image-rendering: pixelated; animation: il-bob 0.9s ease-in-out infinite; will-change: transform; }
-@keyframes il-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+.il-sheet { margin: auto auto 0; width: 100%; max-width: none; max-height: 94vh; max-height: 94dvh; padding: 0; border: 1px solid #3a2f1c; border-bottom: 0; border-radius: 18px 18px 0 0; background: #100d09; color: inherit; overflow-y: auto; overscroll-behavior: contain; }
+.il-sheet::backdrop { background: rgba(5,4,2,.88); }
+.il-sheet[open] { animation: il-sheet .26s cubic-bezier(.2,.8,.3,1); }
+@media (min-width: 640px) {
+  .il-sheet { margin: auto; width: 420px; border-bottom: 1px solid #3a2f1c; border-radius: 16px; }
+  .il-sheet.is-wide { width: min(820px, calc(100vw - 48px)); }
+}
+@keyframes il-sheet { from { opacity: 0; transform: translateY(40px); } }
+.il-stamp { display: inline-block; font-family: 'Noto Serif TC', serif; font-weight: 900; font-size: 26px; letter-spacing: .12em; padding: 7px 14px 9px 18px; border: 3px double; border-radius: 8px; transform: rotate(-5deg); animation: il-stamp .42s cubic-bezier(.3,1.4,.5,1) both; }
+@keyframes il-stamp { 0% { opacity: 0; transform: rotate(-5deg) scale(1.9); } 60% { opacity: 1; transform: rotate(-5deg) scale(.94); } 100% { transform: rotate(-5deg); } }
 
-/* ─── Walk cycle from a sprite sheet (8 frames, /interlude/char-walk-frames.png)
-   Every frame is baseline-aligned and anchored on the head, so no CSS bob is
-   added here — the head rise and fall is already IN the art, which reads far
-   better than a sine wave applied to a static image.
-   image-rendering stays AUTO: the art is antialiased pixel-art, and it renders
-   at ~0.5 scale, where `pixelated` turns the soft edges to gravel. */
-.il-walk {
-  --il-frames: 8;
-  width: var(--il-walk-w);
-  height: var(--il-walk-h);
-  background-image: url("/interlude/char-walk-frames.png");
-  background-repeat: no-repeat;
-  background-size: calc(var(--il-walk-w) * var(--il-frames)) 100%;
-  background-position: 0 0;
-  /* 1.8s per cycle is not a taste call — it is the speed at which the feet do
-     not slide. The world scrolls 1776px per --il-speed (30s → 59px/s), the
-     figure is ~146px tall (~83px per metre), and one cycle covers a ~1.4m
-     stride ≈ 117px. 117/59 ≈ 1.8s. The old 0.8s cycled the legs 3.4x faster
-     than the ground moved, which reads as moonwalking. Change one of the two
-     and recompute the other. */
-  animation: il-walk-cycle var(--il-walk-dur, 1.8s) steps(8) infinite;
-  will-change: background-position;
-}
-@keyframes il-walk-cycle {
-  from { background-position: 0 0; }
-  to   { background-position: calc(var(--il-walk-w) * -8) 0; }
-}
-.il-walk.il-paused { animation: none; }
-/* Paused states (no active mission / arrived) — the world holds still. */
-.il-track.il-paused, .il-char.il-paused { animation: none; }
+/* The scene. Everything is sized from its height, so the figure always stands
+   on the drawn floor (87% down). The picture is tiled with its own mirror
+   image, so moving the track by half its width loops without a visible join. */
+.il-scene { position: relative; overflow: hidden; background: #0c0a07; container-type: size; }
+.il-track { position: absolute; inset: 0 auto 0 0; display: flex; width: max-content; opacity: .52; animation: il-scroll var(--loop) linear infinite paused, il-fade .45s ease-out; }
+.il-track img { height: 100%; width: auto; max-width: none; margin-right: -1px; display: block; }
+.il-track .is-mirror { transform: scaleX(-1); }
+.is-walking .il-track { animation-play-state: running; }
+@keyframes il-scroll { to { transform: translateX(-50%); } }
+@keyframes il-fade { from { opacity: 0; } }
+.il-shade { position: absolute; inset: 0 -1px; background: radial-gradient(ellipse 27cqh 46cqh at 50% 64%, rgba(12,10,7,.82), rgba(12,10,7,.5) 55%, transparent), linear-gradient(90deg, #0c0a07 1px, transparent 12%, transparent 88%, #0c0a07 calc(100% - 3px)); }
+/* Nine 544x716 frames in one row: 0-7 are two steps, 8 is standing. The 2.1s
+   cycle and --loop are set together so the feet keep up with the ground;
+   change one and recompute the other. */
+.il-walker { position: absolute; left: 50%; bottom: 8%; height: 66cqh; aspect-ratio: 544/716; transform: translateX(-46%); }
+.il-step, .il-body { position: absolute; inset: 0; display: block; }
+.il-body { background: url("/interlude/investigator-walk.webp") 100% 0 / 900% 100% no-repeat; filter: sepia(.35) saturate(1.35) brightness(1.1); }
+.is-walking .il-body { animation: il-frames 2.1s steps(8, jump-none) infinite; }
+.is-walking .il-step { animation: il-rise 1.05s ease-in-out infinite; }
+@keyframes il-frames { from { background-position: 0 0; } to { background-position: 87.5% 0; } }
+@keyframes il-rise { 0%, 100% { transform: translateY(.5%); } 50% { transform: translateY(-.7%); } }
+.il-lamp { position: absolute; left: 82%; top: 47%; width: 86cqh; height: 86cqh; transform: translate(-50%,-50%); border-radius: 50%; background: radial-gradient(circle, rgba(240,205,130,.34), rgba(212,170,95,.12) 38%, transparent 68%); animation: il-lamp 3.4s ease-in-out infinite; }
+@keyframes il-lamp { 0%, 100% { opacity: .9; } 22% { opacity: .72; } 30% { opacity: 1; } 61% { opacity: .8; } 70% { opacity: .96; } }
+@media (max-width: 639px) { .il-track { opacity: .74; } }
 
 /* ─── 舊神祈願 altar (components/PrayAltar.tsx) ───────────────────────────── */
 /* The artwork as a coordinate system: children are placed in % of the picture
@@ -234,7 +247,7 @@ button:hover > .pray-alcove, button:focus-visible > .pray-alcove { border-color:
 /* Respect users who prefer no motion. */
 @media (prefers-reduced-motion: reduce) {
   .fx-dread, .gm-dot, .gm-caret,
-  .il-track, .il-char, .il-walk, .pray-coals, .pray-alcove { animation: none; }
+  .il-track, .il-step, .il-body, .il-lamp, .il-btn, .il-sheet[open], .il-stamp, .pray-coals, .pray-alcove { animation: none; }
   .pray-smoke, .pray-spark, .pray-flash { display: none; }
   .pray-stage, .pray-stage *, .pray-answer > *, .pray-relic { animation-duration: .01s !important; transition: none !important; }
 }

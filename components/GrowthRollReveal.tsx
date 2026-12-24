@@ -21,12 +21,11 @@ export function GrowthRollReveal({ growth, onRevealed }: { growth: Growth; onRev
   const was = growth.old ?? 0, now = (growth.gain ?? 0) > 0 ? growth.new ?? was : was;
   if (rolling) return <DiceStage steps={[growthStep(growth.skillName ?? "技能", growth.d100 ?? 0, was, now)]} onDone={onRevealed} />;
   return (
-    <div className="flex items-center gap-3 flex-wrap">
-      <button type="button" onClick={() => setRolling(true)}
-        className="inline-flex items-center gap-2 h-11 px-4 rounded-lg bg-gold text-surface-dark font-bold text-sm shrink-0 hover:bg-gold-light">
-        <Dices size={18} strokeWidth={2} aria-hidden />擲成長骰
+    <div className="grid gap-4 justify-items-center text-center">
+      <p className="text-sm text-zinc-300">擲出高於 <b className="text-zinc-100">{was}</b>，「{growth.skillName}」就會 +1</p>
+      <button type="button" onClick={() => setRolling(true)} className="il-btn w-full">
+        <Dices size={19} strokeWidth={2} aria-hidden />擲成長骰
       </button>
-      <p className="text-sm text-zinc-400">「{growth.skillName}」現在 {was}，擲出高於 {was} 就會變強。</p>
     </div>
   );
 }

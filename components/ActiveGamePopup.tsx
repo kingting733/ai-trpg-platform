@@ -62,7 +62,7 @@ export function ActiveGamePopup() {
   if (!room || dismissed || isInGame) return null;
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 w-80 animate-in">
+    <div className="active-game-popup fixed bottom-6 right-6 z-50 w-80 animate-in">
       <div
         className="rounded-xl p-4"
         style={{
