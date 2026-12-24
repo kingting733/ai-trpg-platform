@@ -200,35 +200,100 @@ body {
 /* Paused states (no active mission / arrived) — the world holds still. */
 .il-track.il-paused, .il-char.il-paused { animation: none; }
 
-/* ─── 舊神祈願 altar ──────────────────────────────────────────────────────── */
-/* Incense smoke rising from the burner — three staggered wisps. */
+/* ─── 舊神祈願 altar (components/PrayAltar.tsx) ───────────────────────────── */
+/* The artwork as a coordinate system: children are placed in % of the picture
+   (eye 51.6% 31%, burner mouth 53% 51%), so light lands on the painted things at
+   any screen size. The art is black at its edges, so the sides just fade out. */
+.pray-scene {
+  position: absolute; top: var(--scene-top, 0); left: 50%; pointer-events: none;
+  height: var(--scene-h); aspect-ratio: 1576 / 998; transform: translateX(calc(var(--scene-cx) * -1));
+  transform-origin: 0 0;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent);
+}
+.pray-art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.pray-sigil {
+  opacity: .28; filter: brightness(2.6) saturate(1.5); mix-blend-mode: screen;
+  -webkit-mask-image: radial-gradient(circle at 51.6% 31%, #000 0 14%, transparent 17.5%);
+  mask-image: radial-gradient(circle at 51.6% 31%, #000 0 14%, transparent 17.5%);
+}
+.pray-coals {
+  position: absolute; left: 53%; top: 53%; width: 34%; aspect-ratio: 1.5; transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse, rgba(201,140,60,.34), rgba(201,140,60,.12) 42%, transparent 70%);
+  mix-blend-mode: screen; animation: pray-breathe 3.6s ease-in-out infinite;
+}
+@keyframes pray-breathe { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
+
+/* The ritual: a full-screen dialog over the same picture. */
+.pray-ritual {
+  position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; overflow-x: hidden; overflow-y: auto; background: #050402; color: #e4d8be;
+}
+.pray-ritual::backdrop { background: #050402; }
+.pray-stage { position: fixed; inset: 0; overflow: hidden; --scene-h: 100dvh; --scene-cx: 51.6%; animation: gacha-fade-in .35s ease-out both; }
+.pray-stage .pray-base { transition: filter 1.8s ease-in; filter: brightness(1.1); }
+.pray-stage .pray-sigil { opacity: 0; filter: brightness(4.5) saturate(1.6); }
+.pray-stage[data-phase="offering"] .pray-base { filter: brightness(.45); }
+.pray-stage[data-phase="offering"] .pray-sigil { animation: pray-sigil-wake 2s ease-in both; }
+.pray-stage[data-phase="offering"] .pray-coals { animation: pray-coals-flare 2s ease-in both; }
+.pray-stage[data-phase="reveal"] .pray-base { filter: brightness(.16); transition-duration: .3s; }
+.pray-stage[data-phase="reveal"] .pray-sigil { opacity: .4; filter: brightness(3) saturate(1.5); }
+.pray-stage[data-phase="reveal"] .pray-coals { opacity: .15; animation: none; }
+@keyframes pray-sigil-wake { 0% { opacity: 0; } 55% { opacity: .35; } 70% { opacity: .2; } 100% { opacity: 1; } }
+@keyframes pray-coals-flare { 0% { opacity: .5; } 60% { opacity: 1; } 100% { opacity: 1; transform: translate(-50%, -50%) scale(1.7); } }
+/* Sparks leave the burner and are drawn into the eye. */
+.pray-spark {
+  position: absolute; left: 53%; top: 50%; width: 4px; height: 4px; border-radius: 50%; opacity: 0;
+  background: #e4d8be; box-shadow: 0 0 6px #c9a96e, 0 0 12px rgba(201,169,110,.7);
+  animation: pray-spark 1.25s cubic-bezier(.5,0,.8,.6) infinite;
+}
+@keyframes pray-spark {
+  0%   { left: 53%; top: 50%; opacity: 0; transform: translateX(var(--x0)); }
+  20%  { opacity: 1; }
+  60%  { transform: translateX(var(--x1)); }
+  100% { left: 51.6%; top: 31%; opacity: 0; transform: translateX(0) scale(.4); }
+}
 .pray-smoke {
-  position: absolute; bottom: 0; left: 50%;
-  width: 3px; height: 46px; border-radius: 999px;
-  background: linear-gradient(180deg, transparent, rgba(200,190,170,0.35));
-  filter: blur(3px);
-  transform-origin: bottom center;
-  animation: pray-smoke-rise 4.2s ease-in-out infinite;
+  position: absolute; left: 53%; top: 46%; width: 26%; aspect-ratio: 1; border-radius: 50%; opacity: 0;
+  background: radial-gradient(circle, rgba(200,190,170,.42), transparent 66%);
+  animation: pray-smoke-swell 2.2s ease-in both;
 }
-.pray-smoke:nth-child(2) { animation-delay: 1.4s; height: 60px; opacity: 0.7; }
-.pray-smoke:nth-child(3) { animation-delay: 2.8s; height: 38px; opacity: 0.5; }
-@keyframes pray-smoke-rise {
-  0%   { transform: translateX(-50%) translateY(0) scaleY(0.4) rotate(0deg); opacity: 0; }
-  25%  { opacity: 0.8; }
-  60%  { transform: translateX(-46%) translateY(-46px) scaleY(1.1) rotate(6deg); opacity: 0.45; }
-  100% { transform: translateX(-54%) translateY(-90px) scaleY(1.3) rotate(-5deg); opacity: 0; }
+@keyframes pray-smoke-swell {
+  0%   { opacity: 0; transform: translate(-50%, 10%) scale(.3); }
+  60%  { opacity: .8; }
+  100% { opacity: .95; transform: translate(calc(-50% + var(--x1)), -85%) scale(2.3); }
 }
-/* Candle-light breathing over the whole altar. */
-.pray-glow { animation: pray-glow-breathe 3.6s ease-in-out infinite; }
-@keyframes pray-glow-breathe { 0%, 100% { opacity: 0.75; } 50% { opacity: 1; } }
-/* Reveal: the item card fades up out of the smoke. */
-.pray-reveal { animation: pray-reveal-rise 0.9s ease-out both; }
-@keyframes pray-reveal-rise { from { opacity: 0; transform: translateY(18px) scale(0.96); } to { opacity: 1; transform: none; } }
+/* What comes out sits exactly over the eye. */
+.pray-answer { position: relative; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; text-align: center; padding: max(20px, calc(31dvh - 76px)) 20px 32px; }
+.pray-answer > * { text-shadow: 0 0 10px #050402, 0 1px 3px #050402; animation: gacha-fade-up .5s ease-out both; }
+.pray-relic { position: relative; animation: pray-relic-in .7s cubic-bezier(.2,.8,.2,1) both !important; }
+@keyframes pray-relic-in { from { opacity: 0; transform: scale(.45); filter: brightness(4); } to { opacity: 1; transform: none; filter: none; } }
+.pray-flash {
+  position: absolute; left: 50%; top: 50%; width: 260px; height: 260px; margin: -130px 0 0 -130px; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, #f3ead6 0%, var(--accent) 26%, transparent 66%);
+  animation: gacha-burst .9s ease-out both;
+}
+
+/* 祭品閣 — one alcove per relic. Light falls from the arch when it is filled. */
+.pray-alcove {
+  position: relative; display: grid; place-items: center; width: 132px; max-width: 100%; height: clamp(140px, 20vw, 168px); margin: 0 auto; padding-top: 14px;
+  border-radius: 999px 999px 4px 4px; border: 1px solid #2a2418; background: #0c0a07;
+  box-shadow: inset 0 14px 30px rgba(0,0,0,.75); transition: border-color .2s;
+}
+.pray-alcove[data-owned="true"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, #2a2418);
+  background: radial-gradient(ellipse 80% 75% at 50% 62%, color-mix(in srgb, var(--accent) 22%, #161310), #0c0a07 78%);
+}
+button:hover > .pray-alcove, button:focus-visible > .pray-alcove { border-color: var(--accent); }
+.pray-alcove[data-new="true"] { animation: pray-new 1.4s ease-out 2; }
+@keyframes pray-new { 0%, 100% { box-shadow: inset 0 14px 30px rgba(0,0,0,.75), 0 0 0 0 transparent; } 40% { box-shadow: inset 0 14px 30px rgba(0,0,0,.4), 0 0 34px var(--accent); } }
 
 /* Respect users who prefer no motion. */
 @media (prefers-reduced-motion: reduce) {
   .fx-dread, .gm-dot, .gm-caret, .gm-thinking-line, .dice-roll, .dice-roll::after,
-  .il-track, .il-char, .il-walk, .pray-smoke, .pray-glow, .pray-reveal { animation: none; }
+  .il-track, .il-char, .il-walk, .pray-coals, .pray-alcove { animation: none; }
+  .pray-smoke, .pray-spark, .pray-flash { display: none; }
+  .pray-stage, .pray-stage *, .pray-answer > *, .pray-relic { animation-duration: .01s !important; transition: none !important; }
 }
 
 /* ─── 調查員召喚 — character-card gacha (components/GachaSummon.tsx) ─────────

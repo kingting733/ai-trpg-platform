@@ -1,6 +1,6 @@
 # 舊神祈願 altar art
 
-Drop `altar.png` here (the dark altar scene, e.g. your incense-burner mock,
-~1200×760 or similar wide crop). The /pray page uses it as the full-bleed
-backdrop; until it exists a candle-lit CSS gradient stands in. The smoke
-animation overlays near the center-bottom (the burner area).
+`altar.png` (1576×998) is the picture behind /pray and its full-screen ritual.
+The lights are placed in % of this picture (eye 51.6% 31%, burner mouth 53% 51%),
+so a replacement needs the same composition, or new numbers in the `.pray-*`
+rules of `app/globals.css`. Its edges must stay black: the sides fade out.

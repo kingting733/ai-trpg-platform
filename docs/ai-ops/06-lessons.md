@@ -201,3 +201,11 @@
 - Root causes: (1) the preview had none of 2ac7fba; (2) even on production the fix only guaranteed "not narrated → no button". Nothing guaranteed the object WAS narrated: the new THINGS IN PLAIN SIGHT line contradicted two older rules (「entering a room reveals ZERO clues」, 「reveal only what was earned」); (3) "already shown" was judged on all recent text, so 「告示」 at the gate counted for the notice in another building.
 - Fix: object vs contents are separate in the prompt; `describeMissedSights` appends one sentence when the GM leaves a visible object out (logged as `[sights]`); `location_state.clues_shown` records it per clue; hidden or held objects are never volunteered; buttons that award without dice no longer show a skill number.
 - Rules: (a) before debugging a "fix that did not work", confirm WHICH deployment served the request (`domain=` in the log line); (b) when adding a prompt rule, search the prompt for rules that forbid the same thing; (c) if a player must be told something, the server says it when the AI does not.
+
+### 2026-12-24 — Clicking 祈願 three times in one tick charged the player more than once
+- Context: found while testing the /pray redesign against a fake database; the old page had the same code.
+- Root cause: the guard was React state (`if (working) return`). State only changes on the next render, so clicks in the same tick all saw `false` and each sent a paid request. The server charged each one correctly — they were real, separate prayers.
+- Also fixed: the page ignored load errors, so a failed read showed 0 points and an empty shelf, which looks like lost items.
+- Fix: a `useRef` lock taken before the first await; load errors are logged and shown with a retry.
+- Rules: (a) any button that spends something needs a ref (or server-side idempotency), never state alone; (b) never render a failed read as zero.
+- Files updated: lessons only.
