@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import Link from "next/link";
 import { X } from "lucide-react";
-import { ItemFactsBlock, ItemGlyph, ItemMedallion, RARITY_ACCENT, RarityName } from "@/components/ItemCard";
+import { ItemArt, ItemFactsBlock, RARITY_ACCENT, RarityName } from "@/components/ItemCard";
 import { GOLD_BUTTON, LINE_BUTTON } from "@/components/PrayAltar";
 import { MYTHOS_ZH_BY_KEY } from "@/lib/game/mythos";
 import { ITEM_POOL, effectText, itemById, type ItemDef, type ItemRarity } from "@/lib/game/items";
@@ -46,7 +46,7 @@ export function ItemCabinet({ owned, cards, newId, onOpen }: { owned: Set<string
                 return (
                   <li key={item.id}>
                     <button type="button" onClick={() => onOpen(item)} className="block w-full rounded-lg text-center focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-gold-light">
-                      <span className="pray-alcove" data-owned="true" data-new={item.id === newId}><ItemGlyph item={item} size={60} /></span>
+                      <span className="pray-alcove" data-owned="true" data-new={item.id === newId}><ItemArt item={item} size={104} /></span>
                       <span className="mt-3 block font-serif text-lg font-bold leading-snug text-[#e4d8be]">{item.name}</span>
                       <span className="mt-1 block text-[15px] leading-snug text-zinc-400">{spell ? `禁咒「${MYTHOS_ZH_BY_KEY[spell] ?? spell}」` : effectText(item)}</span>
                       <span className={`mt-1 block text-[15px] leading-snug ${holder ? "text-gold" : "text-zinc-400"}`}>
@@ -107,7 +107,7 @@ export function ItemWindow({ item, cards, working, error, onClose, onEquip, onBi
   return (
     <Window title={item.name} onClose={onClose}>
       <div className="flex items-center gap-5">
-        <ItemMedallion item={item} size={92} />
+        <ItemArt item={item} size={112} eager />
         <div className="min-w-0">
           <p className="text-base"><RarityName rarity={item.rarity} />{spell && <span className="text-zinc-300">，禁咒「{spellZh}」</span>}</p>
           <p className="mt-1 font-serif text-base leading-relaxed text-zinc-300">{item.flavor}</p>

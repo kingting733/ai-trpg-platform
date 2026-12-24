@@ -1,9 +1,7 @@
 "use client";
 
-import {
-  BellOff, BookOpenText, BookUser, Brain, CassetteTape, Compass, DoorClosed, FileSignature, Flame, Flashlight,
-  IdCard, Lasso, Newspaper, Package, Skull, Tag, Worm, type LucideIcon,
-} from "lucide-react";
+import { useState } from "react";
+import { Brain, Flame, Package } from "lucide-react";
 import { RARITY_ZH, itemFacts, type ItemDef, type ItemRarity } from "@/lib/game/items";
 
 // How a 祭品 looks, wherever it appears: its own drawing, its rarity light, and
@@ -16,37 +14,18 @@ export const RARITY_ACCENT: Record<ItemRarity, string> = {
   legendary: "#c9a96e",
 };
 
-const GLYPH: Record<string, LucideIcon> = {
-  old_flashlight: Flashlight,
-  yellowed_clipping: Newspaper,
-  red_string_half: Lasso,
-  old_cassette: CassetteTape,
-  black_thread_compass: Compass,
-  moldy_roster: BookUser,
-  night_shift_pass: IdCard,
-  cracked_bell: BellOff,
-  tome_necronomicon: BookOpenText,
-  tome_de_vermis: Worm,
-  tome_nameless_cults: Skull,
-  floor14_nameplate: Tag,
-  nameless_contract: FileSignature,
-  old_god_seal: DoorClosed,
-};
+/** Cut-out paintings, one per item, named by item id. */
+export const itemArtSrc = (id: string) => `/pray/items/${id}.webp`;
 
-export function ItemGlyph({ item, size }: { item: ItemDef; size: number }) {
-  const Icon = GLYPH[item.id] ?? Package;
+/** The painting of an item. A new item without one gets a plain package. */
+export function ItemArt({ item, size, eager }: { item: ItemDef; size: number; eager?: boolean }) {
+  const [missing, setMissing] = useState(false);
   const accent = RARITY_ACCENT[item.rarity];
-  return <Icon size={size} strokeWidth={1.1} aria-hidden="true" style={{ color: accent, filter: `drop-shadow(0 0 ${size / 5}px ${accent}66)` }} />;
-}
-
-/** The relic in its ring — the detail window and the ritual share it. */
-export function ItemMedallion({ item, size }: { item: ItemDef; size: number }) {
-  const accent = RARITY_ACCENT[item.rarity];
+  const glow = { filter: `${size < 200 ? "brightness(1.3) " : ""}drop-shadow(0 0 ${Math.round(size / 9)}px ${accent}55)` };
+  if (missing) return <Package size={size * 0.55} strokeWidth={1.1} aria-hidden="true" style={{ color: accent, ...glow }} />;
   return (
-    <span className="grid shrink-0 place-items-center rounded-full"
-      style={{ width: size, height: size, border: `1px solid ${accent}88`, background: `radial-gradient(circle at 50% 60%, ${accent}2e, transparent 72%), #0c0a07`, boxShadow: `0 0 ${size / 3}px ${accent}2e` }}>
-      <ItemGlyph item={item} size={Math.round(size * 0.48)} />
-    </span>
+    // eslint-disable-next-line @next/next/no-img-element
+    <img src={itemArtSrc(item.id)} alt="" width={size} height={size} loading={eager ? "eager" : "lazy"} onError={() => setMissing(true)} style={glow} />
   );
 }
 
