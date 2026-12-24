@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { CircleHelp } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import { RarityName } from "@/components/ItemCard";
+import { RarityName, itemArtSrc } from "@/components/ItemCard";
 import { ItemCabinet, ItemWindow, Window, type CardLite } from "@/components/ItemCabinet";
 import { AltarScene, GOLD_BUTTON, LINE_BUTTON, PrayRitual } from "@/components/PrayAltar";
 import { ITEM_POOL, PRAY_COST, RARITY_PERCENT, itemById, type ItemDef, type ItemRarity } from "@/lib/game/items";
@@ -73,8 +73,10 @@ export default function PrayPage() {
     try {
       const res = await fetch("/api/pray", { method: "POST" });
       const data = await res.json();
-      await new Promise((r) => setTimeout(r, Math.max(0, RITUAL_MS - (Date.now() - started))));
       const item = res.ok ? itemById(data.item?.id) : null;
+      // Fetch the painting while the smoke rises, so the relic never pops in late.
+      if (item) new Image().src = itemArtSrc(item.id);
+      await new Promise((r) => setTimeout(r, Math.max(0, RITUAL_MS - (Date.now() - started))));
       if (item) {
         setAnswer(item);
         setNewId(item.id);
