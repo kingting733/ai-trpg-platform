@@ -106,7 +106,13 @@ export async function testLuna(): Promise<string | null> {
     const code = data?.error?.code ?? null;
     console.error(`[ai:provider] Luna test failed: HTTP ${res.status} code=${code}`);
     if (res.status === 401) return "OpenAI 不接受這把金鑰。請檢查 Vercel 的 OPENAI_API_KEY 是否正確。";
-    if (code === "insufficient_quota") return "OpenAI 帳戶沒有餘額。請先到 OpenAI API 儲值（ChatGPT 月費不包含這個）。";
+    // Money problems also arrive as 429, and waiting never fixes those.
+    if (code === "credit_balance_exhausted" || code === "insufficient_quota") {
+      return "OpenAI 帳戶沒有餘額。請先到 OpenAI API 儲值（ChatGPT 月費不包含這個）。";
+    }
+    if (typeof code === "string" && /_(spend|usage)_limit_exceeded$/.test(code)) {
+      return "已達到 OpenAI 帳戶、專案或金鑰的用量上限。請到 OpenAI 的 Limits 頁面檢查。";
+    }
     if (res.status === 429) return "OpenAI 目前限制了呼叫次數，請稍後再試。";
     return `GPT-6 Luna 沒有正常回答（${res.status}${code ? `，${code}` : ""}），所以沒有切換。`;
   } catch (err) {
