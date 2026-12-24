@@ -5,7 +5,7 @@
 // picked the relic. The ritual only covers the wait, then shows what came back.
 
 import { useEffect, useRef, type CSSProperties } from "react";
-import { ItemMedallion, RARITY_ACCENT, RarityName } from "@/components/ItemCard";
+import { ItemArt, RARITY_ACCENT, RarityName } from "@/components/ItemCard";
 import { PRAY_COST, effectText, itemFacts, type ItemDef } from "@/lib/game/items";
 
 export const GOLD_BUTTON = "inline-flex items-center justify-center gap-2 rounded-lg bg-gold px-6 min-h-[48px] text-base font-semibold text-surface-dark transition-colors hover:bg-gold-light disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold-light";
@@ -79,7 +79,7 @@ export function PrayRitual({ open, item, canPrayAgain, onKeep, onGive, onAgain }
               <div key={item.id} className="pray-answer" style={{ "--accent": RARITY_ACCENT[item.rarity] } as CSSProperties}>
                 <div className="pray-relic">
                   <span className="pray-flash" />
-                  <ItemMedallion item={item} size={152} />
+                  <ItemArt item={item} size={240} eager />
                 </div>
                 <p className="mt-6 text-lg"><RarityName rarity={item.rarity} /></p>
                 <h2 className="mt-1 font-serif text-[2.1rem] font-black leading-tight text-[#f3ead6] sm:text-5xl sm:leading-tight">{item.name}</h2>
