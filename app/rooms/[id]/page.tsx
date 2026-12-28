@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { createClient, currentUser } from "@/lib/supabase/client";
 import { currentSkillValue, SKILL_KEY_BY_ZH, SKILL_ZH_BY_KEY } from "@/lib/game/skills";
 import { endingAllowsGrowth } from "@/lib/game/endings";
+import { untagQuestion } from "@/lib/game/talk";
 import { MYTHOS_SPELLS, MYTHOS_ZH_BY_KEY, MYTHOS_KEY_BY_ZH, MYTHOS_MP_COST, mythosSuccessRate } from "@/lib/game/mythos";
 import { CHOICE_COUNT } from "@/lib/ai/gm";
 import { coerceLocationGraph, computeExits, locationLabel, locationShortName, prepareLocationTurn, positionOf, type LocationGraph } from "@/lib/game/locations";
@@ -97,7 +98,7 @@ const THINKING_MESSAGES = [
 
 // A GM choice may be tagged like "[偵查] <Name> 翻找抽屜".
 function splitChoice(choice: string): { tag: string | null; body: string } {
-  const m = typeof choice === "string" ? choice.match(/^\s*[\[【]\s*([^\]】]+?)\s*[\]】]\s*([\s\S]*)$/) : null;
+  const m = typeof choice === "string" ? untagQuestion(choice).match(/^\s*[\[【]\s*([^\]】]+?)\s*[\]】]\s*([\s\S]*)$/) : null;
   return m ? { tag: m[1].trim(), body: m[2].trim() || choice } : { tag: null, body: choice };
 }
 

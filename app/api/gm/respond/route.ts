@@ -12,6 +12,7 @@ import {
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
+import { untagQuestion } from "@/lib/game/talk";
 import { refreshStorySummary } from "@/lib/ai/summarize";
 import { coerceEndings, evaluateEndings, type ScenarioEnding } from "@/lib/game/endings";
 import { generateEndingNarration } from "@/lib/ai/ending-narration";
@@ -1430,7 +1431,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     npcKnowledgeLines.push(`- ${n.name}：\n${lines}`);
   }
   const npcKnowledgeDirective = npcKnowledgeLines.length
-    ? `NPC KNOWLEDGE (authoritative — the ONLY information each NPC may give, and ONLY when a player actually talks to THAT NPC and asks/brings up the matching topic in some form; match the player's meaning, not exact words). Reveal it naturally in the NPC's own voice when the topic genuinely comes up. Do NOT volunteer it unprompted, do NOT reveal an entry whose topic the player did not raise, and do NOT invent NPC knowledge beyond this list — anything not listed is either unknown to the NPC or not yet unlocked:\n${npcKnowledgeLines.join("\n")}`
+    ? `NPC KNOWLEDGE (authoritative — the ONLY information each NPC may give, and ONLY when a player actually talks to THAT NPC and asks/brings up the matching topic in some form; match the player's meaning, not exact words). Asking is enough: a plain question needs no dice check, and this list applies on turns without one. Reveal it naturally in the NPC's own voice when the topic genuinely comes up. Do NOT volunteer it unprompted, do NOT reveal an entry whose topic the player did not raise, and do NOT invent NPC knowledge beyond this list — anything not listed is either unknown to the NPC or not yet unlocked:\n${npcKnowledgeLines.join("\n")}`
     : null;
 
   // === SCENE REACTION (violence has witnesses) — lib/ai/scene-reaction.ts ===
@@ -1943,6 +1944,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           performedClues(body, locationGraph, locState!, at).length > 0 ? body : choice;
       });
     }
+
+    // Asking is free (lib/game/talk.ts), so a plain question wears no skill either.
+    gmResponse.choices = gmResponse.choices.map(untagQuestion);
 
     // === MEMORY UPDATE ===
     // Append AI-emitted memory items to the ledger (player-visible facts only).

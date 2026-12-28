@@ -3,6 +3,7 @@
 // value. Raw stats are fallbacks only when no skill applies.
 
 import type { SkillPoints } from "@/lib/cards/dice";
+import { isPlainQuestion } from "@/lib/game/talk";
 
 export type StatKey = "str" | "con" | "dex" | "app" | "int" | "pow" | "edu" | "luck";
 export type Category = "physical" | "mental" | "social" | "luck" | "sanity";
@@ -951,6 +952,8 @@ export function checkKindOf(actionText: string, forcedSkill?: string | null): "n
 }
 
 function matchSkill(text: string): SkillRule | null {
+  // 「問他為什麼撒謊」 is a question about a lie, not a lie.
+  if (isPlainQuestion(text)) return null;
   const t = text.toLowerCase();
   // Only fight words are ignored inside quotes; players often type persuasion as speech.
   const spoken = text.replace(QUOTED, mask).toLowerCase();
@@ -981,6 +984,7 @@ export const PLAYER_SKILL_LIST: { key: string; zh: string; category: Category }[
   SKILL_RULES.filter((r) => !PASSIVE_SKILLS.has(r.skillKey)).map((r) => ({ key: r.skillKey, zh: r.displayName, category: r.category }));
 
 function matchStat(text: string): StatRule | null {
+  if (isPlainQuestion(text)) return null;
   const t = text.toLowerCase();
   const spoken = text.replace(QUOTED, mask).toLowerCase();
   let best: { rule: StatRule; score: number } | null = null;
@@ -1115,6 +1119,8 @@ function consequences(category: Category, outcome: Outcome): { hp: number; san: 
         ? { hp: 0, san: -2, flavor: "失敗 — 恐懼侵蝕心神（SAN −2）。" }
         : { hp: 0, san: 0,  flavor: "失敗 — 行動受挫，但未受傷。" };
     case "critical_failure":
+      // Words can make things worse, but they do not wound the speaker.
+      if (category === "social") return { hp: 0, san: 0, flavor: "大失敗 — 適得其反，反而激怒了對方。" };
       return isSanity
         ? { hp: 0, san: -4, flavor: "大失敗 — 心神瀕臨崩潰（SAN −4）。" }
         : { hp: -4, san: 0,  flavor: "大失敗 — 嚴重失誤，後果慘重（HP −4）。" };
