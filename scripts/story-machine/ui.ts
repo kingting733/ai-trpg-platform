@@ -15,12 +15,18 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, execFile, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { extractFirstJSON } from "@/lib/ai/import-scenario";
+import { readCritic, roundPasses } from "./critic";
 import { validateScenarioJson, type MachineReport } from "./validate";
 import { writerPrompt, criticPrompt, fixPrompt, funPrompt, condensePrompt, injectStory, finalizeScenario } from "./prompts";
+import { spawnShell, killTree, probe, unwrapClaude, parseCodexUsage, codexModels, neutralCwd, type Usage } from "./shell";
+import {
+  newChat, chatPrompt, draftPrompt, revisePrompt, applyReply, applyDraft, editOutline, coverage,
+  saveChat, loadChat, listChats, SECTIONS, type Chat,
+} from "./chat";
 
 const HERE = path.dirname(fs.realpathSync(process.argv[1]));
 const REPO = path.resolve(HERE, "../..");
@@ -31,6 +37,12 @@ const DEFAULT_CRITIC = process.env.CRITIC_CMD || "codex exec --skip-git-repo-che
 const DEFAULT_FUN = process.env.FUN_CMD || DEFAULT_CRITIC;
 // Summarising does not need the strongest model; it needs a fast one.
 const DEFAULT_CONDENSE = process.env.CONDENSE_CMD || "claude -p --output-format json --model sonnet";
+// Without these, every chat message also loads the user's connectors and skills
+// (measured: 59k tokens down to 11k) and could use tools on pasted web text.
+const CLAUDE_LEAN = '--tools "" --strict-mcp-config --setting-sources project --disable-slash-commands --no-session-persistence';
+// Chatting needs quick answers; writing the story up needs the best prose.
+const DEFAULT_CHAT = process.env.CHAT_CMD || "claude -p --output-format json --model sonnet " + CLAUDE_LEAN;
+const DEFAULT_STORY = process.env.STORY_CMD || "claude -p --output-format json --model opus " + CLAUDE_LEAN;
 // Stories longer than this are condensed before the writer reads them. The
 // platform itself keeps at most FULL_STORY_MAX characters of full_story.
 const CONDENSE_ABOVE = Number(process.env.CONDENSE_ABOVE) || 25000;
@@ -55,43 +67,6 @@ interface Run {
   stopped: boolean;
   done: boolean;
   usage: Usage[];
-}
-
-interface Usage {
-  step: string; round: number; model: string;
-  input: number; output: number; cacheRead: number; cacheWrite: number;
-  total: number; costUsd: number | null;
-}
-
-/** `claude -p --output-format json` wraps the answer in an envelope that also
- *  carries token counts. Text mode gives nothing. Accept both. */
-function unwrapClaude(out: string): { text: string; usage: Partial<Usage>; error?: string } | null {
-  const t = out.trim();
-  if (!t.startsWith("{")) return null;
-  try {
-    const j = JSON.parse(t);
-    if (!j || j.type !== "result" || typeof j.result !== "string") return null;
-    const u = j.usage || {};
-    const model = Object.keys(j.modelUsage || {})[0] || "claude";
-    return {
-      text: j.result,
-      error: j.is_error ? String(j.result || "claude 回報錯誤") : undefined,
-      usage: {
-        model,
-        input: Number(u.input_tokens) || 0, output: Number(u.output_tokens) || 0,
-        cacheRead: Number(u.cache_read_input_tokens) || 0, cacheWrite: Number(u.cache_creation_input_tokens) || 0,
-        costUsd: typeof j.total_cost_usd === "number" ? j.total_cost_usd : null,
-      },
-    };
-  } catch { return null; }
-}
-
-/** codex prints "tokens used" then the number (and "model: …") on stderr. Total only. */
-function parseCodexUsage(stderr: string): Partial<Usage> | null {
-  const m = /tokens used\s*\n?\s*([\d,]+)/i.exec(stderr);
-  if (!m) return null;
-  const model = /^model:\s*(\S+)/m.exec(stderr)?.[1] || "codex";
-  return { model, total: Number(m[1].replace(/,/g, "")) || 0 };
 }
 
 function recordUsage(run: Run, step: string, round: number, u: Partial<Usage>) {
@@ -129,7 +104,9 @@ function emitLive(run: Run, ev: Ev) {
  *  user gets of a step that takes minutes. */
 function runCmd(run: Run, cmd: string, input: string, tag: string, round = 0): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("bash", ["-c", cmd], { cwd: REPO, stdio: ["pipe", "pipe", "pipe"] });
+    // Not in the repo: every prompt is self-contained, and a critic that can read
+    // the engine source blocks on engine behaviour no scenario edit can change.
+    const child = spawnShell(cmd, neutralCwd());
     run.child = child;
     // `claude -p` in text mode says nothing until it is done, so a long step
     // looks frozen. A tick every 10s is the only sign of life the page gets.
@@ -138,9 +115,8 @@ function runCmd(run: Run, cmd: string, input: string, tag: string, round = 0): P
     let out = "";
     let errTail = "";
     let errAll = "";
-    child.stdout.on("data", (b) => { out += b.toString(); });
-    child.stderr.on("data", (b) => {
-      const s = b.toString();
+    child.stdout!.on("data", (s: string) => { out += s; });
+    child.stderr!.on("data", (s: string) => {
       errTail = (errTail + s).slice(-4000);
       if (errAll.length < 200000) errAll += s;
       for (const raw of s.split("\n")) {
@@ -148,12 +124,7 @@ function runCmd(run: Run, cmd: string, input: string, tag: string, round = 0): P
         if (t) emit(run, { type: "log", tag, text: t.slice(0, 500) });
       }
     });
-    child.on("error", reject);
-    // A command that exits without draining stdin (or dies early) makes the
-    // pending write fail with EPIPE. Unhandled, that error event takes the
-    // whole server down with it; the close handler below reports the real
-    // outcome, so here it is enough to swallow it.
-    child.stdin.on("error", () => {});
+    child.on("error", (e) => { clearInterval(hb); reject(e); });
     child.on("close", (code) => {
       clearInterval(hb);
       run.child = null;
@@ -171,26 +142,8 @@ function runCmd(run: Run, cmd: string, input: string, tag: string, round = 0): P
       if (x) recordUsage(run, tag, round, x);
       resolve(out);
     });
-    child.stdin.write(input);
-    child.stdin.end();
+    child.stdin!.end(input);
   });
-}
-
-/** The critic is an LLM: a stray sentence or a fenced block must not stall the
- *  loop. Mirrors loadCritic() in sm.ts. */
-function parseCritic(raw: string): { blocking: any[]; suggestions: any[]; unparsed: boolean } {
-  const t = raw.trim();
-  if (!t) return { blocking: [], suggestions: [], unparsed: false };
-  try {
-    const j = JSON.parse(extractFirstJSON(t));
-    return {
-      blocking: Array.isArray(j?.blocking) ? j.blocking : [],
-      suggestions: Array.isArray(j?.suggestions) ? j.suggestions : [],
-      unparsed: false,
-    };
-  } catch {
-    return { blocking: [], suggestions: [], unparsed: true };
-  }
 }
 
 /** Structure the page shows above the raw JSON — the things a human checks
@@ -325,6 +278,10 @@ async function loop(run: Run, story: string, maxRounds: number, writerCmd: strin
   let prevReport: MachineReport | null = resume?.report ?? null;
   let prevCritic = resume?.critic ?? "";
 
+  // The last version was clean and only its review is missing: review THAT one,
+  // do not pay the writer to rework something nobody has criticised.
+  let reviewOnly = !!resume?.report.ok && readCritic(resume.critic).problem !== null;
+
   for (let round = (resume?.round ?? 0) + 1; round <= maxRounds; round++) {
     if (run.stopped) break;
     emit(run, { type: "round", round, maxRounds });
@@ -339,7 +296,8 @@ async function loop(run: Run, story: string, maxRounds: number, writerCmd: strin
     emit(run, { type: "step", round, step: "writer", status: "start" });
     let raw: string;
     try {
-      raw = await runCmd(run, writerCmd, prompt, "writer", round);
+      raw = reviewOnly ? prevJson : await runCmd(run, writerCmd, prompt, "writer", round);
+      reviewOnly = false;
     } catch (e: any) {
       emit(run, { type: "step", round, step: "writer", status: "error", message: String(e?.message ?? e) });
       emit(run, { type: "done", pass: false, reason: "writer-failed" });
@@ -377,23 +335,35 @@ async function loop(run: Run, story: string, maxRounds: number, writerCmd: strin
     // ── critic ────────────────────────────────────────────────────────────
     emit(run, { type: "step", round, step: "critic", status: "start" });
     let criticRaw = "";
-    try {
-      criticRaw = await runCmd(run, criticCmd, criticPrompt(storyForModels, pretty, report), "critic", round);
-    } catch (e: any) {
-      if (run.stopped) break;
-      emit(run, { type: "step", round, step: "critic", status: "error", message: String(e?.message ?? e) });
+    let critic = readCritic("");
+    // One retry: a dropped connection or a stray sentence is common, and
+    // without a review this round cannot pass.
+    for (let attempt = 1; attempt <= 2 && critic.problem && !run.stopped; attempt++) {
+      try {
+        criticRaw = await runCmd(run, criticCmd, criticPrompt(storyForModels, pretty, report), "critic", round);
+        critic = readCritic(criticRaw);
+      } catch (e: any) {
+        if (run.stopped) break;
+        criticRaw = "";
+        critic = readCritic("");
+        critic.problem = `評審指令失敗：${String(e?.message ?? e).slice(0, 300)}`;
+      }
+      if (critic.problem) console.error(`[critic] round ${round} attempt ${attempt}: ${critic.problem}`);
     }
+    if (run.stopped) break;
     fs.writeFileSync(`${P}.critic.txt`, criticRaw);
-    const critic = parseCritic(criticRaw);
     emit(run, { type: "critic", round, ...critic });
-    emit(run, { type: "step", round, step: "critic", status: "done", blocking: critic.blocking.length });
+    emit(run, critic.problem
+      ? { type: "step", round, step: "critic", status: "error", message: critic.problem }
+      : { type: "step", round, step: "critic", status: "done", blocking: critic.blocking.length });
 
     // ── gate ──────────────────────────────────────────────────────────────
-    const pass = report.ok && critic.blocking.length === 0;
+    const pass = roundPasses(report.ok, critic);
     emit(run, {
       type: "gate", round, pass,
       blocking: report.blocking.length, warnings: report.warnings.length,
       criticBlocking: critic.blocking.length, criticSuggestions: critic.suggestions.length,
+      criticProblem: critic.problem,
     });
 
     if (pass) {
@@ -407,6 +377,12 @@ async function loop(run: Run, story: string, maxRounds: number, writerCmd: strin
     prevJson = pretty;
     prevReport = report;
     prevCritic = criticRaw;
+
+    if (report.ok && critic.problem) {
+      emit(run, { type: "done", pass: false, reason: "critic-failed", round, message: critic.problem, json: writeFinal(run, JSON.parse(pretty)) });
+      run.done = true;
+      return;
+    }
   }
 
   if (run.stopped) {
@@ -568,20 +544,12 @@ async function textFromUrl(raw: string): Promise<{ text: string; title: string; 
 
 /** Is each CLI installed, and is it logged in? Both questions matter: a
  *  present binary that cannot authenticate fails only minutes into a run. */
-function probe(cmd: string, args: string[]): Promise<{ code: number; out: string }> {
-  return new Promise((res) => {
-    execFile(cmd, args, { timeout: 15000 }, (err, stdout, stderr) => {
-      res({ code: err ? ((err as any).code ?? 1) : 0, out: `${stdout}${stderr}`.trim() });
-    });
-  });
-}
-
 async function cliStatus() {
   const [cv, ca, xv, xl] = await Promise.all([
-    probe("claude", ["--version"]),
-    probe("claude", ["auth", "status"]),
-    probe("codex", ["--version"]),
-    probe("codex", ["login", "status"]),
+    probe("claude --version"),
+    probe("claude auth status"),
+    probe("codex --version"),
+    probe("codex login status"),
   ]);
   // `claude auth status` prints JSON. If that ever changes, treat it as
   // unknown rather than guessing: a regex here would match the field name
@@ -632,7 +600,7 @@ function eventsFromDisk(dir: string): Ev[] {
   if (fs.existsSync(cf0) && fs.existsSync(sf0)) {
     evs.push({ type: "condensed", from: fs.readFileSync(sf0, "utf-8").length, to: fs.readFileSync(cf0, "utf-8").length });
   }
-  let last: { round: number; json: string; parsed: any; pass: boolean } | null = null;
+  let last: { round: number; json: string; parsed: any; pass: boolean; unreviewed: boolean } | null = null;
 
   for (let round = 1; ; round++) {
     const jf = path.join(dir, `round${round}.json`);
@@ -645,23 +613,27 @@ function eventsFromDisk(dir: string): Ev[] {
     evs.push({ type: "step", round, step: "writer", status: "done", chars: pretty.length });
     evs.push({ type: "scenario", round, json: pretty, summary: summarize(parsed) });
 
-    const report = readJson(path.join(dir, `round${round}.report.json`)) ?? validateScenarioJson(parsed);
+    // Judged by TODAY's validator, not the report saved back then: a tick earned
+    // before a rule existed must not stay green.
+    const report = validateScenarioJson(parsed);
     evs.push({ type: "report", round, report });
     evs.push({ type: "step", round, step: "validator", status: "done", ok: !!report.ok });
 
-    let critic = { blocking: [] as any[], suggestions: [] as any[], unparsed: false };
     const cf = path.join(dir, `round${round}.critic.txt`);
-    if (fs.existsSync(cf)) critic = parseCritic(fs.readFileSync(cf, "utf-8"));
+    const critic = readCritic(fs.existsSync(cf) ? fs.readFileSync(cf, "utf-8") : "");
     evs.push({ type: "critic", round, ...critic });
-    evs.push({ type: "step", round, step: "critic", status: "done", blocking: critic.blocking.length });
+    evs.push(critic.problem
+      ? { type: "step", round, step: "critic", status: "error", message: critic.problem }
+      : { type: "step", round, step: "critic", status: "done", blocking: critic.blocking.length });
 
-    const pass = !!report.ok && critic.blocking.length === 0;
+    const pass = roundPasses(!!report.ok, critic);
     evs.push({
       type: "gate", round, pass,
       blocking: report.blocking?.length ?? 0, warnings: report.warnings?.length ?? 0,
       criticBlocking: critic.blocking.length, criticSuggestions: critic.suggestions.length,
+      criticProblem: critic.problem,
     });
-    last = { round, json: pretty, parsed, pass };
+    last = { round, json: pretty, parsed, pass, unreviewed: !!report.ok && critic.problem !== null };
     if (pass) break;
   }
 
@@ -681,7 +653,7 @@ function eventsFromDisk(dir: string): Ev[] {
     if (fin) last.json = JSON.stringify(fin, null, 2);
     evs.push(last.pass
       ? { type: "done", pass: true, round: last.round, json: last.json, summary: summarize(last.parsed) }
-      : { type: "done", pass: false, reason: "max-rounds", json: last.json });
+      : { type: "done", pass: false, reason: last.unreviewed ? "critic-failed" : "max-rounds", round: last.round, json: last.json });
   }
   return evs;
 }
@@ -691,17 +663,17 @@ function runSummary(dir: string) {
   const scenario = readJson(path.join(dir, "scenario.json")) ?? readJson(path.join(dir, "round1.json"));
   let rounds = 0;
   while (fs.existsSync(path.join(dir, `round${rounds + 1}.json`))) rounds++;
-  const lastReport = readJson(path.join(dir, `round${rounds}.report.json`));
-  let criticBlocking = -1;
+  const lastRound = readJson(path.join(dir, `round${rounds}.json`));
+  const lastReport = lastRound ? validateScenarioJson(lastRound) : null; // see eventsFromDisk
   const cf = path.join(dir, `round${rounds}.critic.txt`);
-  if (fs.existsSync(cf)) criticBlocking = parseCritic(fs.readFileSync(cf, "utf-8")).blocking.length;
+  const critic = readCritic(fs.existsSync(cf) ? fs.readFileSync(cf, "utf-8") : "");
   const fun = readJson(path.join(dir, "fun.json"));
   const ratings = Array.isArray(fun?.ratings) ? fun.ratings : [];
   return {
     id, dir, rounds,
     title: scenario?.title ?? id,
     when: (() => { try { return fs.statSync(dir).mtime.toISOString(); } catch { return ""; } })(),
-    passed: !!lastReport?.ok && criticBlocking === 0,
+    passed: roundPasses(!!lastReport?.ok, critic),
     locations: Array.isArray(scenario?.location_graph?.nodes) ? scenario.location_graph.nodes.length : 0,
     funVerdict: fun?.verdict ?? "",
     tokens: (() => { const u = readJson(path.join(dir, "usage.json")); return Array.isArray(u) ? u.reduce((a: number, r: any) => a + (Number(r.total) || 0), 0) : 0; })(),
@@ -720,12 +692,8 @@ function resolveDir(id: string): string | null {
   return null;
 }
 
-function body(req: http.IncomingMessage): Promise<string> {
-  return new Promise((res) => {
-    let b = "";
-    req.on("data", (c) => { b += c; });
-    req.on("end", () => res(b));
-  });
+async function body(req: http.IncomingMessage): Promise<string> {
+  return (await bodyBytes(req)).toString("utf-8");
 }
 
 function json(res: http.ServerResponse, code: number, data: unknown) {
@@ -734,8 +702,160 @@ function json(res: http.ServerResponse, code: number, data: unknown) {
   res.end(s);
 }
 
+// ── story chat ────────────────────────────────────────────────────────────
+// Each message is one CLI call that can take a while, so requests only START
+// the work and the page polls for the result. A reload loses nothing: the
+// conversation is on disk after every step.
+
+interface LiveChat { chat: Chat; busy: { kind: "chat" | "draft"; since: number } | null; error: string; child: ChildProcess | null; stopped: boolean; fill: boolean }
+const chats = new Map<string, LiveChat>();
+
+function getChat(id: string): LiveChat | null {
+  const hit = chats.get(id);
+  if (hit) return hit;
+  const chat = loadChat(REPO, id);
+  if (!chat) return null;
+  const live: LiveChat = { chat, busy: null, error: "", child: null, stopped: false, fill: false };
+  chats.set(id, live);
+  return live;
+}
+
+function chatView(l: LiveChat) {
+  const { drafts, ...c } = l.chat;
+  return {
+    ...c, undoable: drafts.length, coverage: coverage(l.chat), error: l.error,
+    busy: l.busy && { kind: l.busy.kind, seconds: Math.round((Date.now() - l.busy.since) / 1000) },
+  };
+}
+
+function askChat(l: LiveChat, cmd: string, prompt: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawnShell(cmd, neutralCwd());
+    l.child = child;
+    let out = "", err = "";
+    child.stdout!.on("data", (s: string) => { out += s; });
+    child.stderr!.on("data", (s: string) => { if (err.length < 400000) err += s; });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      l.child = null;
+      if (l.stopped) return reject(new Error("已停止。"));
+      const c = unwrapClaude(out);
+      const u = c?.usage ?? parseCodexUsage(err);
+      if (u) l.chat.tokens += u.total || (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+      if (c?.error) return reject(new Error(c.error));
+      if (code !== 0 || !out.trim()) {
+        console.error(`[story-machine:chat] 指令失敗（代碼 ${code}）：${cmd}\n${err.slice(-1500)}`);
+        return reject(new Error(`AI 指令沒有成功（代碼 ${code}）。${err.trim().split("\n").slice(-3).join(" ").slice(-300)}`));
+      }
+      resolve(c ? c.text : out);
+    });
+    child.stdin!.end(prompt);
+  });
+}
+
+/** Start one AI step. The chat is saved whether or not the step works. */
+function startChat(l: LiveChat, kind: "chat" | "draft", cmd: string, prompt: string, apply: (raw: string) => void) {
+  l.busy = { kind, since: Date.now() }; l.error = ""; l.stopped = false;
+  saveChat(REPO, l.chat);
+  (async () => apply(await askChat(l, cmd, prompt)))()
+    .catch((e) => { l.error = String(e?.message ?? e); })
+    .finally(() => {
+      l.busy = null; l.child = null;
+      try { saveChat(REPO, l.chat); }
+      catch (e: any) { console.error("[story-machine:chat] 存檔失敗：", e); l.error = "存檔失敗：" + (e?.message ?? e); }
+    });
+}
+
+async function handleChat(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+  const action = url.pathname.slice("/api/chat".length).replace(/^\//, "");
+  if (req.method !== "POST") {
+    const l = getChat(url.searchParams.get("id") || "");
+    return l ? json(res, 200, chatView(l)) : json(res, 404, { error: "找不到這段對話。" });
+  }
+  let b: any;
+  try { b = JSON.parse((await body(req)) || "{}"); } catch { return json(res, 400, { error: "資料格式不對。" }); }
+  const chatCmd = String(b.cmd || DEFAULT_CHAT);
+  const storyCmd = String(b.cmd || DEFAULT_STORY);
+  const reply = (l: LiveChat) => startChat(l, "chat", chatCmd, chatPrompt(REPO, l.chat, l.fill), (raw) => applyReply(l.chat, raw));
+
+  if (action === "new") {
+    const seed = String(b.seed || "").trim();
+    if (seed.length < 5) return json(res, 400, { error: "先寫一兩句你的點子。" });
+    if (seed.length > CONDENSE_ABOVE) return json(res, 400, { error: `這篇已經有 ${seed.length.toLocaleString()} 字，不用再擴寫了，直接到「產生劇本」就好。` });
+    const l: LiveChat = { chat: newChat(Date.now().toString(36), seed), busy: null, error: "", child: null, stopped: false, fill: false };
+    chats.set(l.chat.id, l);
+    reply(l);
+    return json(res, 200, chatView(l));
+  }
+
+  const l = getChat(String(b.id || ""));
+  if (!l) return json(res, 404, { error: "找不到這段對話。" });
+  if (action === "stop") {
+    if (l.busy) { l.stopped = true; killTree(l.child); }
+    return json(res, 200, chatView(l));
+  }
+  if (action === "edit") {   // safe while the AI is thinking: its changes go by item id
+    const err = editOutline(l.chat, { op: b.op, id: b.item, section: b.section, text: b.text });
+    if (err) return json(res, 400, { error: err });
+    saveChat(REPO, l.chat);
+    return json(res, 200, chatView(l));
+  }
+  if (l.busy) return json(res, 409, { error: "AI 還在忙，等它說完。" });
+
+  if (action === "say") {
+    const text = String(b.text || "").trim().slice(0, 8000);
+    if (!text) return json(res, 400, { error: "先寫點什麼。" });
+    l.chat.messages.push({ role: "user", text });
+    l.fill = !!b.fill;
+    reply(l);
+  } else if (action === "retry") {
+    if (l.chat.messages.at(-1)?.role === "ai") return json(res, 400, { error: "AI 已經回覆了。" });
+    reply(l);
+  } else if (action === "draft") {
+    const ask = String(b.ask || "").trim().slice(0, 4000);
+    if (ask && !l.chat.draft) return json(res, 400, { error: "還沒有寫好的故事可以改。" });
+    if (!ask && !l.chat.items.length) return json(res, 400, { error: "大綱還是空的，先聊幾句。" });
+    startChat(l, "draft", storyCmd, ask ? revisePrompt(REPO, l.chat, ask) : draftPrompt(REPO, l.chat), (raw) => applyDraft(l.chat, raw));
+  } else if (action === "save-draft") {
+    const text = String(b.text || "").trim();
+    if (text.length > STORY_HARD_MAX) return json(res, 400, { error: "故事太長了。" });
+    if (!text) return json(res, 400, { error: "故事不能是空的。" });
+    l.chat.draft = text;
+    saveChat(REPO, l.chat);
+  } else if (action === "undo-draft") {
+    const prev = l.chat.drafts.pop();
+    if (!prev) return json(res, 400, { error: "沒有上一版了。" });
+    l.chat.draft = prev.text; l.chat.additions = prev.additions;
+    saveChat(REPO, l.chat);
+  } else return json(res, 404, { error: "不認得的操作。" });
+  return json(res, 200, chatView(l));
+}
+
+/**
+ * This server runs whatever command the page sends it, so only this computer's
+ * own page may talk to it. Listening on 127.0.0.1 keeps the network out; the
+ * Host and Origin checks keep out other websites open in the same browser,
+ * which can reach localhost too.
+ */
+function fromThisPage(req: http.IncomingMessage): boolean {
+  const ok = [`localhost:${PORT}`, `127.0.0.1:${PORT}`];
+  if (!ok.includes(req.headers.host || "")) return false;
+  const o = req.headers.origin;
+  return !o || ok.some((h) => o === "http://" + h);
+}
+
 const server = http.createServer(async (req, res) => {
+  if (!fromThisPage(req)) return json(res, 403, { error: "只接受從本機故事機頁面來的請求。" });
   const url = new URL(req.url || "/", `http://localhost:${PORT}`);
+
+  if (url.pathname === "/api/chats") return json(res, 200, { chats: listChats(REPO) });
+  if (url.pathname === "/api/chat" || url.pathname.startsWith("/api/chat/")) {
+    try { return await handleChat(req, res, url); }
+    catch (e: any) {
+      console.error("[story-machine:chat]", e);
+      return json(res, 500, { error: String(e?.message ?? e) });
+    }
+  }
 
   if (url.pathname === "/" || url.pathname === "/index.html") {
     const html = fs.readFileSync(path.join(HERE, "ui.html"));
@@ -747,13 +867,18 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/api/defaults") {
     return json(res, 200, {
-      writerCmd: DEFAULT_WRITER, criticCmd: DEFAULT_CRITIC, funCmd: DEFAULT_FUN, condenseCmd: DEFAULT_CONDENSE, repo: REPO,
+      writerCmd: DEFAULT_WRITER, criticCmd: DEFAULT_CRITIC, funCmd: DEFAULT_FUN, condenseCmd: DEFAULT_CONDENSE, chatCmd: DEFAULT_CHAT, storyCmd: DEFAULT_STORY, repo: REPO,
+      sections: SECTIONS.map(({ key, name, need }) => ({ key, name, need })),
       condenseAbove: CONDENSE_ABOVE, condenseTarget: CONDENSE_TARGET, fullStoryMax: FULL_STORY_MAX,
       // Commands are composed from these so a model change never means editing
       // a shell string by hand; "自訂" still exposes the raw command.
       providers: {
-        claude: { label: "Claude Code", base: "claude -p --output-format json", modelFlag: "--model", models: ["fable", "opus", "sonnet", "haiku"] },
-        codex: { label: "Codex", base: "codex exec --skip-git-repo-check", modelFlag: "--model", models: ["gpt-6-astra", "gpt-5", "o3"], suffix: "-" },
+        claude: { label: "Claude Code", base: "claude -p --output-format json", modelFlag: "--model", models: ["fable", "opus", "sonnet", "haiku"], roleArgs: { t: CLAUDE_LEAN, s: CLAUDE_LEAN } },
+        codex: {
+          label: "ChatGPT（Codex）", base: "codex exec --skip-git-repo-check", modelFlag: "--model", models: codexModels(), suffix: "-",
+          // The chat is a quick back-and-forth: no saved session, no plugins, light thinking.
+          roleArgs: { t: "--ephemeral --ignore-user-config -s read-only -c model_reasoning_effort=low", s: "--ephemeral --ignore-user-config -s read-only -c model_reasoning_effort=medium" },
+        },
       },
     });
   }
@@ -862,7 +987,7 @@ const server = http.createServer(async (req, res) => {
     const resume: Resume = {
       round: last,
       json: fs.readFileSync(path.join(src, `round${last}.json`), "utf-8"),
-      report: readJson(path.join(src, `round${last}.report.json`)) ?? validateScenarioJson(JSON.parse(fs.readFileSync(path.join(src, `round${last}.json`), "utf-8"))),
+      report: validateScenarioJson(JSON.parse(fs.readFileSync(path.join(src, `round${last}.json`), "utf-8"))),
       critic: fs.existsSync(critPath) ? fs.readFileSync(critPath, "utf-8") : "",
       storyForModels,
     };
@@ -893,7 +1018,7 @@ const server = http.createServer(async (req, res) => {
     const run = runs.get(url.searchParams.get("run") || "");
     if (!run) return json(res, 404, { error: "找不到這次執行" });
     run.stopped = true;
-    run.child?.kill("SIGTERM");
+    killTree(run.child);
     return json(res, 200, { ok: true });
   }
 
@@ -937,7 +1062,7 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end("not found");
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, "127.0.0.1", () => {
   console.log(`\n  故事機 UI → http://localhost:${PORT}\n`);
   console.log(`  作者：${DEFAULT_WRITER}`);
   console.log(`  評審：${DEFAULT_CRITIC}\n`);

@@ -7,14 +7,14 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
   resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
-  resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
+  opensFire, resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
   parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey, type TargetResult,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
 import { untagQuestion } from "@/lib/game/talk";
 import { refreshStorySummary } from "@/lib/ai/summarize";
-import { coerceEndings, evaluateEndings, type ScenarioEnding } from "@/lib/game/endings";
+import { coerceEndings, evaluateEndings, endingWaitingAt, type ScenarioEnding } from "@/lib/game/endings";
 import { generateEndingNarration } from "@/lib/ai/ending-narration";
 import {
   decomposeObjectives,
@@ -45,6 +45,8 @@ import {
   computeExits,
   eligibleCombatTargets,
   type SceneContext,
+  type ClueContext,
+  evaluateUnlocks,
   resolveNpcPresence,
   npcsPresentAt,
   isNpcDead,
@@ -63,6 +65,7 @@ import {
   applyItemEvents,
   addEvidenceItem,
   buildInventoryBlock,
+  holdsFirearm,
   type InventoryItem,
 } from "@/lib/game/inventory";
 
@@ -268,6 +271,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   let actorNode = origin;
   const classified = classifyMovement(typeof actionText === "string" ? actionText : "", locationGraph, locState, origin,
     forcedSkill, moveToNodeId, sortedByDex.filter(c => c.id !== resolvedActor.id));
+  /** Clue rules as of now, at a node: what is locked away, and who is there. */
+  const clueCtxAt = (node: string | null | undefined): ClueContext => ({
+    round: room.current_round, progress: objProgress, roster: npcRoster,
+    npcsHere: locationGraph && locState
+      ? npcsPresentAt(locationGraph, locState, room.current_round, objProgress, node, npcRoster, npcStateNow) : [],
+  });
   // Clue ids this action obtains outright. Doing exactly what a clue's 取得方式
   // asks for needs no dice: the player saw the thing and picked it up. A
   // non-search check — picking a lock, talking somebody round — still has to be
@@ -276,7 +285,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const cluesPerformed: string[] =
     locationGraph && locState && moveToNodeId === undefined && typeof actionText === "string" &&
     classified.kind !== "walk" && classified.kind !== "leaveMap" && checkKindOf(actionText, forcedSkill) !== "other"
-      ? performedClues(actionText, locationGraph, locState, origin).map((e) => e.id)
+      ? performedClues(actionText, locationGraph, locState, origin, clueCtxAt(origin)).map((e) => e.id)
       : [];
   const movement: typeof classified = cluesPerformed.length ? { kind: "local", search: true } : classified;
   const label = (node: LocationNode) => locationLabel(node, locationGraph!, locState!, actorNode);
@@ -396,8 +405,18 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const social = resolveSocialAddressee(actionText, known);
   const addressed = social.result.kind === "exact" || social.result.kind === "uniqueHostileFallback" ? social.result.target : null;
   let immuneName: string | null = null;
-  const attackIntent = !mythosSpell && movement.kind === "local"
+  // === NO GUN, NO SHOT === Refused before anything is rolled or written, so
+  // the turn is not spent. The gun has to be in the party's bag first.
+  const armed = holdsFirearm(coerceInventory((room as any).inventory));
+  if (!armed && !mythosSpell && (forcedSkill === "firearms" || opensFire(actionText))) {
+    console.info(`[attack:no-gun] room=${roomId} actor=${resolvedActor.name} action=${JSON.stringify(actionText.slice(0, 60))}`);
+    return refuse("你手上沒有能開火的武器。先在故事裡找到並拿到它，或改用別的方式。（這次不會用掉你的回合）");
+  }
+  const wordedAttack = !mythosSpell && movement.kind === "local"
     ? parseAttackIntent(actionText, known.map(t => t.name), forcedSkill) : null;
+  // Shooting words that are not the actor firing (「把他轟出去」「阻止他開槍」):
+  // with no gun in the party they can never be a shot.
+  const attackIntent = wordedAttack?.type === "ranged" && !armed ? null : wordedAttack;
   const attackTarget = attackIntent ? resolveActionTarget(attackIntent, known) : null;
   if (attackTarget?.kind === "ambiguous" || attackTarget?.kind === "decline") {
     console.info(`[target:refuse] room=${roomId} kind=attack result=${attackTarget.kind} named=${attackTarget.kind === "decline" ? (attackTarget.target?.key ?? "-") : "-"} actor=${resolvedActor.name} node=${actorNode ?? "-"}`);
@@ -908,9 +927,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const checkPermits = permitsEvidence(movement, passedCheck, travelDirective?.kind === "arrived" ? actorNode : null);
     if (!attackIntent && !mythosCast && (checkPermits || cluesPerformed.length > 0)) {
       const isSearch = movement.kind === "searchAt" || (movement.kind === "local" && movement.search);
-      const performed = performedClues(actionText, locationGraph, locState, actorNode);
+      const performed = performedClues(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode));
       const matched = checkPermits
-        ? [...matchEvidence(actionText, locationGraph, locState, isSearch, actorNode), ...performed]
+        ? [...matchEvidence(actionText, locationGraph, locState, isSearch, actorNode, clueCtxAt(actorNode)), ...performed]
         : performed.filter((e) => cluesPerformed.includes(e.id));
       const found = Array.from(new Map(matched.map((e) => [e.id, e])).values());
       for (const ev of found) {
@@ -1473,6 +1492,35 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     );
   }
 
+  // Somebody has reached the place an ending waits at, others have not: the GM
+  // must not wrap the story up on its own.
+  const party = sortedByDex.filter((c: any) => c.hp > 0 && c.san > 0);
+  const waitPlace = locationGraph && locState
+    ? endingWaitingAt(
+        coerceEndings(scenario?.endings), locState, locationGraph,
+        npcStateNow as Record<string, { alive: boolean }>,
+        endingProgress(objList, objProgress as Record<string, { done?: boolean }>, goalContext()),
+        room.current_round, npcRoster, party.map((c: any) => c.id),
+      )
+    : null;
+  const stillAway = waitPlace
+    ? party.filter((c: any) => positionOf(locState!, c.id, locationGraph!) !== waitPlace).map((c: any) => c.name)
+    : [];
+  const placeLabel = (id: string | null): string => {
+    const node = locationGraph?.nodes.find((n) => n.id === id);
+    return node ? label(node) : "";
+  };
+  const gatherNote = stillAway.length
+    ? `\nPARTY NOT TOGETHER: ${stillAway.join("、")} has not reached ${placeLabel(waitPlace)} yet. The story is NOT over: do not narrate anyone being finally safe, going home, or an epilogue.`
+    : "";
+
+  // The start place is never "arrived at"; the opening plays its first-visit
+  // beat. If that failed (AI down → placeholder opening), round 1 still can.
+  const startPlace = locationGraph?.nodes.find((n) => n.initial === "unlocked");
+  const startBeatNote = room.current_round <= 1 && startPlace?.on_enter && actorNode === startPlace.id
+    ? `\nSTARTING BEAT (GM-internal): the opening scene should already have shown this. If RECENT TURNS does not show it, make it happen now; if it does, do not repeat it: ${startPlace.on_enter}`
+    : "";
+
   const input: GMAIInput = {
     scenarioTitle: scenario?.title ?? "Unknown Scenario",
     scenarioBackground: scenario?.background ?? null,
@@ -1486,7 +1534,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     storyLogSoFar,
     npcStates: npcStatesForPrompt,
     objectiveDirective,
-    locationDirective,
+    locationDirective: locationDirective ? locationDirective + startBeatNote + gatherNote : locationDirective,
     inventoryDirective: buildInventoryBlock(inventory),
     pursuitDirective: chaseLines.length
       ? `PURSUIT (authoritative — narrate it):\n${chaseLines.map((l) => `- ${l}`).join("\n")}`
@@ -1566,6 +1614,15 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // turn cannot change the next actor's scene) — no added latency.
   // (nextIsElsewhere is declared above, alongside nextActorNode, because the
   // GM input needs it to set expectChoices.)
+  /** The map as the NEXT actor will find it: a way out that opens with the new
+   *  round belongs on their buttons now. A copy — the real state changes at the
+   *  handoff. */
+  const mapForNext = (state: LocationState): LocationState => {
+    if (!locationGraph) return state;
+    const next: LocationState = { ...state, status: { ...state.status } };
+    evaluateUnlocks(locationGraph, next, nextRound, objProgress);
+    return next;
+  };
   let sceneChoicesPromise: Promise<string[]> | null = null;
   if (nextIsElsewhere && locationGraph && locState && nextActorNode && nextActor) {
     const nextNodeDef = locationGraph.nodes.find((n) => n.id === nextActorNode);
@@ -1576,7 +1633,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       .filter((ref) => !isNpcDead(ref, npcRoster, npcStateNow))
       .map((ref) => npcDisplayName(ref, npcRoster));
     const nextLabel = (n: LocationNode) => locationLabel(n, locationGraph, locState, nextActorNode);
-    const openExits = computeExits(locationGraph, locState, nextActorNode).open;
+    const openExits = computeExits(locationGraph, mapForNext(locState), nextActorNode).open;
     const exitsOpen = openExits.map(nextLabel);
     const exitsUnvisited = partitionExitsByNovelty(openExits, locState).fresh.map(nextLabel);
     const nextFacts = updatedLedger
@@ -1742,7 +1799,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locationGraph,
           locState,
           nextActorNode,
-          unshownClueObjects(locationGraph, locState, nextActorNode, shownText),
+          unshownClueObjects(locationGraph, locState, nextActorNode, shownText, clueCtxAt(nextActorNode)),
           sceneFallbacks,
         );
         if (sanitizedIso.kept > 0) {
@@ -1776,7 +1833,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           locationGraph,
           locState,
           choicesNode,
-          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText) : undefined,
+          locationGraph && locState ? unshownClueObjects(locationGraph, locState, choicesNode, shownText, clueCtxAt(choicesNode)) : undefined,
           choicesNode && locationGraph && locState
             ? composeSceneChoices(
                 locationGraph, locState, choicesNode, room.current_round, objProgress, npcRoster,
@@ -1912,7 +1969,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
             locationGraph,
             locState,
             newNextNode,
-            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration) : undefined,
+            locationGraph && locState ? unshownClueObjects(locationGraph, locState, newNextNode, gmResponse.narration, clueCtxAt(newNextNode)) : undefined,
             newFallbacks,
           ).choices;
     }
@@ -1926,7 +1983,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const enemyHere = npcsPresentAt(locationGraph, locState, room.current_round, objProgress, escapeNode, npcRoster, npcStateNow)
         .some((ref) => !isNpcDead(ref, npcRoster, npcStateNow) &&
           isNpcHostile(npcStateEntry(ref, npcRoster, npcStateNow), coerceDisposition((resolveNpc(ref, scenarioNpcs) as any)?.disposition)));
-      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, locState, escapeNode).open, locState);
+      const { fresh, seen } = partitionExitsByNovelty(computeExits(locationGraph, mapForNext(locState), escapeNode).open, locState);
       const way = fresh[0] ?? seen[0];
       if (enemyHere && way) {
         gmResponse.choices = [`逃往${label(way)}`, ...gmResponse.choices].slice(0, CHOICE_COUNT);
@@ -1941,8 +1998,19 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       gmResponse.choices = gmResponse.choices.map((choice) => {
         const body = choice.replace(/^\s*[\[【][^\]】]*[\]】]\s*/, "");
         return body !== choice && checkKindOf(body, null) !== "other" && classifyMovement(body, locationGraph, locState, at).kind === "local" &&
-          performedClues(body, locationGraph, locState!, at).length > 0 ? body : choice;
+          performedClues(body, locationGraph, locState!, at, clueCtxAt(at)).length > 0 ? body : choice;
       });
+    }
+
+    // A shot the server would refuse must not be a button.
+    if (!holdsFirearm(inventory) && gmResponse.choices.some((c) => opensFire(c) || /[\[【]射擊[\]】]/.test(c))) {
+      const at = locationGraph && locState && nextActor ? positionOf(locState, nextActor.id, locationGraph) : null;
+      const spare = at && locationGraph && locState
+        ? composeSceneChoices(locationGraph, locState, at, room.current_round, objProgress, npcRoster,
+            (ref) => !isNpcDead(ref, npcRoster, npcStateNow), 9, npcStateNow)
+        : ["[聆聽] 貼著牆聽動靜", "[潛行] 貼著暗處挪動", "[偵查] 翻找角落的雜物"];
+      const keep = gmResponse.choices.filter((c) => !opensFire(c) && !/[\[【]射擊[\]】]/.test(c));
+      gmResponse.choices = [...keep, ...spare.filter((s) => !keep.includes(s))].slice(0, CHOICE_COUNT);
     }
 
     // Asking is free (lib/game/talk.ts), so a plain question wears no skill either.
@@ -2068,6 +2136,10 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const actingName = resolvedActor?.name ?? "Unknown";
 
     const scenarioEndings = coerceEndings(scenario?.endings);
+    // Everyone still standing: an ending that depends on reaching a place waits
+    // until all of them are there.
+    const livingIds: string[] = sortedByDex.filter((c: any) => c.hp > 0 && c.san > 0).map((c: any) => c.id);
+    let waitingAt: string | null = null;
 
     if (allDead) {
       ending = { triggered: true, type: "failure", title: tpdTitle, summary: tpdSummary };
@@ -2318,14 +2390,21 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         : scenarioEndings;
 
       if (effectiveEndings.length > 0) {
+        const verdictProgress = endingProgress(ruledObjectives, sharedProgress as Record<string, { done?: boolean }>, goalContext());
         const firedEnding = evaluateEndings(
           effectiveEndings,
           locState,
           locationGraph,
           npcStateNow as Record<string, { alive: boolean }>,
-          endingProgress(ruledObjectives, sharedProgress as Record<string, { done?: boolean }>, goalContext()),
+          verdictProgress,
           room.current_round,
           npcRoster,
+          livingIds,
+        );
+        waitingAt = firedEnding || !locState ? null : endingWaitingAt(
+          effectiveEndings, locState, locationGraph,
+          npcStateNow as Record<string, { alive: boolean }>,
+          verdictProgress, room.current_round, npcRoster, livingIds,
         );
         if (firedEnding) {
           const endingFallback = {
@@ -2381,6 +2460,13 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const preWrapRows = mapRows.splice(0);
     const beforeWrapFacts = locationLedgerEntries.length;
     if (!ending.triggered && nextRound !== room.current_round) refreshMap(nextRound, sharedProgress, "wrap");
+    // Somebody is out, others are not. Said when it happens and once a round.
+    if (!ending.triggered && waitingAt && (nextRound !== room.current_round || travelDirective?.kind === "arrived")) {
+      const missing = sortedByDex
+        .filter((c: any) => livingIds.includes(c.id) && positionOf(locState!, c.id, locationGraph!) !== waitingAt)
+        .map((c: any) => c.name);
+      if (missing.length) mapEvent(`⏳ 「${placeLabel(waitingAt)}」還在等 ${missing.join("、")}。`, nextRound);
+    }
     finalLedger.push(...locationLedgerEntries.slice(beforeWrapFacts));
     const ledgerToStore = nextRound !== room.current_round ? finalLedger.slice(-LEDGER_STORE_LIMIT) : finalLedger;
     const finalState = {

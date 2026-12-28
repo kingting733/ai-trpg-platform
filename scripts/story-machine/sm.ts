@@ -20,6 +20,7 @@
  */
 import fs from "node:fs";
 import { extractFirstJSON } from "@/lib/ai/import-scenario";
+import { readCritic, roundPasses } from "./critic";
 import { validateScenarioJson, renderReport, type MachineReport } from "./validate";
 import { writerPrompt, criticPrompt, fixPrompt, funPrompt, condensePrompt, injectStory, finalizeScenario } from "./prompts";
 
@@ -40,25 +41,6 @@ function loadReport(p: string): MachineReport {
   const r = JSON.parse(read(p));
   if (!r || !Array.isArray(r.blocking)) die(`${p} 不是驗證器報告。`);
   return r;
-}
-
-/** Parse the critic's output leniently: the critic is an LLM, so a stray
- *  sentence before the JSON or a fenced block must not crash the loop. */
-function loadCritic(p: string): { blocking: unknown[]; suggestions: unknown[] } {
-  const raw = read(p).trim();
-  if (!raw) return { blocking: [], suggestions: [] };
-  try {
-    const j = JSON.parse(extractFirstJSON(raw));
-    return {
-      blocking: Array.isArray(j?.blocking) ? j.blocking : [],
-      suggestions: Array.isArray(j?.suggestions) ? j.suggestions : [],
-    };
-  } catch {
-    // Unparseable critic output is treated as "no findings" but reported —
-    // the loop must not stall on a formatting hiccup from the reviewer.
-    console.error(`⚠ 評審輸出不是合法 JSON，本輪視為無評審意見（${p}）。`);
-    return { blocking: [], suggestions: [] };
-  }
 }
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -142,12 +124,15 @@ switch (cmd) {
     const [report, critic] = args;
     if (!report || !critic) die("用法：gate <report.json> <critic.json>");
     const r = loadReport(report);
-    const c = loadCritic(critic);
-    const pass = r.ok && c.blocking.length === 0;
+    const c = readCritic(fs.existsSync(critic) ? read(critic) : "");
+    const pass = roundPasses(r.ok, c);
     console.log(
       `${pass ? "✅ 通過" : "❌ 未通過"}：驗證器阻斷 ${r.blocking.length}、驗證器警告 ${r.warnings.length}、評審必修 ${c.blocking.length}、評審建議 ${c.suggestions.length}`
     );
-    process.exit(pass ? 0 : 1);
+    if (c.problem) console.log(`⚠ ${c.problem}沒有評審就不算通過。`);
+    // 3 = the scenario itself is clean, only the review is missing: ask the
+    // critic again instead of sending the writer back to work.
+    process.exit(pass ? 0 : r.ok && c.problem ? 3 : 1);
   }
   default:
     die(`未知的子命令「${cmd ?? ""}」。可用：writer-prompt | extract | validate | critic-prompt | fix-prompt | condense-prompt | fun-prompt | finalize | gate`);

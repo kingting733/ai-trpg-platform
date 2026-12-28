@@ -7,7 +7,7 @@
 // Advanced Mode (endings[] non-empty) fully replaces Simple Mode
 // (winning_targets / failure_conditions). Both modes co-exist per-scenario.
 
-import type { LocationState, LocationGraph } from "@/lib/game/locations";
+import { partyGathered, type LocationState, type LocationGraph } from "@/lib/game/locations";
 import { type NpcRef, npcStateEntry } from "@/lib/game/npc";
 
 export type EndingType = "victory" | "failure" | "neutral";
@@ -153,9 +153,51 @@ function evalEndingTerm(
   }
 }
 
+/** The place this group's party must be gathered at, or null when it is met.
+ *
+ *  `visit:` in an ending means the PARTY got there. One investigator reaching
+ *  the road used to end the game for everybody still inside. With several
+ *  places in one group, gathering at any one of them is enough: the others were
+ *  stops along the way and stay shared knowledge. */
+function gatheringPlace(
+  group: string[],
+  locState: LocationState | null,
+  graph: LocationGraph | null,
+  members: string[] | undefined,
+): string | null {
+  if (!locState || !graph || !members?.length) return null;
+  const places = group.filter((t) => t.startsWith("visit:")).map((t) => t.slice(6));
+  if (places.length === 0 || places.some((id) => partyGathered(locState, graph, id, members))) return null;
+  return places.sort((a, b) => (locState.entered_round[b] ?? 0) - (locState.entered_round[a] ?? 0))[0];
+}
+
+/** An ending whose every condition is met except that some of the party have
+ *  not arrived yet. Tells the players whom they are waiting for. */
+export function endingWaitingAt(
+  endings: ScenarioEnding[],
+  locState: LocationState | null,
+  graph: LocationGraph | null,
+  npcStates: Record<string, { alive: boolean }>,
+  objectiveProgress: Record<string, { done?: boolean }>,
+  currentRound: number,
+  npcRoster: NpcRef[],
+  members: string[],
+): string | null {
+  for (const ending of endings) {
+    for (const group of ending.condition) {
+      if (!group.every((t) => evalEndingTerm(t, locState, graph, npcStates, objectiveProgress, currentRound, npcRoster))) continue;
+      const place = gatheringPlace(group, locState, graph, members);
+      if (place) return place;
+    }
+  }
+  return null;
+}
+
 /**
  * Return the first (highest-priority) ending whose conditions are all met,
  * or null if none are satisfied. Endings with an empty condition never fire.
+ * `members` = ids of the LIVING party; with it, a `visit:` ending waits until
+ * all of them have arrived (see gatheringPlace).
  */
 export function evaluateEndings(
   endings: ScenarioEnding[],
@@ -165,13 +207,14 @@ export function evaluateEndings(
   objectiveProgress: Record<string, { done?: boolean }>,
   currentRound: number,
   npcRoster: NpcRef[] = [],
+  members?: string[],
 ): ScenarioEnding | null {
   for (const ending of endings) {
     if (ending.condition.length === 0) continue;
     const satisfied = ending.condition.some((group) =>
       group.every((term) =>
         evalEndingTerm(term, locState, graph, npcStates, objectiveProgress, currentRound, npcRoster)
-      )
+      ) && gatheringPlace(group, locState, graph, members) === null
     );
     if (satisfied) return ending;
   }

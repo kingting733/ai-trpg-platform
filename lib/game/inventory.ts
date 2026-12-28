@@ -112,6 +112,19 @@ export function addEvidenceItem(
   return [...current, { name: name.trim().slice(0, 80), evidence_id: evidenceId, round }].slice(0, MAX_ITEMS);
 }
 
+// ── Firearms ─────────────────────────────────────────────────────────────────
+// The one thing the bag DOES gate. "Opening fire" with empty hands used to roll
+// 射擊 and deal gun damage; a gun has to have been found first.
+
+const FIREARM_RE = /槍|銃|弓|弩|火砲|大砲|gun|rifle|pistol|revolver|firearm|crossbow|\bbow\b/i;
+/** Things that merely contain the word, or cannot shoot anyone. */
+const NOT_A_FIREARM_RE = /水槍|玩具|模型|假槍|槍套|槍管|槍匣|槍架|槍帶|熱熔|膠槍|噴槍|油槍|標槍|長槍頭|彈弓|琴弓|弓弦|gunpowder|holster|toy/i;
+
+/** Does the party hold something that can be fired? */
+export function holdsFirearm(items: InventoryItem[]): boolean {
+  return items.some((it) => FIREARM_RE.test(it.name) && !NOT_A_FIREARM_RE.test(it.name));
+}
+
 /** GM-facing possessions block. Null when the bag is empty. */
 export function buildInventoryBlock(items: InventoryItem[]): string | null {
   if (!items.length) return null;
