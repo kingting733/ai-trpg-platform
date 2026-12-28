@@ -790,11 +790,15 @@ body:has(.rm){overflow:hidden}body:has(.rm)>nav{display:none}
 
 /* Medallion */
 .rm-medal{position:relative;display:block;flex-shrink:0;border-radius:50%}
-.rm-medal img{position:absolute;inset:9%;width:82%;height:82%;border-radius:50%;object-fit:cover;object-position:50% 34%;background:#14110c}
+/* The card art has a wreath of dashes and stars around the symbol, which is all
+   you see at this size: zoom past it and fade what is left at the rim. */
+.rm-face{position:absolute;inset:9%;border-radius:50%;overflow:hidden;background:#1b1712}
+.rm-face img{position:absolute;left:50%;top:50%;width:auto;height:165%;max-width:none;transform:translate(-50%,-52%)}
+.rm-face::after{content:"";position:absolute;inset:0;background:radial-gradient(circle closest-side,transparent 84%,#1b1712 95%)}
 .rm-medal>svg:not(.rm-medal-skull){position:absolute;inset:0;width:100%;height:100%}
 .rm-medal.is-active{box-shadow:0 0 0 2px #0c0a07,0 0 0 3.5px #d4b87a,0 0 20px rgba(212,184,122,.45)}
 .rm-medal.is-dead img{filter:grayscale(1) brightness(.35)}.rm-medal-skull{position:absolute;inset:0;margin:auto;color:#d4d4d8}
-.rm-medal-plain img{inset:0;width:100%;height:100%;border:1px solid rgba(201,169,110,.4)}
+.rm-medal-plain .rm-face{inset:0;border:1px solid rgba(201,169,110,.4)}
 .rm-ring-low{animation:rm-ring-low 1.5s ease-in-out infinite}@keyframes rm-ring-low{50%{opacity:.35}}
 
 /* Story: prose sits straight on the page, no boxes. */

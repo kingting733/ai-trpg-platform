@@ -266,7 +266,7 @@ export const conditionOf = (c: Character) =>
 function Face({ name, occupation, size }: { name: string; occupation?: string | null; size: number }) {
   const src = OCCUPATION_ICON[occupation ?? ""];
   return src
-    ? <Image src={src} alt="" width={size * 2} height={size * 2} />
+    ? <span className="rm-face"><Image src={src} alt="" width={size * 2} height={size * 2} /></span>
     : <span className="rm-face-letter" style={{ fontSize: size * 0.4 }} aria-hidden>{Array.from(name)[0]}</span>;
 }
 
