@@ -52,6 +52,7 @@ import {
   isNpcDead,
   evalUnlockConditions,
   buildLocationBlock,
+  stayedPutNote,
   type TravelDirective,
   type NpcEncounter,
 } from "@/lib/game/locations";
@@ -1570,6 +1571,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     npcStates: npcStatesForPrompt,
     objectiveDirective,
     locationDirective: locationDirective ? locationDirective + (peopleNote ? `\n${peopleNote}` : "") + startBeatNote + gatherNote : locationDirective,
+    positionDirective: stayedPutNote(resolvedActor.name, placeLabel(actorNode), travelDirective, actionText),
     npcExitDirective: exitPermit && npcExitDirective(exitPermit),
     inventoryDirective: buildInventoryBlock(inventory),
     pursuitDirective: chaseLines.length

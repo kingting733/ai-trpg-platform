@@ -485,6 +485,15 @@ function isNonAttackRole(
   return LOCAL_NON_ATTACK_PRE_RE.test(local);
 }
 
+/** 「打阿強一拳」: the trailing blow belongs to the verb, not to the name. Only a
+ *  bare count of blows is dropped, so 「阿強的狗」 or 「阿強和陳婆婆」 stays whole. */
+const TRAILING_BLOW_RE = /^\s*(?:狠狠|重重|用力)?(?:地|的)?(?:[一兩二三四五六七八九十幾]|好幾)(?:巴掌|耳光|拳頭|拳|腳|掌|刀|劍|斧|棍|棒|槍|箭|下|記)(?:子)?$/;
+function withoutBlow(object: string, names: string[]): string {
+  const lower = object.toLowerCase();
+  const name = names.find(n => lower.startsWith(n.toLowerCase()));
+  return name && TRAILING_BLOW_RE.test(object.slice(name.length)) ? object.slice(0, name.length) : object;
+}
+
 /** Classify performed strikes only. Pass the whole known roster, including the actor. */
 export function parseAttackIntent(raw: string, names: string[], forcedSkill?: string | null): AttackIntent | null {
   const picked = forcedSkill === "firearms" ? "ranged" : forcedSkill === "fighting" ? "fighting" : null;
@@ -564,7 +573,7 @@ export function parseAttackIntent(raw: string, names: string[], forcedSkill?: st
       const remainder = clause.slice(i + word.length).trim();
       const maskedRemainder = verbs.slice(i + word.length).trim();
       if (isNonAttackRole(pre, word, remainder, maskedRemainder, picked)) continue;
-      const post = knownAt(remainder, targets) ? remainder : remainder.replace(/^(?:射向|射破|向著|向|往|著|了|倒|傷|死|at\b|the\b)\s*/i, "").trim();
+      const post = withoutBlow(knownAt(remainder, targets) ? remainder : remainder.replace(/^(?:射向|射破|向著|向|往|著|了|倒|傷|死|at\b|the\b)\s*/i, "").trim(), targets);
       record(type, i, word.length, post || prefix, !!(post && prefix && post !== prefix && word !== "潑向"));
       break;
     }
@@ -891,10 +900,17 @@ const SAN_TIERS: SanTier[] = [
   },
 ];
 
+/** Keywords that are also the tail or head of ordinary words. 「客廳角落的老舊神位」
+ *  is an old altar, not an Elder God — and it cost a player a final-tier roll. */
+const SAN_KEYWORD_RE: Record<string, RegExp> = {
+  舊神: /(?<![老破陳古殘])舊神(?![位像龕壇桌檯台案社廟殿明壁主牌轎符])/,
+  外神: /(?<![門屋室戶村城廟殿店意])外神(?![位像龕壇桌檯台案社廟殿明壁主牌轎符色情態經父學])/,
+};
+
 function matchSanTier(text: string): { tier: SanTier; keyword: string } | null {
   const t = text.toLowerCase();
   for (const tier of SAN_TIERS) {
-    const hit = tier.keywords.find((kw) => t.includes(kw));
+    const hit = tier.keywords.find((kw) => SAN_KEYWORD_RE[kw]?.test(t) ?? t.includes(kw));
     if (hit) return { tier, keyword: hit };
   }
   return null;

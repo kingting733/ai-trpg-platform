@@ -1339,6 +1339,21 @@ const searchTail = /^(?:仔細)?(?:搜查|搜索|偵查|調查|檢查|查看|翻
 const searchObject = /^(?:一下|線索|鑰匙|證據|香爐|抽屜|四周|現場|這裡|此處|the room)$/;
 const caution = /^(?:小心|絕對)?(?:不要|別|唔好)(?:驚動[^再去返到回或]{1,8}|(?:去|進入)(.+))$/;
 const purposeLead = /^(?:並|再|後|順便|and )\s*/;
+/** Reading or looking at something on arrival (「走到門口，看貼在門後的守則」).
+ *  看守／看管／看護 are jobs, not looking. */
+const lookTail = /^(?:仔細|慢慢)?(?:閱讀|細讀|讀|觀察|打量|看(?!守(?!則)|管(?!理)|護)(?:一?看|一下)?)\s*(.+)$/;
+/** One thing at the destination (「冰箱」「貼在門後的守則」). Not one that hides a
+ *  second act or another journey, nor a room that is not on the map. */
+const oneThing = (object: string) => object.length <= 20 &&
+  !/再|並|然後|去|回|返|進|離|往|拿|取|撕|帶|搶|偷|打|攻|殺|給|問|叫|或|及|和|跟|定係/.test(object) &&
+  !/(?:室|廳|通道|走廊|樓|房|房間|單位|room)$/.test(object);
+/** The one thing a look tail is about, or null. */
+const looksAt = (tail: string): string | null => {
+  const object = casualTail.test(tail) ? undefined : lookTail.exec(tail)?.[1];
+  return object && oneThing(object) ? object : null;
+};
+/** Getting out of the door before the clause that names the destination. */
+const leadIn = /^(?:(?:輕輕|直接)?(?:打開|推開|拉開|開)(?:木|大|房|鐵)?門(?:(?:走|逃|跑|衝)?出去|(?:走出|離開)房間|離開)?|(?:走|逃|跑|衝)出(?:去|房間|門口|門外|門)|出門|離開房間|站起來|站起身|起身)$/;
 
 const compactPlace = (value: string) => normalizePlace(value)
   .replace(/([\d\u3400-\u9fff]) (?=[\u3400-\u9fff])|([\u3400-\u9fff]) (?=\d)/g, "$1$2");
@@ -1395,7 +1410,10 @@ function typedPlaces(graph: LocationGraph, state: LocationState, origin: string 
       : full.length === query.length && full[0] === query[0] &&
         Array.from(query).filter((character, index) => full[index] !== character).length === 1)));
   }
-  return { find, similar };
+  /** 「電梯鑰匙」 names the lift: is it about a place other than this one? */
+  const mentionsOther = (text: string, here: LocationNode) => names.some(({ node, full, short, numericAlias }) =>
+    node.id !== here.id && [full, short, numericAlias].some((name) => !!name && name.length >= 2 && compactPlace(text).includes(name)));
+  return { find, similar, mentionsOther };
 }
 const outside = /^(?:go outside|leave (?:this|the) (?:room|map|building)|(?:走到|前往|去|走去|走出|離開)(?:外面|室外|街上|這裡|這裏|此地|地圖)|出去)$/i;
 const stripSpeech = (s: string) => s.replace(/「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|"[^"]*(?:"|$)/g, " ");
@@ -1427,7 +1445,7 @@ export function classifyMovement(
   }
   if (skill && !searchSkill.test(skill)) return local;
   if (/[?？「」『』“”"＂]/.test(raw)) return local;
-  const { find, similar } = typedPlaces(graph, state, origin, exits);
+  const { find, similar, mentionsOther } = typedPlaces(graph, state, origin, exits);
   const bare = find(text);
   if (bare) return enter(bare, !!skill, !skill);
 
@@ -1436,6 +1454,12 @@ export function classifyMovement(
   let first = clauses[0];
   if (!first) return local;
   const more = clauses.slice(1).filter(Boolean);
+  if (more.length && leadIn.test(first)) {
+    // Only when what follows really is a journey to a known place; otherwise
+    // the door or the exit is the action itself and is judged below as before.
+    const onward = classifyMovement(more.map((c) => c.replace(purposeLead, "")).join("，"), graph, state, origin, skill, undefined, teammates);
+    if (onward.kind === "walk" || onward.kind === "searchAt" || (onward.kind === "declined" && onward.wall)) return onward;
+  }
   const follow = first.match(/^(?:去找(.+?)會合|跟著(.+)|follow\s+(.+))$/i);
   if (follow) {
     if (more.length) return declined;
@@ -1492,7 +1516,7 @@ export function classifyMovement(
     for (let split = Math.min(object.length - 1, 80); split > 0; split--) {
       if (/[a-z0-9]/.test(object[split - 1]) && /[a-z0-9]/.test(object[split])) continue;
       const rest = object.slice(split).trim().replace(purposeLead, "");
-      if (!casualTail.test(rest) && !searchTail.test(rest)) continue;
+      if (!casualTail.test(rest) && !searchTail.test(rest) && !looksAt(rest)) continue;
       const place = find(object.slice(0, split), !approach);
       if (place) {
         match = place;
@@ -1505,8 +1529,17 @@ export function classifyMovement(
     const action = searchTail.exec(tail);
     if (action?.[1]) {
       const there = find(action[1], true);
-      if (there ? there === "ambiguous" || match === "ambiguous" || there.id !== match.id : !searchObject.test(action[1]))
+      if (there ? there === "ambiguous" || match === "ambiguous" || there.id !== match.id : !searchObject.test(action[1]) &&
+          (match === "ambiguous" || !oneThing(action[1]) || mentionsOther(action[1], match)))
         return declined;
+    }
+    const looked = action ? null : looksAt(tail);
+    if (looked) {
+      const there = find(looked, true);
+      if (match === "ambiguous" || (there ? there === "ambiguous" || there.id !== match.id : mentionsOther(looked, match))) return declined;
+      // Already there: looking is an ordinary action here, not a failed journey.
+      if (match.id === origin) return local;
+      return enter(match, !!skill, false);
     }
     if (tail && !action && !casualTail.test(tail)) return declined;
     return enter(match, !!action || !!skill, !skill && !action);
@@ -2002,6 +2035,30 @@ export type TravelDirective =
   | { kind: "blocked_path"; node: LocationNode; blocker: LocationNode | null }
   | { kind: "refused" }
   | { kind: "off_graph" };
+
+/** Does the player say that THEY go somewhere? Sending somebody else away does
+ *  not count: telling the narrator to keep people put there made NPCs who had
+ *  been asked to leave refuse more often (4/12 against 7/12 in paired runs). */
+export function speaksOfGoing(raw: string): boolean {
+  const text = stripSpeech(raw);
+  return text.split(/[，,;；。.!！?？]|然後|接著/).some((part) => {
+    const clause = normalizePlace(part).replace(movementSubject, "").replace(movementModifier, "").replace(movementModifier, "");
+    if (/請|叫|讓|派|拜託|吩咐|告訴|目送|看著|(?:跟|對|向|和).+說/.test(clause)) return false;
+    return motion.test(clause) || leadIn.test(clause) || outside.test(clause) ||
+      /(?:走|跑|逃|衝|溜|爬|闖|搬)(?:到|進|出|去|向|往|回|上|下)|離開|前往|出門|leave|go (?:to|out|into)/i.test(clause);
+  });
+}
+
+/** Said right beside the player's own words when they speak of going and the
+ *  server did not move them. The narrator otherwise takes 「走進電梯」 at its word and describes the
+ *  lift, while the character — clues, people, exits — is still in the old room. */
+export function stayedPutNote(actorName: string, place: string, travel: TravelDirective | null, action: string): string | null {
+  if (!place || travel?.kind === "arrived" || (!travel && !speaksOfGoing(action))) return null;
+  return `POSITION (server-confirmed): ${actorName} did NOT change location this turn. They are still at ${place} from the first sentence to the last. ` +
+    `If their words speak of going, leaving or entering somewhere else, show at most the attempt and what keeps them at ${place}; NEVER narrate them arriving at, standing in or looking around any other place, and never say outright that the place they named does not exist. ` +
+    `Moving about inside ${place} (to a table, a window, a door) is fine. This is about ${actorName} only: NPCs come and go exactly as the rest of the turn data allows.` +
+    (travel?.kind === "refused" ? ` The way they named is not open to them now: say so inside the story, then let them notice one way that IS open, taken only from 可前往.` : "");
+}
 
 /** Split-party scene context: who acts this turn and where everyone stands.
  *  Provided by the route; when present the block narrates ONE character's
