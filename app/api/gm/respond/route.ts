@@ -1797,7 +1797,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const leftNow = new Set<string>();
     const exitLedger: LedgerEntry[] = [];
     if (exitInput && exitPermit && !gmResponse.isFallback) {
-      const { left, refused } = settleNpcExits(gmResponse.npc_exits ?? [], exitPermit, exitInput);
+      const { left, refused, returned } = settleNpcExits(gmResponse.npc_exits ?? [], exitPermit, exitInput);
       for (const l of left) {
         leftNow.add(l.key);
         mapEvent(`🚶 ${l.name} 離開了。`);
@@ -1808,7 +1808,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         if (!nextIsElsewhere) gmResponse.choices = gmResponse.choices.filter((c) => !names.some((n) => c.includes(n)));
         console.info(`[npc:exit] room=${roomId} round=${room.current_round} node=${actorNode} left=${JSON.stringify(left.map((l) => `${l.name}→${l.at ?? "away"}`))}`);
       }
-      const unreported = suspectedExits(gmResponse.narration, exitPermit, left);
+      if (returned.length)
+        console.info(`[npc:exit] room=${roomId} round=${room.current_round} went out and came back=${JSON.stringify(returned)}`);
+      const unreported = suspectedExits(gmResponse.narration, exitPermit, left).filter((n) => !returned.includes(n));
       if (refused.length || unreported.length)
         console.warn(`[npc:exit] room=${roomId} round=${room.current_round} refused=${JSON.stringify(refused)} unreported=${JSON.stringify(unreported)}`);
     }

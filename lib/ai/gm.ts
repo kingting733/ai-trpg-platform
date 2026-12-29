@@ -227,7 +227,7 @@ export interface GMResponseWithChoices {
   npc_calmed?: string | string[] | null;
   /** NPCs the narration walked out of the scene. Recorded only as far as the
    *  server's exit permit allows (lib/game/npc-places.ts). */
-  npc_exits?: Array<{ npc: string; to?: string | null }> | null;
+  npc_exits?: Array<{ npc: string; at_end?: "gone" | "here"; to?: string | null }> | null;
 }
 
 /** Builds the explicit party roster shared by opening and turn prompts. */
@@ -453,7 +453,7 @@ RESOLVED HARM AND HOSTILITY:
 - Narrate hits, misses, dodges, self-damage and NPC attacks exactly as resolved. Their damage is already settled.
 - Use "injury" only for a separately authorized hazard in the turn data, with its exact named victim and permitted severity. Otherwise omit it. Descriptive scrapes and bruises have no mechanical effect.
 - Use "npc_calmed" only for the exact NPC whose reconciliation or surrender the turn data confirms. Otherwise omit it.
-- "npc_exits" lists every NPC your narration showed leaving the scene, following NPC EXITS in the turn data. It is required every turn; write [] when nobody left. An unreported exit never happened: the players would meet that NPC still standing here.
+- "npc_exits" lists every NPC your narration showed going out of the scene, following NPC EXITS in the turn data. "at_end" says where they are when your narration's last sentence is over: "gone" if still away, "here" if they already came back. It is required every turn; write [] when nobody went out. An unreported exit never happened: the players would meet that NPC still standing here.
 
 INVENTORY REPORTING RULE:
 - The party shares one inventory. When a CURRENT PARTY POSSESSIONS list is provided, treat it as the complete, authoritative set of items the party holds — do not let characters use items not on it.
@@ -464,7 +464,7 @@ OUTPUT FORMAT — every turn, respond in exactly TWO parts, in this order, with 
 PART 1 — the narration ONLY: plain prose, paragraphs separated by blank lines (\\n\\n), **bold** for emphasis, exactly as described in NARRATION FORMAT above. Do NOT wrap it in JSON, quotes, or markdown fences. Do NOT prefix it with any preamble, label, or your reasoning — the FIRST character you output must be the first character of the narration itself.
 PART 2 — on its own, put the line: <<<DATA>>>
 Then, immediately after that line, ONE valid JSON object (no markdown fences) with everything EXCEPT the narration text (which you already wrote in Part 1):
-{"npc_exits":[{"npc":"<exact NPC name>","to":"<listed place, or away>"}],"choices":["[技能名] <investigation/perception action>","[技能名] <social, physical or risk action>"],"memory":["<0 to 2 short player-visible facts worth remembering, e.g. found a key, met an NPC. Omit if nothing notable happened.>"],"injury":{"target":"<exact roster name or NPC name>","is_npc":<true|false>,"severity":"<minor|moderate|serious|severe>","reason":"<short cause>"},"items":{"acquired":[{"name":"<item>","note":"<short where/how>"}],"consumed":["<held item name>"]},"npc_calmed":"<exact NPC whose calm was confirmed by the server, or null>" }
+{"npc_exits":[{"npc":"<exact NPC name>","at_end":"<gone|here>","to":"<listed place, or away>"}],"choices":["[技能名] <investigation/perception action>","[技能名] <social, physical or risk action>"],"memory":["<0 to 2 short player-visible facts worth remembering, e.g. found a key, met an NPC. Omit if nothing notable happened.>"],"injury":{"target":"<exact roster name or NPC name>","is_npc":<true|false>,"severity":"<minor|moderate|serious|severe>","reason":"<short cause>"},"items":{"acquired":[{"name":"<item>","note":"<short where/how>"}],"consumed":["<held item name>"]},"npc_calmed":"<exact NPC whose calm was confirmed by the server, or null>" }
 Never put "<<<DATA>>>" or JSON anywhere inside the narration text itself.
 If your narration is running long, SHORTEN THE NARRATION — the <<<DATA>>> line and the complete JSON must always fit. An unfinished JSON object is a failed turn.`;
 }
@@ -721,7 +721,7 @@ const injurySchema = z.object({
   severity: z.enum(["minor", "moderate", "serious", "severe"]),
   reason: shortText(200),
 });
-const exitSchema = z.object({ npc: shortText(120), to: z.preprocess(v => nullMarker(v) ? undefined : v, z.string().trim().max(120).optional()) });
+const exitSchema = z.object({ npc: shortText(120), at_end: z.enum(["gone", "here"]).optional().catch(undefined), to: z.preprocess(v => nullMarker(v) ? undefined : v, z.string().trim().max(120).optional()) });
 const acquiredSchema = z.object({ name: shortText(80), note: z.preprocess(v => nullMarker(v) ? undefined : v, z.string().trim().max(200).optional()) });
 
 function readField<T extends z.ZodTypeAny>(path: string, value: unknown, schema: T): z.output<T> | undefined {

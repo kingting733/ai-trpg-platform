@@ -79,11 +79,11 @@ export function npcExitDirective(p: NpcExitPermit): string | null {
     p.mayLeave.length ? `- MAY LEAVE this scene if the story calls for it: ${p.mayLeave.map((n) => n.name).join("、")}.` : "",
     p.mustStay.length ? `- MUST STAY this turn, never narrate them leaving: ${p.mustStay.join("、")}.` : "",
     p.mayLeave.length
-      ? `- If your narration ends with one of them out of this scene (walked out, went to rest, was sent off, shut the door behind them), you MUST list them: {"npc":"<exact name>","to":"<place>"}. "to" is ${
+      ? `- If your narration ends with one of them out of this scene (walked out, went to rest, was sent off, shut the door behind them), you MUST list them: {"npc":"<exact name>","at_end":"gone","to":"<place>"}. "to" is ${
           p.places.length ? `one of these, only when the story sends them to exactly that place: ${p.places.map((x) => x.name).join("、")}; in every other case (their own room, outside, an errand, unknown) ` : ""
         }"away".`
       : "",
-    `- Going off on an errand IS leaving, even for a moment and even to another room of the same building (fetching tea, getting something from the car, answering the door): report it as "away". Someone still in the scene has NOT left: crossing the room, turning away, or stopping at the door is no exit. When nobody left, write "npc_exits":[].`,
+    `- Going off on an errand IS leaving, even for a moment and even to another room of the same building (fetching tea, getting something from the car, answering the door): report it as "away". But if they are already back before your narration ends (left, fetched it, returned), they are here: write "at_end":"here". Someone still in the scene has NOT left: crossing the room, turning away, or stopping at the door is no exit. When nobody left, write "npc_exits":[].`,
     `- Do not send people off without a reason. Whoever you do not list is still here next turn and can be spoken to or struck.`,
   ].filter(Boolean).join("\n");
 }
@@ -94,17 +94,20 @@ const plain = (s: string) => s.normalize("NFKC").replace(/[\s「」『』"“”
  *  state.npc_moves. A place the permit does not offer becomes "away": the story
  *  has already shown them go, and naming a closed place must not reveal it. */
 export function settleNpcExits(
-  reported: readonly { npc: string; to?: string | null }[],
+  reported: readonly { npc: string; at_end?: "gone" | "here"; to?: string | null }[],
   permit: NpcExitPermit,
   i: Pick<NpcExitInput, "graph" | "state" | "round" | "progress" | "roster">,
-): { left: { key: string; name: string; at: string | null }[]; refused: string[] } {
+): { left: { key: string; name: string; at: string | null }[]; refused: string[]; returned: string[] } {
   const left: { key: string; name: string; at: string | null }[] = [];
   const refused: string[] = [];
+  const returned: string[] = [];
   for (const r of reported) {
     const key = npcStateKey(r.npc.trim(), i.roster);
     const who = permit.mayLeave.find((n) => n.key === key);
     if (!who) { refused.push(r.npc); continue; }
     if (left.some((l) => l.key === key)) continue;
+    // Went out and came back within the same narration: never left the scene.
+    if (r.at_end === "here") { returned.push(who.name); continue; }
     const to = plain(r.to ?? "");
     const match = to ? permit.places.filter((p) => plain(p.name) === to) : [];
     const at = match.length === 1 ? match[0].id : null;
@@ -115,7 +118,7 @@ export function settleNpcExits(
     };
     left.push({ key, name: who.name, at });
   }
-  return { left, refused };
+  return { left, refused, returned };
 }
 
 const EXIT_WORDS = /離開|離去|走出|退出|出去|告退|轉身走|走遠|遠去|關上門|帶上門|消失在/;
