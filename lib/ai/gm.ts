@@ -1004,6 +1004,55 @@ async function callAnthropicStream(
   return full;
 }
 
+function readDataTail(raw: string) {
+  return GmDataTailSchema.parse(extractStructuredJson(raw, "object", v => tailFields.some(k => k in v)));
+}
+
+const TAIL_RETRY_TIMEOUT_MS = 12_000;
+/** Past this point a second call could push the turn into Vercel's 60s limit. */
+const TAIL_RETRY_LATEST_MS = 30_000;
+
+/** Now and then DeepSeek writes the narration and stops, leaving out the data
+ *  part. The turn then silently lost everything the narration showed: who left,
+ *  which items were taken, what to remember, the next choices. So ask once more
+ *  for the data alone, about the narration the players have already read. The
+ *  answer goes through the same checks as any other. Null when that fails too:
+ *  the turn then goes on without data, as it always did. */
+async function askForDataTail(
+  ai: AiTarget, system: string, user: string, narration: string, elapsedMs: number,
+): Promise<z.output<typeof GmDataTailSchema> | null> {
+  if (ai.provider === "anthropic") return null; // not used in play; its calls have their own format
+  if (elapsedMs > TAIL_RETRY_LATEST_MS) {
+    console.warn(`[gm:tail] not asked again: the turn already took ${elapsedMs}ms`);
+    return null;
+  }
+  const start = Date.now();
+  try {
+    const res = await fetch(`${ai.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ai.apiKey}` },
+      body: JSON.stringify({
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+          { role: "assistant", content: narration },
+          { role: "user", content: `You stopped after PART 1. That narration is final and the players have read it: do not repeat, change or continue it. Write PART 2 now — only the ONE JSON object described in OUTPUT FORMAT, starting with "{". Report only what the narration above actually shows, and follow the turn data for "npc_exits", "items", "injury" and "npc_calmed".` },
+        ],
+        ...(await chatParams(ai, "gm", 800, 0.2)),
+      }),
+      signal: AbortSignal.timeout(TAIL_RETRY_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const data = await res.json();
+    const tail = readDataTail(data?.choices?.[0]?.message?.content ?? "");
+    console.warn(`[gm:tail] data was missing; recovered by asking again in ${Date.now() - start}ms (model=${ai.model})`);
+    return tail;
+  } catch (err) {
+    console.error(`[gm:tail] data was missing and asking again failed after ${Date.now() - start}ms (model=${ai.model}):`, err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 /**
  * Streaming counterpart to generateGMResponse. Calls `onNarrationChunk` with
  * narration text AS IT ARRIVES from the model (already filtered of any
@@ -1071,10 +1120,10 @@ export async function generateGMResponseStreaming(
       if (!narration) throw new Error("Empty GM narration");
       let tail = GmDataTailSchema.parse({});
       try {
-        const payload = extractStructuredJson(dataRaw, "object", v => tailFields.some(k => k in v));
-        tail = GmDataTailSchema.parse(payload);
+        tail = readDataTail(dataRaw);
       } catch (err) {
-        console.warn("[schema:warn] tail", err instanceof Error ? err.message : err);
+        console.warn(`[schema:warn] tail ${err instanceof Error ? err.message : err} — got ${dataRaw.length} chars: ${JSON.stringify(dataRaw.slice(0, 300))}`);
+        tail = (await askForDataTail(ai, systemPrompt, userMessage, narration, Date.now() - turnStart)) ?? tail;
       }
       if (attempt === 1 && narration.startsWith(streamed) && narration.length > streamed.length) {
         onNarrationChunk(narration.slice(streamed.length));
