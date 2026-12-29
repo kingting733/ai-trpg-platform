@@ -16,6 +16,7 @@ import {
   coerceLocationGraph,
   validateLocationGraph,
 } from "@/lib/game/locations";
+import { placementConflicts, unplacedNpcs } from "@/lib/game/npc-places";
 import { CoverImageUpload } from "@/components/CoverImageUpload";
 import { ConditionBuilder, type CondKind, type Option } from "@/components/ConditionBuilder";
 
@@ -255,13 +256,17 @@ export function LocationGraphEditor({
       npc_placements: npcPlacements, npc_encounters: npcEncounters,
     });
     return graph
-      ? validateLocationGraph(
-          graph,
-          npcRefs.size ? npcRefs : undefined,
-          objectiveOptions.length ? new Set(objectiveOptions.map((o) => o.id)) : undefined
-        )
+      ? [
+          ...validateLocationGraph(
+            graph,
+            npcRefs.size ? npcRefs : undefined,
+            objectiveOptions.length ? new Set(objectiveOptions.map((o) => o.id)) : undefined
+          ),
+          ...placementConflicts(graph, npcOptions),
+          ...unplacedNpcs(graph, npcOptions),
+        ]
       : [];
-  }, [nodes, containers, edges, travelMode, npcPlacements, npcEncounters, npcRefs, objectiveOptions]);
+  }, [nodes, containers, edges, travelMode, npcPlacements, npcEncounters, npcRefs, npcOptions, objectiveOptions]);
 
   // Options for the ConditionBuilder dropdowns, derived from the graph itself.
   const nodeOptions = useMemo(

@@ -55,6 +55,9 @@ import {
   type TravelDirective,
   type NpcEncounter,
 } from "@/lib/game/locations";
+import {
+  npcComingsAndGoings, npcExitDirective, npcExitPermit, settleNpcExits, suspectedExits, type NpcExitInput, type NpcExitPermit,
+} from "@/lib/game/npc-places";
 import { type NpcRef, resolveNpc, npcStateKey, npcStateEntry, npcDisplayName } from "@/lib/game/npc";
 import { mythosSpellByKey, resolveMythosCast, rollShrivellingDamage, detectMythosCastIntent, MYTHOS_MP_COST } from "@/lib/game/mythos";
 import { npcAsAttacker, npcAttackType, coerceDisposition, coerceChase, isNpcHostile, fightsBack,
@@ -269,6 +272,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const locState = prepared?.state ?? null;
   const origin = locationGraph && locState ? positionOf(locState, resolvedActor.id, locationGraph) : null;
   let actorNode = origin;
+  // A pursuer whose round has come is here BEFORE anything is aimed or moved:
+  // leaving this turn still gets away from it, staying does not, and it can be
+  // struck. Only a copy so far — a refused action saves none of this.
+  const caughtUp = locationGraph && locState
+    ? arriveChasers(locationGraph, locState, room.current_round, objProgress, npcRoster, (key) => isNpcDead(key, npcRoster, npcStateNow))
+    : [];
   const classified = classifyMovement(typeof actionText === "string" ? actionText : "", locationGraph, locState, origin,
     forcedSkill, moveToNodeId, sortedByDex.filter(c => c.id !== resolvedActor.id));
   /** Clue rules as of now, at a node: what is locked away, and who is there. */
@@ -392,12 +401,13 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   function anchoredElsewhereRefusal(res: TargetResult, actionZh: string): string | null {
     if (!locationGraph || !locState || res.kind !== "decline" || !res.target?.key.startsWith("NPC:")) return null;
     const key = res.target.key.slice(4);
-    if (hasPlacementFor(key)) return null;
+    // Never confirm somebody the story has not mentioned yet.
+    if (!rows.some((r) => r.entry_type === "gm_response" && typeof r.content === "string" && r.content.includes(res.target!.name))) return null;
     const st = npcStateEntry(key, npcRoster, npcStateNow);
     const alive = st?.alive !== false && (st?.hp ?? resolveNpc(key, scenarioNpcs)?.hp ?? 1) > 0;
     if (!alive) return null;
     const presence = resolveNpcPresence(locationGraph, locState, room.current_round, objProgress, key, npcRoster, npcStateNow);
-    return presence.kind === "at" && presence.node !== actorNode
+    return presence.kind === "offstage" || (presence.kind === "at" && presence.node !== actorNode)
       ? `「${res.target.name}」不在這裡，無法${actionZh}。`
       : null;
   }
@@ -901,10 +911,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   };
 
   if (locationGraph && locState) {
-    // A pursuer whose round has come is here BEFORE the actor moves: leaving
-    // this turn still gets away from it, staying does not.
-    for (const a of arriveChasers(locationGraph, locState, room.current_round, objProgress, npcRoster)) {
-      if (isNpcDead(a.npc, npcRoster, npcStateNow)) continue;
+    for (const a of caughtUp) {
       const place = locationGraph.nodes.find((n) => n.id === a.at);
       chaseLines.push(`${npcDisplayName(a.npc, npcRoster)} has CAUGHT UP and is now at ${place ? label(place) : a.at}.`);
       mapEvent(`👣 ${npcDisplayName(a.npc, npcRoster)} 追上來了。`);
@@ -1419,7 +1426,16 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // currently satisfied (same grammar as location unlocks). Locked entries are
   // omitted entirely, so the GM literally cannot reveal them yet.
   const npcKnowledgeLines: string[] = [];
+  // Only people who can answer: alive and in this scene, or named in a call.
+  const calling = /電話|致電|來電|撥給|通話|傳訊|簡訊|訊息|聯絡|聯繫/.test(actionText);
+  const canAnswer = (ref: string, name: string): boolean => {
+    if (isNpcDead(ref, npcRoster, npcStateNow)) return false;
+    if (!locationGraph || !locState || (calling && actionText.includes(name))) return true;
+    const at = resolveNpcPresence(locationGraph, locState, room.current_round, objProgress, ref, npcRoster, npcStateNow);
+    return at.kind === "unanchored" || (at.kind === "at" && at.node === actorNode);
+  };
   for (const n of scenarioNpcs as Array<any>) {
+    if (!canAnswer(n.id ?? n.name, n.name)) continue;
     const entries: any[] = Array.isArray(n?.knowledge) ? n.knowledge : [];
     const available = entries.filter((k) => {
       const topic = typeof k?.topic === "string" ? k.topic.trim() : "";
@@ -1450,7 +1466,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     npcKnowledgeLines.push(`- ${n.name}：\n${lines}`);
   }
   const npcKnowledgeDirective = npcKnowledgeLines.length
-    ? `NPC KNOWLEDGE (authoritative — the ONLY information each NPC may give, and ONLY when a player actually talks to THAT NPC and asks/brings up the matching topic in some form; match the player's meaning, not exact words). Asking is enough: a plain question needs no dice check, and this list applies on turns without one. Reveal it naturally in the NPC's own voice when the topic genuinely comes up. Do NOT volunteer it unprompted, do NOT reveal an entry whose topic the player did not raise, and do NOT invent NPC knowledge beyond this list — anything not listed is either unknown to the NPC or not yet unlocked:\n${npcKnowledgeLines.join("\n")}`
+    ? `NPC KNOWLEDGE (authoritative — the ONLY information each NPC may give, and ONLY when a player actually talks to THAT NPC and asks/brings up the matching topic in some form; match the player's meaning, not exact words). Asking is enough: a plain question needs no dice check, and this list applies on turns without one. Reveal it naturally in the NPC's own voice when the topic genuinely comes up. Answer ONLY the topic asked about and stop there, even when another entry would be helpful or belongs to the same business: the rest waits until somebody asks. Do NOT volunteer it unprompted, do NOT reveal an entry whose topic the player did not raise, and do NOT invent NPC knowledge beyond this list — anything not listed is either unknown to the NPC or not yet unlocked:\n${npcKnowledgeLines.join("\n")}`
     : null;
 
   // === SCENE REACTION (violence has witnesses) — lib/ai/scene-reaction.ts ===
@@ -1521,6 +1537,25 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     ? `\nSTARTING BEAT (GM-internal): the opening scene should already have shown this. If RECENT TURNS does not show it, make it happen now; if it does, do not repeat it: ${startPlace.on_enter}`
     : "";
 
+  // === NPC EXITS === decided before the narration: who may leave, and where to.
+  const exitInput: NpcExitInput | null = locationGraph && locState ? {
+    graph: locationGraph, state: locState, round: room.current_round, progress: objProgress,
+    roster: npcRoster, npcStates: npcStateNow, actorNode, players: party, label,
+    busy: new Set<string>([
+      ...Array.from(combatSettled).filter((k) => k.startsWith("NPC:")).map((k) => k.slice(4)),
+      ...Array.from(npcStruckThisTurn),
+      ...(authorizedCalm ? [authorizedCalm.slice(4)] : []),
+      ...locationFiredEncounters.map((e) => npcStateKey(e.npc, npcRoster)),
+      ...(locState.pending_beats ?? []).filter((p) => p.node === actorNode && typeof p.beat === "number")
+        .map((p) => npcStateKey(locationGraph.npc_encounters[p.beat as number].npc, npcRoster)),
+    ]),
+    isHostile: (key) => isNpcHostile(npcStateEntry(key, npcRoster, npcStateNow),
+      coerceDisposition((resolveNpc(key, scenarioNpcs) as any)?.disposition)),
+  } : null;
+  const exitPermit: NpcExitPermit | null = exitInput && npcExitPermit(exitInput);
+  // The last narration heard at `origin` says nothing about a place just entered.
+  const peopleNote = exitInput ? npcComingsAndGoings(exitInput, actorNode === origin ? sceneContext : "") : null;
+
   const input: GMAIInput = {
     scenarioTitle: scenario?.title ?? "Unknown Scenario",
     scenarioBackground: scenario?.background ?? null,
@@ -1534,7 +1569,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     storyLogSoFar,
     npcStates: npcStatesForPrompt,
     objectiveDirective,
-    locationDirective: locationDirective ? locationDirective + startBeatNote + gatherNote : locationDirective,
+    locationDirective: locationDirective ? locationDirective + (peopleNote ? `\n${peopleNote}` : "") + startBeatNote + gatherNote : locationDirective,
+    npcExitDirective: exitPermit && npcExitDirective(exitPermit),
     inventoryDirective: buildInventoryBlock(inventory),
     pursuitDirective: chaseLines.length
       ? `PURSUIT (authoritative — narrate it):\n${chaseLines.map((l) => `- ${l}`).join("\n")}`
@@ -1756,6 +1792,27 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       }
     }
 
+    // === NPC EXITS === The story showed them go, so they are gone before the
+    // next player acts: not on the buttons, not to be spoken to, not to be hit.
+    const leftNow = new Set<string>();
+    const exitLedger: LedgerEntry[] = [];
+    if (exitInput && exitPermit && !gmResponse.isFallback) {
+      const { left, refused } = settleNpcExits(gmResponse.npc_exits ?? [], exitPermit, exitInput);
+      for (const l of left) {
+        leftNow.add(l.key);
+        mapEvent(`🚶 ${l.name} 離開了。`);
+        exitLedger.push({ turn: turnLabel, type: "event", character: l.name, fact: "離開了這裡。", node: actorNode ?? undefined });
+      }
+      if (left.length) {
+        const names = left.flatMap((l) => l.name.length >= 3 ? [l.name, l.name.slice(1)] : [l.name]);
+        if (!nextIsElsewhere) gmResponse.choices = gmResponse.choices.filter((c) => !names.some((n) => c.includes(n)));
+        console.info(`[npc:exit] room=${roomId} round=${room.current_round} node=${actorNode} left=${JSON.stringify(left.map((l) => `${l.name}→${l.at ?? "away"}`))}`);
+      }
+      const unreported = suspectedExits(gmResponse.narration, exitPermit, left);
+      if (refused.length || unreported.length)
+        console.warn(`[npc:exit] room=${roomId} round=${room.current_round} refused=${JSON.stringify(refused)} unreported=${JSON.stringify(unreported)}`);
+    }
+
     // Enforce the suggested-action rules in CODE (strip character names, clamp
     // length, drop choices naming locked/hidden/unreachable places, backfill
     // zh-TW defaults). Validate against the next actor's own node.
@@ -1884,7 +1941,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const finalKnown = sceneIdentities(true);
     if (gmResponse.npc_calmed && !corroboratesCalm(gmResponse.npc_calmed, authorizedCalm, finalKnown))
       console.info("[npc:calm] ignored unconfirmed proposal");
-    const injuryLedgerEntries: LedgerEntry[] = [];
+    const injuryLedgerEntries: LedgerEntry[] = [...exitLedger];
     const permitted = validateInjuryProposal(gmResponse.injury, injuryPermit, actorNode, finalKnown, combatSettled);
     if (permitted && gmResponse.injury) {
       injuryPermit = permitted.permit;
@@ -2057,7 +2114,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const cast = npcRoster.map((n) => {
         const ref = n.id || n.name;
         const at = resolveNpcPresence(graph, state, room.current_round, objProgress, ref, npcRoster, npcStateNow);
-        return { name: n.name, dead: isNpcDead(ref, npcRoster, npcStateNow), here: at.kind === "at" && at.node === actorNode, loose: at.kind === "unanchored" };
+        return { name: n.name, dead: isNpcDead(ref, npcRoster, npcStateNow), here: (at.kind === "at" && at.node === actorNode) || leftNow.has(npcStateKey(ref, npcRoster)), loose: at.kind === "unanchored" };
       });
       return buildJudgeFacts({
         actor: actorName,
@@ -2362,7 +2419,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // creator defines no victory ending, we synthesise a default one from the
     // required objectives ("all key objectives done → victory") so the story can
     // still reach a satisfying close. Creator endings always win over it.
-    refreshMap(room.current_round, sharedProgress, "late");
+    const movedLate = refreshMap(room.current_round, sharedProgress, "late");
     finalLedger.push(...locationLedgerEntries.slice(recordedLocationCount));
 
     if (!ending.triggered && !allDead) {
@@ -2473,6 +2530,8 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       story_ledger: ledgerToStore,
       ...(finalSummary !== storySummary ? { story_summary: finalSummary } : {}),
       ...(locState ? { location_state: locState } : {}),
+      // An event after the narration can move an NPC that has no placement.
+      ...(movedLate ? { npc_states: npcStateNow } : {}),
     };
 
     if (ending.triggered) {

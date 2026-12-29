@@ -25,6 +25,8 @@ import {
   applyDiscovers,
   evaluateUnlocks,
   locationShortName,
+  prepareLocationTurn,
+  resolveNpcPresence,
 } from "@/lib/game/locations";
 
 export interface OpeningScene {
@@ -120,7 +122,7 @@ async function generateOpening(
   language?: string | null,
   /** The place the party starts in. Nobody ever "arrives" there, so its
    *  first-visit beat has to be played here or it never happens. */
-  start?: { name: string; desc: string; onEnter: string } | null,
+  start?: { name: string; desc: string; onEnter: string; people: string | null } | null,
 ): Promise<OpeningScene> {
   const ai = await resolveAI("gm");
   const { provider, model, apiKey, baseUrl } = ai;
@@ -141,7 +143,7 @@ async function generateOpening(
         start.onEnter
           ? `\nFIRST-VISIT BEAT — REQUIRED: this happens in THIS opening scene, on screen, before the scene ends. If it contains words somebody says, broadcasts or has written down, the players must hear or read those words exactly: ${start.onEnter}`
           : ""
-      }\n`
+      }${start.people ? `\n${start.people}` : ""}\n`
     : "";
 
   const systemPrompt = `You are an AI Game Master starting a multiplayer TRPG adventure called "${scenarioTitle}".
@@ -375,6 +377,20 @@ export async function POST(request: Request) {
     ? locationGraph.nodes.find((n) => n.id === initLocationState(locationGraph).current)
     : undefined;
 
+  // The same answer to "who is here" that the first turn will work with.
+  let people: string | null = null;
+  if (locationGraph && openingNode && locationGraph.npc_placements.length) {
+    const roster = structuredNpcs.map((n) => ({ id: n.id, name: n.name }));
+    const at = prepareLocationTurn(locationGraph, (room as any).location_state, sortedChars, 1, {}).state;
+    const places = roster.map((n) => ({ name: n.name, p: resolveNpcPresence(locationGraph, at, 1, {}, n.id ?? n.name, roster) }));
+    const here = places.filter(({ p }) => p.kind === "at" && p.node === openingNode.id).map((n) => n.name);
+    const away = places.filter(({ p }) => p.kind === "offstage" || (p.kind === "at" && p.node !== openingNode.id)).map((n) => n.name);
+    people = [
+      `PEOPLE HERE (system-decided): ${here.length ? here.join("、") : "none of the NPCs"}. If one of them leaves in the text above, end the scene before that happens.`,
+      away.length ? `NOT HERE — they may be mentioned, but never appear, speak or act in this scene: ${away.join("、")}.` : "",
+    ].filter(Boolean).join("\n");
+  }
+
   const opening = await generateOpening(
     scenario?.title ?? "Unknown Scenario",
     scenario?.objective ?? null,
@@ -383,7 +399,7 @@ export async function POST(request: Request) {
     party,
     scenario?.language ?? null,
     openingNode
-      ? { name: locationShortName(openingNode.name), desc: openingNode.desc, onEnter: openingNode.on_enter }
+      ? { name: locationShortName(openingNode.name), desc: openingNode.desc, onEnter: openingNode.on_enter, people }
       : null,
   );
 

@@ -168,6 +168,7 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     opening_scene: normalized.opening_scene,
     source_document: fullStory,
     location_graph: normalized.location_graph,
+    npcs: normalized.npcs,
     endings: normalized.endings,
     objectives: normalized.objectives,
     winning_targets: normalized.winning_targets,

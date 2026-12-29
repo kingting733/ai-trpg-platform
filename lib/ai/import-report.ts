@@ -17,6 +17,7 @@ import {
   validateLocationGraph,
   type LocationGraph,
 } from "@/lib/game/locations";
+import { placementConflicts, unplacedNpcs } from "@/lib/game/npc-places";
 import type { ImportedScenario } from "@/lib/ai/import-scenario";
 
 /** Top-level keys the importer actually consumes. Anything else the LLM
@@ -144,7 +145,9 @@ export function buildImportReport(raw: any, normalized: ImportedScenario): Impor
     }
     const objectiveIds = new Set(normalized.objectives.map((o) => o.id));
     warnings.push(
-      ...validateLocationGraph(graph, npcRefs.size ? npcRefs : undefined, objectiveIds.size ? objectiveIds : undefined)
+      ...validateLocationGraph(graph, npcRefs.size ? npcRefs : undefined, objectiveIds.size ? objectiveIds : undefined),
+      ...placementConflicts(graph, normalized.npcs),
+      ...unplacedNpcs(graph, normalized.npcs)
     );
   } else if (rawGraph) {
     warnings.push("location_graph 無法解析，地點系統未匯入 —— 請檢查它是否為合法的物件且含有 nodes 陣列。");

@@ -14,6 +14,8 @@
 // the floor.
 
 import { coerceLocationGraph } from "@/lib/game/locations";
+import { placementConflicts } from "@/lib/game/npc-places";
+import type { NpcRef } from "@/lib/game/npc";
 import { coerceEndings } from "@/lib/game/endings";
 import { coerceScenarioObjectives } from "@/lib/game/objectives-def";
 
@@ -33,6 +35,7 @@ export interface QualityFailure {
     | "title"
     | "description"
     | "locations"
+    | "npc_places"
     | "evidence"
     | "endings"
     | "ending_conditions"
@@ -51,6 +54,7 @@ export interface ScenarioQualityInput {
   opening_scene?: string | null;
   source_document?: string | null;
   location_graph?: unknown;
+  npcs?: unknown;
   endings?: unknown;
   objectives?: unknown;
   winning_targets?: string | null;
@@ -91,6 +95,9 @@ export function checkScenarioQuality(s: ScenarioQualityInput): {
       message: `至少需要 ${QUALITY_BAR.minLocations} 個地點（目前 ${nodes.length} 個）。只有一兩個地點的話，玩家沒有地方可以探索。`,
     });
   }
+
+  const roster = (Array.isArray(s.npcs) ? s.npcs : []).filter((n): n is NpcRef => !!n && typeof n.name === "string");
+  for (const message of graph ? placementConflicts(graph, roster) : []) failures.push({ key: "npc_places", message });
 
   const evidenceCount = nodes.reduce((n, node) => n + (node.evidence?.length ?? 0), 0);
   if (evidenceCount < QUALITY_BAR.minEvidence) {

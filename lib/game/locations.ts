@@ -182,8 +182,10 @@ export interface LocationState {
    *  last satisfied one) — see npcNodeFromRows. Without this the encounter
    *  only narrated the NPC into the scene while the placement kept them at
    *  their old node: gone again next turn, unattackable, and in split-party
-   *  shown in two scenes at once. */
-  npc_moves: Record<string, { at: string; row: number }>;
+   *  shown in two scenes at once.
+   *  Also where the STORY sent an NPC (lib/game/npc-places.ts): then `back` is
+   *  the round the schedule takes over again, and `at` null = off the map. */
+  npc_moves: Record<string, { at: string | null; row: number; back?: number }>;
   /** Scene-bound references to authored beats that became due after narration. */
   pending_beats?: { node: string; beat: "entry" | number }[];
   /** Pursuits, keyed by npcStateKey. `to`/`due` = where a chasing NPC is
@@ -611,8 +613,9 @@ export function coerceLocationState(raw: any, graph: LocationGraph): LocationSta
       raw.npc_moves && typeof raw.npc_moves === "object"
         ? Object.fromEntries(
             Object.entries(raw.npc_moves as Record<string, any>)
-              .filter(([, v]) => v && typeof v.at === "string" && status[v.at] !== undefined && Number.isInteger(v.row))
-              .map(([k, v]) => [k, { at: v.at as string, row: v.row as number }])
+              .filter(([, v]) => v && Number.isInteger(v.row) &&
+                (v.at === null ? Number.isInteger(v.back) : typeof v.at === "string" && status[v.at] !== undefined))
+              .map(([k, v]) => [k, { at: v.at as string | null, row: v.row as number, ...(Number.isInteger(v.back) ? { back: v.back as number } : {}) }])
           )
         : {},
     clues_shown: Array.isArray(raw.clues_shown) ? raw.clues_shown.filter((x: unknown): x is string => typeof x === "string") : [],
@@ -820,6 +823,19 @@ function lastSatisfiedRow(
   return last;
 }
 
+/** The recorded move of an NPC while it still counts: made under the row now in
+ *  force, and not past the round they were due back. */
+function moveInForce(state: LocationState, key: string, row: number, currentRound: number) {
+  const move = state.npc_moves?.[key];
+  return move && move.row === row && (move.back === undefined || currentRound < move.back) ? move : null;
+}
+
+/** Index of the placement row an NPC is under now; -1 = none. */
+export function placementRowInForce(graph: LocationGraph, state: LocationState, currentRound: number,
+  objectiveProgress: ObjectiveProgressLike, npcRef: string, roster: NpcRef[]): number {
+  return lastSatisfiedRow(placementRowsByNpc(graph, roster).get(npcStateKey(npcRef, roster)) ?? [], graph, state, currentRound, objectiveProgress);
+}
+
 /** Where one placed NPC stands now. A fired encounter's move wins while the
  *  row it was made under is still the one in force; once the creator's
  *  schedule moves on (「第 5 回合後在碼頭」), the schedule wins again. */
@@ -832,8 +848,8 @@ function npcNodeFromRows(
   objectiveProgress: ObjectiveProgressLike
 ): string | null {
   const last = lastSatisfiedRow(rows, graph, state, currentRound, objectiveProgress);
-  const move = state.npc_moves?.[key];
-  if (move && move.row === last) return move.at;
+  const move = moveInForce(state, key, last, currentRound);
+  if (move) return move.at;
   return last >= 0 ? graph.npc_placements[last].at : null;
 }
 
@@ -883,7 +899,8 @@ export type NpcPresence =
 
 /** Single shared NPC presence rule on a LocationGraph.
  *  1) Placed NPCs: npc_placements (+ state.npc_moves) always win over any at_node.
- *  2) Unplaced NPCs: a valid unlocked at_node pins them to that room; otherwise
+ *  2) Unplaced NPCs the story sent somewhere: there, until they are due back.
+ *  3) Other unplaced NPCs: a valid unlocked at_node pins them to that room; otherwise
  *     they are "unanchored". */
 export function resolveNpcPresence(
   graph: LocationGraph,
@@ -900,6 +917,8 @@ export function resolveNpcPresence(
     const node = npcNodeFromRows(rows, key, graph, state, currentRound, objectiveProgress);
     return node ? { kind: "at", node } : { kind: "offstage" };
   }
+  const move = moveInForce(state, key, -1, currentRound);
+  if (move) return move.at ? { kind: "at", node: move.at } : { kind: "offstage" };
   const anchored = npcStateEntry(key, roster, npcStates)?.at_node;
   if (anchored && state.status[anchored] === "unlocked" && graph.nodes.some((n) => n.id === anchored)) {
     return { kind: "at", node: anchored };
@@ -980,6 +999,7 @@ export function evaluateEncounters(
 
     const npcKey = npcStateKey(enc.npc, roster);
     const rows = rowsByNpc.get(npcKey);
+    if (!rows) delete state.npc_moves?.[npcKey]; // the event brings them back from wherever they went
     if (rows && here && npcNodeFromRows(rows, npcKey, graph, state, currentRound, objectiveProgress) !== here) {
       if (!state.npc_moves) state.npc_moves = {};
       state.npc_moves[npcKey] = { at: here, row: lastSatisfiedRow(rows, graph, state, currentRound, objectiveProgress) };
@@ -1637,7 +1657,7 @@ export function clueAvailable(e: EvidenceDef, graph: LocationGraph, state: Locat
   const holder = roster.filter((n) => n.name && how.includes(n.name)).sort((a, b) => b.name.length - a.name.length)[0];
   if (!holder) return true;
   const key = npcStateKey(holder.name, roster);
-  const placed = graph.npc_placements.some((p) => npcStateKey(p.npc, roster) === key);
+  const placed = graph.npc_placements.some((p) => npcStateKey(p.npc, roster) === key) || !!moveInForce(state, key, -1, ctx.round);
   return !placed || ctx.npcsHere.some((ref) => npcStateKey(ref, roster) === key);
 }
 
@@ -1701,7 +1721,9 @@ function clueSight(e: EvidenceDef): ClueSight | null {
 }
 
 /** Clue objects standing in plain sight at a node that its story has not shown
- *  yet. Skips something carried by a roster NPC who is not here. */
+ *  yet. Skips something carried by a roster NPC who is not here, and a clue
+ *  whose "object" is an NPC (「接待前來敲門的郭一諾」): where people are is decided
+ *  by their placement, never by the scenery. */
 export function undescribedSights(
   graph: LocationGraph,
   state: LocationState,
@@ -1717,7 +1739,7 @@ export function undescribedSights(
   return node.evidence
     .filter((e) => !e.when?.length && !state.evidence_found.includes(e.id) && !state.clues_shown.includes(e.id))
     .map(clueSight)
-    .filter((s): s is ClueSight => !!s && !npcRoster.some((n) => n.name && s.phrase.includes(n.name) && !here.has(n.name)));
+    .filter((s): s is ClueSight => !!s && !npcRoster.some((n) => n.name && s.phrase.includes(n.name) && (!here.has(n.name) || s.phrase.endsWith(n.name))));
 }
 
 /** Record which clue objects at this node the text has now shown. */
@@ -1825,13 +1847,14 @@ export function arriveChasers(
   currentRound: number,
   objectiveProgress: ObjectiveProgressLike,
   roster: NpcRef[],
+  isDead: (key: string) => boolean = () => false,
 ): { npc: string; at: string }[] {
   const arrived: { npc: string; at: string }[] = [];
   const rowsByNpc = placementRowsByNpc(graph, roster);
   for (const [key, chase] of Object.entries(state.npc_chases)) {
     if (chase.to === null || chase.due === null || chase.due > currentRound) continue;
     const rows = rowsByNpc.get(key);
-    if (rows) {
+    if (rows && !isDead(key)) {
       state.npc_moves[key] = { at: chase.to, row: lastSatisfiedRow(rows, graph, state, currentRound, objectiveProgress) };
       arrived.push({ npc: graph.npc_placements[rows[0]].npc, at: chase.to });
     }
@@ -1927,7 +1950,13 @@ export function composeSceneChoices(
 
   // 1. Investigate — the creator's own 取得方式 for EVERY clue still hidden
   //    here, not just the first: two unsearched clues means two real options.
-  //    Only once the story has shown its object (see clues_shown).
+  //    Only once the story has shown its object (see clues_shown), and never one
+  //    whose wording needs somebody who is somewhere else right now, or is
+  //    itself about meeting somebody.
+  const notHere = npcRoster.filter((n) => {
+    const p = resolveNpcPresence(graph, state, currentRound, objectiveProgress, n.id ?? n.name, npcRoster, npcStates);
+    return p.kind === "offstage" || (p.kind === "at" && p.node !== nodeId);
+  });
   for (const how of (node?.evidence ?? [])
     .filter((e) => !state.evidence_found.includes(e.id) && state.clues_shown.includes(e.id))
     .filter((e) => clueAvailable(e, graph, state, {
@@ -1935,7 +1964,7 @@ export function composeSceneChoices(
       npcsHere: evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, nodeId, npcRoster),
     }))
     .map((e) => e.how.trim())
-    .filter(Boolean)) {
+    .filter((how) => how && !notHere.some((n) => n.name && how.includes(n.name)) && !npcRoster.some((n) => n.name && how.endsWith(n.name)))) {
     out.push(`[偵查] ${clip(how)}`);
   }
 
