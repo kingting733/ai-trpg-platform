@@ -706,13 +706,15 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
       .map((c) => ({ name: c.name, node: positionOf(travel.ls, c.id, locGraph) }))
       .filter((tm) => tm.node && tm.node !== travel.myNode && label(tm.node))
     : [];
-  const canAct = isMyTurn && !submitting;
   const narrating = gmThinking || !!pendingTurn;
   // Not started, or the opening scene still has to be written: the host gets a button.
   const canStart = (needsInit || needsOpeningRetry) && room.host_id === currentUserId;
+  // Acting before the opening exists would lock it out for good, so the host retries first.
+  const canAct = isMyTurn && !submitting && !canStart;
   const activeChar = hasStarted ? currentTurnChar : undefined;
   const turnText = !hasStarted ? "還沒開始"
     : narrating ? "主持人說故事中"
+    : canStart ? "開場還沒寫好"
     : isMyTurn ? "輪到你了"
     : iAmDead ? "你在旁觀"
     : currentTurnChar ? `等${currentTurnChar.name}行動` : "等待中";
@@ -821,6 +823,10 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
                 onVerdict={(s) => { if (s.mood === "fumble") setShock(s.look === "nerve" ? "is-reeling" : "is-shaken"); }} onZoom={setLightboxSrc} />
             </div>
           ))}
+
+          {storyLog.length > 0 && needsOpeningRetry && canStart && !initializing && (
+            <p className="text-center text-zinc-400 mt-10">主持人暫時沒有回應，開場故事還沒寫出來。<br />請按下面的按鈕再試一次。</p>
+          )}
 
           {gmThinking && !rollingId && (streamingText
             ? <div className="rm-beat"><Prose content={streamingText} typing /></div>

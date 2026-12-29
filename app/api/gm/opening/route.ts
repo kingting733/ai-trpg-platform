@@ -45,6 +45,12 @@ type PartyMember = {
 // choices, JSON syntax — and, on a reasoning model, the hidden thinking too.
 const OPENING_MAX_TOKENS = 2400;
 
+// A normal opening takes 5-15 seconds. Without a limit, an AI that never answers
+// held the request until Vercel killed it at 60 seconds; the request was then
+// sent again, so the host stared at "主持人說故事中" for two minutes. Stop well
+// before the 60, so this route can still answer.
+const OPENING_TIMEOUT_MS = 40_000;
+
 /** Tolerant parse: models wrap JSON in fences or prose often enough that a bare
  *  JSON.parse of the whole string is the single biggest source of "unusable
  *  response". Finds the outermost object and validates the shape. */
@@ -123,7 +129,7 @@ async function generateOpening(
   /** The place the party starts in. Nobody ever "arrives" there, so its
    *  first-visit beat has to be played here or it never happens. */
   start?: { name: string; desc: string; onEnter: string; people: string | null } | null,
-): Promise<OpeningScene> {
+): Promise<OpeningScene | null> {
   const ai = await resolveAI("gm");
   const { provider, model, apiKey, baseUrl } = ai;
 
@@ -199,6 +205,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
           messages: [{ role: "user", content: userMessage }],
           max_tokens: OPENING_MAX_TOKENS,
         }),
+        signal: AbortSignal.timeout(OPENING_TIMEOUT_MS),
       });
       const data = await res.json();
       raw = data.content?.[0]?.text?.trim() ?? "";
@@ -210,6 +217,7 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
           messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userMessage }],
           ...params,
         }),
+        signal: AbortSignal.timeout(OPENING_TIMEOUT_MS),
       });
       const data = await res.json();
       raw = data.choices?.[0]?.message?.content?.trim() ?? "";
@@ -229,6 +237,12 @@ Respond ONLY with valid JSON in this exact format (no markdown, no extra text):
     if (parsed) return parsed;
     throw new Error(`unusable response (${raw.length} chars): ${JSON.stringify(raw.slice(0, 300))}`);
   } catch (err) {
+    // No answer in time: write nothing, so the host can simply try again. A
+    // placeholder here would become the permanent first scene of the game.
+    if (err instanceof Error && err.name === "TimeoutError") {
+      console.error(`[opening] AI did not answer within ${OPENING_TIMEOUT_MS}ms for "${scenarioTitle}" (model=${model}, provider=${provider}) — nothing saved, the host can retry.`);
+      return null;
+    }
     // NEVER silent: this fallback is the English placeholder players were
     // seeing on round 1 of every game, and the old bare `catch {}` gave no
     // way to tell an API failure from a parse failure.
@@ -402,6 +416,9 @@ export async function POST(request: Request) {
       ? { name: locationShortName(openingNode.name), desc: openingNode.desc, onEnter: openingNode.on_enter, people }
       : null,
   );
+  if (!opening) {
+    return NextResponse.json({ error: "主持人暫時沒有回應，請再試一次。" }, { status: 503 });
+  }
 
   // Location state is now seeded deterministically by /init-turns. Never
   // overwrite an existing non-null location_state; only build a fallback in
