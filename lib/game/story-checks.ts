@@ -2,15 +2,17 @@ import type { Entity, StoryIndex, Term } from "./story-relations";
 import { goalJudge } from "./objective-rules";
 import { act, DEFAULT_VICTORY, startRun } from "./story-run";
 
-export type StoryCheck = { level: "problem" | "hint"; text: string; target: Entity };
+/** `broken`: no player can ever get there, so the scenario may not be submitted. */
+export type StoryCheck = { level: "problem" | "hint"; text: string; target: Entity; broken?: true };
 
 export function checkStory(index: StoryIndex): StoryCheck[] {
   const { graph, draft, start, playable, adj, events, actors, goals, evidence, finales } = index;
   const limit = draft.roundLimit && draft.roundLimit > 0 ? draft.roundLimit : Infinity;
   const checks: StoryCheck[] = [];
-  function report(target: Entity, text: string, level: StoryCheck["level"] = "problem") {
-    checks.push({ target, level, text: "「" + target.name + "」" + text });
+  function report(target: Entity, text: string, level: StoryCheck["level"] = "problem", broken = false) {
+    checks.push({ target, level, text: "「" + target.name + "」" + text, ...(broken ? { broken } : {}) });
   }
+  const dead = (target: Entity, text: string) => report(target, text, "problem", true);
   for (const item of index.items) {
     const lost = item.rules.some(r => r.groups.some(g => g.some(t =>
       ["objective", "npc_alive", "npc_dead"].includes(t.kind) && !t.targets.length)));
@@ -119,7 +121,7 @@ export function checkStory(index: StoryIndex): StoryCheck[] {
     if (visits.has(n.id)) return;
     const why = !possible(approach(n.id)) ? "從起點沒有走得到這裡的路徑" :
       !n.unlock.length ? "沒有解鎖條件，發現地點也無法進入" : reason(playable[i]);
-    report(playable[i], "無法進入，因為" + why + "。");
+    dead(playable[i], "無法進入，因為" + why + "。");
   });
   for (const e of evidence) {
     const r = e.inside[0].target;
@@ -157,13 +159,13 @@ export function checkStory(index: StoryIndex): StoryCheck[] {
       return;
     }
     if (goal.judge === "keep") {
-      if (!wins.has(goal.id)) report(goal, "永遠不會成立，因為" + reason(goal) + "。");
+      if (!wins.has(goal.id)) dead(goal, "永遠不會成立，因為" + reason(goal) + "。");
       else if (!goal.outgoing.length && (index.victory || index.winnable || row.required === false)) report(goal, "沒有任何結局用到，所以做不到也不會有影響。", "hint");
       else if (!index.victory && !leads && limit === Infinity) report(goal, "一旦失敗，故事就沒有辦法結束。請加一個失敗結局或回合上限。", "hint");
       return;
     }
-    if (row.at && !goal.rules[0].place) report(goal, "永遠不會完成，因為找不到指定的地點或區域。");
-    else if (!wins.has(goal.id)) report(goal, "永遠不會完成，因為" +
+    if (row.at && !goal.rules[0].place) dead(goal, "永遠不會完成，因為找不到指定的地點或區域。");
+    else if (!wins.has(goal.id)) dead(goal, "永遠不會完成，因為" +
       (goal.rules[0].place && !possible(within(goal.rules[0].place.id)) ? "無法先到達「" + goal.rules[0].place.name + "」" : reason(goal)) + "。");
     else if (goal.judge === "auto" && idle?.progress[goal.id]?.done) {
       const won = idle.ended?.id === DEFAULT_VICTORY;
@@ -175,7 +177,7 @@ export function checkStory(index: StoryIndex): StoryCheck[] {
   if (kept && !index.victory && !index.winnable) report(kept, "必須維持到最後，但沒有其他必要目標或勝利結局，所以玩家永遠贏不了。");
   for (const end of finales) {
     if (!end.rules[0].groups.length) report(end, "沒有達成條件，因此不會出現。");
-    else if (!possible(ready(end))) report(end, "無法達成，因為" + reason(end) + "。");
+    else if (!possible(ready(end))) dead(end, "無法達成，因為" + reason(end) + "。");
   }
   if (index.victory) goals.forEach((goal, i) => {
     if (goal.judge !== "keep" && draft.objectives![i].required !== false && !goal.outgoing.length)

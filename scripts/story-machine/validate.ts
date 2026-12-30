@@ -173,8 +173,11 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     objectives: normalized.objectives,
     winning_targets: normalized.winning_targets,
     each_player_targets: normalized.each_player_targets,
+    failure_turn_limit: normalized.failure_turn_limit,
   });
-  for (const f of quality.failures) blocking.push(`發佈門檻：${f.message}`);
+  // Dead ends are added after the walk-through, which explains them better.
+  const deadEnds = quality.failures.filter((f) => f.key === "unreachable");
+  for (const f of quality.failures) if (f.key !== "unreachable") blocking.push(`發佈門檻：${f.message}`);
 
   // 3. Cross-references the platform does not check at import time.
   const graph = normalized.location_graph;
@@ -321,8 +324,10 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     const nodeNames = nodesArr.map((n: any) => String(n.name ?? "")).filter(Boolean);
     objs.forEach((o: any, i: number) => {
       const t = String(o.text ?? ""), where = `目標 ${i + 1}「${t}」`;
-      if (!refs.has(o.id) && !o.required) {
-        warnings.push(`${where} 沒有被任何結局、解鎖、NPC 位置、觸發事件或情報引用——裁判每回合都會判它，但完成與否不影響任何事。讓某個結局或門檻引用它，或刪掉。`);
+      // With no victory of the creator's own, every required objective counts.
+      const ownVictory = ((normalized as any).endings ?? []).some((e: any) => e.type === "victory" && e.condition?.length);
+      if (!refs.has(o.id) && (!o.required || ownVictory)) {
+        warnings.push(`${where} ${o.required ? "標成必要，卻" : ""}沒有被任何結局、解鎖、NPC 位置、觸發事件或情報引用——裁判每回合都會判它，但完成與否不影響任何事。讓某個結局或門檻引用它，或刪掉。`);
       }
       // "auto" already means the server decides, not the judge.
       const judged = o.judge !== "auto";
@@ -368,6 +373,7 @@ export function validateScenarioJson(raw: unknown): MachineReport {
     warnings.push(...walk.warnings);
     info.push(...walk.info);
   }
+  for (const f of deadEnds) blocking.push(`發佈門檻：${f.message}`);
 
   info.push(`地點 ${c.nodes}、證物 ${c.evidence}、NPC ${c.npcs}、目標 ${c.objectives}、結局 ${c.endings}、路徑 ${c.edges}、區域 ${c.containers}`);
   info.push(`full_story ${fullStory.trim().length} 字；language ${normalized.language}；travel_mode ${graph?.travel_mode ?? "（無地點圖）"}`);

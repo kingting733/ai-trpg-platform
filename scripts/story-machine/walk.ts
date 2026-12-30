@@ -7,6 +7,10 @@
 // computeExits, evaluateEndings …), one investigator, every dice roll passed and
 // every objective judged kindly. So whatever fails here fails for everybody.
 //
+// An objective the AI judges is only text, so what it needs is read from the
+// official names in it: places, evidence and NPCs (goalNeeds). One that names
+// nothing is reported as 無法確認 — never silently taken as doable.
+//
 // Two passes per ending:
 //   1. earliest()  — an optimistic lower bound on when each fact can become
 //      true. Infinite = impossible, and explain() can say why.
@@ -40,6 +44,13 @@ const PLAYER = "walker";
 const OPEN_ENDED_ROUNDS = 60;
 /** Orders to try before calling an ending unplayable. */
 const ATTEMPTS = 150;
+
+/** An official name found in an objective's text; any one of `ids` will do. */
+interface Mention { kind: "place" | "item" | "npc"; label: string; key: string; ids: string[] }
+interface GoalNeeds { places: Mention[]; items: Mention[]; npcs: Mention[] }
+const NOTHING: GoalNeeds = { places: [], items: [], npcs: [] };
+/** Creators drop 的, spaces and brackets when they write a name in a sentence. */
+const plain = (s: string) => s.replace(/[\s的・·•「」『』《》〈〉“”"']/g, "");
 
 type Need =
   | { kind: "visit"; id: string }
@@ -76,20 +87,57 @@ export function walkScenario(input: WalkInput): WalkReport {
   if (!start) return { blocking, warnings, info };
 
   const goal = new Map(objectives.map((o) => [o.id, o]));
-  // An objective happens where its `at` says; without one, at the only place
-  // its text names.
-  const objectivePlace = new Map<string, string>();
-  for (const o of objectives) {
-    if (goalJudge(o) === "keep") continue; // never "done" anywhere, only still true at the end
-    if (o.at && goalJudge(o) !== "ai") {
-      const spot = node.has(o.at) ? o.at : (entryNodeOf(graph, o.at) ?? graph.nodes.find((n) => n.container === o.at))?.id;
-      if (spot) { objectivePlace.set(o.id, spot); continue; }
+  // What each objective needs. Its own rules (`at`, `when`) win; what they leave
+  // open is read from its text, longest name first, so 「北極館」 inside
+  // 「北極館下層隧道」 and 「朋友」 inside 「假朋友」 are not second mentions.
+  // Two things sharing a name: either will do.
+  const names = new Map<string, Mention>();
+  const addName = (kind: Mention["kind"], label: string, id: string) => {
+    const key = plain(label);
+    if (key.length < 2) return; // 「米」 is also in 「玉米」
+    const known = names.get(kind + key);
+    if (known) { if (!known.ids.includes(id)) known.ids.push(id); }
+    else names.set(kind + key, { kind, label: label.trim(), key, ids: [id] });
+  };
+  for (const n of graph.nodes) {
+    addName("place", locationShortName(n.name), n.id);
+    for (const e of n.evidence) addName("item", e.name, e.id);
+  }
+  for (const n of npcs) for (const alias of n.name.split(/[，,、/／]/)) {
+    for (const part of [alias, ...alias.split(/[・·•]/)]) addName("npc", part, n.name);
+  }
+  const byLength = Array.from(names.values()).sort((a, b) => b.key.length - a.key.length);
+  const mentions = (text: string): Mention[] => {
+    let left = plain(text.replace(/[（(][^（）()]*[）)]/g, ""));
+    const found: Mention[] = [];
+    for (let i = 0; i < byLength.length;) {
+      // Same words, different kinds (a room named after its owner): both count.
+      const same = byLength.slice(i).filter((m) => m.key === byLength[i].key);
+      if (left.includes(same[0].key)) { found.push(...same); left = left.split(same[0].key).join("\n"); }
+      const key = byLength[i].key;
+      while (i < byLength.length && (byLength[i].key === key)) i++;
     }
-    const text = o.text.replace(/[（(][^（）()]*[）)]/g, "");
-    const named = graph.nodes.filter((n) => text.includes(locationShortName(n.name)));
-    // 「北極館」 inside 「北極館下層隧道」 is one place, not two.
-    const distinct = named.filter((n) => !named.some((m) => m !== n && locationShortName(m.name).includes(locationShortName(n.name))));
-    if (distinct.length === 1) objectivePlace.set(o.id, distinct[0].id);
+    return found;
+  };
+  const goalNeeds = new Map<string, GoalNeeds>();
+  const unsure = new Set<string>();
+  for (const o of objectives) {
+    const judge = goalJudge(o);
+    if (judge === "keep") continue; // never "done" anywhere, only still true at the end
+    const named = mentions(o.text);
+    const need: GoalNeeds = { places: [], items: [], npcs: [] };
+    const spot = o.at && judge !== "ai"
+      ? (node.has(o.at) ? o.at : (entryNodeOf(graph, o.at) ?? graph.nodes.find((n) => n.container === o.at))?.id)
+      : undefined;
+    const places = named.filter((m) => m.kind === "place");
+    if (spot) need.places = [{ kind: "place", label: placeName(spot), key: "", ids: [spot] }];
+    else if (!o.when?.length || judge === "ai" || places.length === 1) need.places = places;
+    if (judge === "ai" || !o.when?.length) {
+      need.items = named.filter((m) => m.kind === "item");
+      need.npcs = named.filter((m) => m.kind === "npc");
+    }
+    goalNeeds.set(o.id, need);
+    if (judge === "ai" && !need.places.length && !need.items.length && !need.npcs.length) unsure.add(o.id);
   }
 
   // ── 1. earliest round for every fact ──────────────────────────────────────
@@ -145,6 +193,28 @@ export function walkScenario(input: WalkInput): WalkReport {
       default: return Infinity;
     }
   };
+  /** Every way to meet an NPC, soonest first: on a post of theirs, or when an
+   *  event brings them (`at` null: wherever the player is). */
+  const meetings = (name: string): { at: string | null; when: UnlockTerm[][]; round: number }[] => {
+    const key = npcStateKey(name, roster);
+    const nearest = (at: string) => graph.nodes.filter((n) => n.id === at || n.container === at)
+      .sort((a, b) => reach.get(a.id)! - reach.get(b.id)!)[0]?.id ?? at;
+    const all = [
+      ...placed(name).map((p) => ({ at: p.at as string | null, when: p.when, delay: 0 })),
+      ...graph.npc_encounters.filter((e) => e.when.length && npcStateKey(e.npc, roster) === key)
+        .map((e) => ({ at: e.at ? nearest(e.at) : null, when: e.when, delay: e.delay ?? 0 })),
+    ];
+    return all.map(({ at, when, delay }) => ({ at, when, round: Math.max(at ? reach.get(at) ?? Infinity : 1, whenAt(when) + delay) }))
+      .sort((a, b) => a.round - b.round);
+  };
+  // Unplaced NPCs are wherever the player is.
+  const meetAt = (name: string): number => (placed(name).length ? meetings(name)[0].round : 1);
+  const mentionAt = (m: Mention) => Math.min(...m.ids.map((id) =>
+    m.kind === "place" ? reach.get(id) ?? Infinity : m.kind === "item" ? got.get(id) ?? Infinity : meetAt(id)));
+  const needsAt = (id: string) => {
+    const n = goalNeeds.get(id) ?? NOTHING;
+    return Math.max(1, ...[...n.places, ...n.items, ...n.npcs].map(mentionAt));
+  };
   const groupAt = (g: UnlockTerm[]) => Math.max(1, ...g.map(termAt));
   const whenAt = (w: UnlockTerm[][]) => (w.length ? Math.min(...w.map(groupAt)) : 1);
   const holderAt = (how: string): number => {
@@ -165,9 +235,7 @@ export function walkScenario(input: WalkInput): WalkReport {
       for (const e of n.evidence) lower(got, e.id, Math.max(here, whenAt(e.when ?? [])));
     }
     for (const o of objectives) {
-      const at = objectivePlace.get(o.id);
-      const rule = goalJudge(o) === "ai" ? 1 : whenAt(o.when ?? []);
-      lower(done, o.id, Math.max(at ? reach.get(at)! : 1, rule));
+      lower(done, o.id, Math.max(needsAt(o.id), goalJudge(o) === "ai" ? 1 : whenAt(o.when ?? [])));
     }
   }
 
@@ -200,10 +268,15 @@ export function walkScenario(input: WalkInput): WalkReport {
         return `需要 ${b} 件帶「${a}」標籤的證物，但全劇本只有 ${all} 件${all >= Number(b) ? "，其中有些拿不到" : ""}`;
       }
       case "objective": {
-        const at = objectivePlace.get(a);
         const o = goal.get(a);
         if (o && goalJudge(o) !== "ai" && whenAt(o.when ?? []) === Infinity) return `目標「${o.text.slice(0, 24)}」的判定條件不會成立${blame(o.when ?? [])}`;
-        return at ? `這個目標要在「${placeName(at)}」做，${explain(`visit:${at}`, next)}` : "目標不存在";
+        const need = goalNeeds.get(a) ?? NOTHING;
+        const stuck = [...need.places, ...need.items, ...need.npcs].find((m) => mentionAt(m) === Infinity);
+        if (!stuck) return "目標不存在";
+        if (stuck.kind === "place") return `這個目標要在「${stuck.label}」做，${explain(`visit:${stuck.ids[0]}`, next)}`;
+        if (stuck.kind === "item") return `這個目標要用到「${stuck.label}」，${explain(`item:${stuck.ids[0]}`, next)}`;
+        const row = placed(stuck.ids[0])[0];
+        return `這個目標要找「${stuck.label}」，但玩家遇不到他${reach.get(row.at) === Infinity ? `：${explain(`visit:${row.at}`, next)}` : `（出現的條件不會成立${blame(row.when)}）`}`;
       }
       case "npc_dead": return "玩家碰不到這個 NPC";
       default: return "條件寫法不正確";
@@ -263,8 +336,15 @@ export function walkScenario(input: WalkInput): WalkReport {
         if (goalJudge(o) !== "ai" && o.when?.length) pick(o.when).forEach(term);
         if (goalJudge(o) === "keep") return;
         add({ kind: "objective", id: a });
-        const at = objectivePlace.get(a);
-        if (at) openPlace(at);
+        const need = goalNeeds.get(a) ?? NOTHING;
+        const soonest = (m: Mention) => [...m.ids].sort((x, y) => mentionAt({ ...m, ids: [x] }) - mentionAt({ ...m, ids: [y] }))[0];
+        for (const m of need.places) { if (need.places.length > 1) term(`visit:${soonest(m)}`); else openPlace(soonest(m)); }
+        for (const m of need.items) term(`item:${soonest(m)}`);
+        for (const m of need.npcs) {
+          const way = placed(soonest(m)).length ? meetings(soonest(m))[0] : null;
+          if (way?.at) openPlace(way.at);
+          if (way?.when.length) pick(way.when).forEach(term);
+        }
       } else if (kind === "npc_dead") {
         const who = t.slice(9);
         if (!add({ kind: "kill", id: who })) return;
@@ -291,12 +371,14 @@ export function walkScenario(input: WalkInput): WalkReport {
     };
     let left: string[] = [];
     const needs = group ? needsOf(group, best, rnd) : [];
+    const met = new Set<string>();
     const last = new Set((group ?? []).filter((t) => t.startsWith("visit:")).map((t) => t.slice(6)));
 
     for (let round = 1; round <= lastRound; round++) {
       evaluateUnlocks(graph, state, round, progress);
       const here = () => evaluateNpcPlacements(graph, state, round, progress, pos, roster)
         .filter((ref) => npcStates[npcStateKey(ref, roster)]?.alive !== false);
+      here().forEach((ref) => met.add(npcStateKey(ref, roster)));
       const open = computeExits(graph, state, pos).open.map((n) => n.id);
       const rules = (at: string): GoalContext => ({ state, graph, npcStates, round, roster, node: at });
       /** First step of the way to a place through open doors; null = no way yet.
@@ -335,7 +417,20 @@ export function walkScenario(input: WalkInput): WalkReport {
           return clueAvailable(e, graph, state, { round, progress, roster, npcsHere }) ? home.id : null;
         }
         if (n.kind === "objective") {
-          const at = objectivePlace.get(n.id) ?? pos;
+          const need = goalNeeds.get(n.id) ?? NOTHING;
+          if (!need.items.every((m) => m.ids.some((id) => state.evidence_found.includes(id)))) return null;
+          const nowAt = (m: Mention) => graph.nodes.find((x) => evaluateNpcPlacements(graph, state, round, progress, x.id, roster)
+            .some((ref) => m.ids.some((id) => npcStateKey(ref, roster) === npcStateKey(id, roster))))?.id ?? null;
+          const stranger = need.npcs.find((m) => !m.ids.some((id) => !placed(id).length || met.has(npcStateKey(id, roster))));
+          if (stranger) {
+            // Not on any post: stand where the event will bring them, and wait.
+            const wait = nowAt(stranger) ?? stranger.ids.flatMap(meetings).find((w) => w.round < Infinity && w.at)?.at ?? null;
+            return wait === pos ? null : wait;
+          }
+          const spots = need.places.flatMap((m) => m.ids);
+          if (need.places.length > 1 && !need.places.every((m) => m.ids.some((id) => state.visited.includes(id)))) return null;
+          const at = spots.includes(pos) ? pos : spots.length ? spots[spots.length - 1]
+            : (need.npcs.length ? nowAt(need.npcs[0]) : null) ?? pos;
           return goalJudge(goal.get(n.id)!) === "ai" || goalReady(goal.get(n.id)!, progress, rules(at)) ? at : null;
         }
         if (!placed(n.id).length) return pos;
@@ -348,7 +443,7 @@ export function walkScenario(input: WalkInput): WalkReport {
       // Hold back what would end the story: the ending's own destination, then
       // objectives with no place of their own.
       const rank = (x: { n: Need; at: string }) =>
-        (last.has(x.at) && x.at !== pos ? 4 : 0) + (x.n.kind === "objective" && !objectivePlace.has(x.n.id) ? 2 : 0) + (x.at === pos ? 0 : 1);
+        (last.has(x.at) && x.at !== pos ? 4 : 0) + (x.n.kind === "objective" && !goalNeeds.get(x.n.id)?.places.length ? 2 : 0) + (x.at === pos ? 0 : 1);
       if (rnd) for (let i = can.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [can[i], can[j]] = [can[j], can[i]]; }
       can.sort((x, y) => rank(x) - rank(y));
       let act = can[0];
@@ -363,7 +458,7 @@ export function walkScenario(input: WalkInput): WalkReport {
         else if (act.n.kind === "kill") npcStates[npcStateKey(act.n.id, roster)] = { alive: false };
       }
       evaluateUnlocks(graph, state, round, progress);
-      evaluateEncounters(graph, state, round, progress, pos, roster);
+      evaluateEncounters(graph, state, round, progress, pos, roster).forEach((e) => met.add(npcStateKey(e.npc, roster)));
       for (const id of settleGoals(objectives, progress, rules(pos))) progress[id] = { done: true };
       evaluateUnlocks(graph, state, round, progress);
       const fired = evaluateEndings(endings, state, graph, npcStates, endingProgress(objectives, progress, rules(pos)), round, roster, [PLAYER]);
@@ -398,9 +493,14 @@ export function walkScenario(input: WalkInput): WalkReport {
     blocking.push(`玩家什麼都不做，第 ${idle.round} 回合也會觸發勝利結局「${idle.fired.name}」。`);
   }
 
+  if (!idle.fired && turnLimit === null && endings.length) {
+    warnings.push("故事可能永遠不會結束：沒有回合期限，玩家什麼都不做也不會觸發任何結局。加一個 round: 失敗結局或回合上限；真的想讓玩家無限期探索才留著。");
+  }
+
   const isClock = (e: ScenarioEnding) => e.condition.some((g) => g.length > 0 && g.every((t) => t.startsWith("round:")));
   const deadline = idle.fired && idle.fired.type !== "victory" ? idle.round : turnLimit;
   let quickest: number | null = null;
+  const reported = new Set<string>();
 
   for (const ending of endings) {
     if (!ending.condition.length) {
@@ -410,6 +510,7 @@ export function walkScenario(input: WalkInput): WalkReport {
     const possible = ending.condition.filter((g) => groupAt(g) < Infinity);
     if (!possible.length) {
       const stuck = ending.condition[0].find((t) => termAt(t) === Infinity)!;
+      if (stuck.startsWith("objective:")) reported.add(stuck.slice(10));
       blocking.push(`試走：結局「${ending.name}」走不到。條件 ${stuck}：${explain(stuck)}。`);
       continue;
     }
@@ -447,12 +548,28 @@ export function walkScenario(input: WalkInput): WalkReport {
       (ending.type === "victory" ? blocking : warnings).push(line);
       continue;
     }
-    info.push(`試走：結局「${ending.name}」走得到，最快第 ${win} 回合。`);
+    // Only blame a goal no route can do without.
+    const vague = Array.from(unsure).filter((id) => possible.every((g) => g.includes(`objective:${id}`)));
+    const judged = possible.every((g) => g.some((t) => t.startsWith("objective:") && goalJudge(goal.get(t.slice(10)) ?? {}) === "ai"));
+    info.push(vague.length
+      ? `試走：結局「${ending.name}」無法確認——路線走得通，但看不出${vague.map((id) => `「${goal.get(id)!.text.slice(0, 24)}」`).join("、")}要怎麼完成。`
+      : `試走：結局「${ending.name}」走得到，最快${judged ? "不早於" : ""}第 ${win} 回合。`);
     if (ending.type === "victory") quickest = quickest === null ? win : Math.min(quickest, win);
   }
 
   if (quickest !== null && deadline !== null && quickest > deadline * 0.75) {
     warnings.push(`試走：每次擲骰都成功、一步不浪費，最快也要第 ${quickest} 回合才能贏，而期限是第 ${deadline} 回合——實際玩幾乎來不及。放寬期限，或縮短必經的步驟。`);
+  }
+  if (unsure.size) {
+    warnings.push(`無法確認 ${unsure.size} 個目標：${Array.from(unsure).map((id) => `「${goal.get(id)!.text.slice(0, 24)}」`).join("、")}。文字裡沒有任何地點、證物或角色的正式名字，機器看不出要在哪裡、靠什麼完成，只能當作隨時做得到。寫上正式名字，或用 judge: "gate" 加 at／when 寫明條件。`);
+  }
+  // Endings only walk the objectives they ask for. The rest can be broken too.
+  for (const o of objectives) {
+    const label = `目標「${o.text.slice(0, 24)}」`;
+    if (goalJudge(o) === "keep" || reported.has(o.id)) continue;
+    const at = done.get(o.id)!;
+    if (at === Infinity) (o.required ? blocking : warnings).push(`試走：${label}做不到。${explain(`objective:${o.id}`)}。`);
+    else if (deadline !== null && at > deadline) (o.required ? blocking : warnings).push(`試走：${label}最早要到第 ${at} 回合才做得到，但故事在第 ${deadline} 回合就結束了。`);
   }
   const clock = endings.find((e) => e.type === "failure" && isClock(e));
   const late = clock && endings.find((e) => e.type === "victory" && e.priority < clock.priority);

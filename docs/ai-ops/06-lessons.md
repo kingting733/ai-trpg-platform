@@ -216,3 +216,11 @@
 - Fix: `walk.ts` plays every ending with the engine's own functions; `critic.ts` is the only reader of a verdict and no verdict = no pass (exit 3, one retry); unlocks are evaluated before travel and again at the handoff for the new round (the next version already did both; only the next player's buttons had to look one round ahead); the opening prompt gets the start node, with a round-1 backup line; `partyGathered` + `visited_by` for `visit:` in endings (⏳ line while waiting); `EvidenceDef.when` + `clueAvailable`; `opensFire` + `holdsFirearm` refuse a shot with a 400 before the turn is spent.
 - Rules: (a) a validator must exercise the engine, not re-describe it; (b) in a gate, "no answer" is a failure, never a pass — and only one function may decide; (c) judge a player's move against the world as it is NOW: re-evaluate time-based state before the action, not after; (d) anything that fires "on arrival" needs a separate path for the place you start in; (e) `discovers` shows a place, it never opens it; (f) fetch before committing — the live version changed under this work the same afternoon, and the fixes had to be ported onto a rewritten turn engine, not text-merged.
 - Files updated: lessons, `CLAUDE.md` map, `lib/ai/scenario-json-prompt.ts` (v1.1), `rubric.md`, story machine README, `.claude/skills/coc-story/references/engine-constraints.md`.
+
+### 2026-12-30 — A checker that cannot tell said "fine"
+- Context: the story machine's walk-through was asked whether every mission target can be done.
+- Symptom: 6 of 8 deliberately broken scenarios passed; 回頭是岸 was "winnable in round 5" although its hearing opens in round 35.
+- Root cause: an objective judged by the AI is only text. When no single place name was found in it, the walk-through took it as doable anywhere, at once.
+- Fix: `walk.ts` reads official names (places, evidence, NPCs) from the text and checks each can be reached, taken or met in time; an objective naming none is reported as 無法確認. `checkScenarioQuality` now also refuses unreachable places, goals and endings.
+- Rule: a checker needs three answers — yes, no, and cannot tell. Test it with scenarios broken on purpose AND good ones with awkward wording.
+- File updated: lessons, story-machine README/rubric.

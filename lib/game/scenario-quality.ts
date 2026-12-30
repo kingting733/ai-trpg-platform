@@ -18,6 +18,8 @@ import { placementConflicts } from "@/lib/game/npc-places";
 import type { NpcRef } from "@/lib/game/npc";
 import { coerceEndings } from "@/lib/game/endings";
 import { coerceScenarioObjectives } from "@/lib/game/objectives-def";
+import { buildStoryRelations } from "@/lib/game/story-relations";
+import { checkStory } from "@/lib/game/story-checks";
 
 /** Minimums. Deliberately low — this is a floor, not a standard. */
 export const QUALITY_BAR = {
@@ -36,6 +38,7 @@ export interface QualityFailure {
     | "description"
     | "locations"
     | "npc_places"
+    | "unreachable"
     | "evidence"
     | "endings"
     | "ending_conditions"
@@ -59,6 +62,7 @@ export interface ScenarioQualityInput {
   objectives?: unknown;
   winning_targets?: string | null;
   each_player_targets?: string | null;
+  failure_turn_limit?: number | null;
 }
 
 function len(v: unknown): number {
@@ -128,6 +132,13 @@ export function checkScenarioQuality(s: ScenarioQualityInput): {
   }
 
   const objectives = coerceScenarioObjectives(s.objectives);
+  // Same check the story overview shows, only the parts nobody can ever reach.
+  if (graph) {
+    const dead = checkStory(buildStoryRelations({
+      ...graph, npcs: roster, objectives, endings, roundLimit: s.failure_turn_limit ?? undefined,
+    })).filter((c) => c.broken);
+    for (const c of dead) failures.push({ key: "unreachable", message: `${c.text}玩家永遠碰不到，請修好或刪掉。` });
+  }
   const hasLegacyTargets = len(s.winning_targets) > 0 || len(s.each_player_targets) > 0;
   if (objectives.length < QUALITY_BAR.minObjectives && !hasLegacyTargets) {
     failures.push({

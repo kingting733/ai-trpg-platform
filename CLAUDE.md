@@ -13,7 +13,7 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 ## Non-negotiables (every change)
 - `npx tsc --noEmit` clean before every commit.
 - Commit style: `fix:`/`feat:`/`tweak:`/`ui:`/`style:`/`observability:`/`docs:` prefix (this list is authoritative) + body explaining the root cause. Push with `git push -u origin <branch>` where branch = the one the session started on (`git branch --show-current`). Never push to `main` or switch branches without explicit user instruction.
-- Scenarios can no longer be self-published: 送出審核 → `pending` → admin approves. The bar is `checkScenarioQuality`; a DB trigger (`add_scenario_review.sql`) refuses any non-admin publish, so never "fix" a publish failure by writing status directly.
+- Scenarios can no longer be self-published: 送出審核 → `pending` → admin approves. The bar is `checkScenarioQuality` (it also refuses places, goals and endings nobody can reach, via `checkStory`); a DB trigger (`add_scenario_review.sql`) refuses any non-admin publish, so never "fix" a publish failure by writing status directly.
 - Player-facing text is zh-TW. Never leak GM-internal info to players: 證物 render as neutral `📦 物品`, no clue counts, no objective checklists in player UI.
 - Fuzzy matching must be conservative: prefer declining over guessing; use ambiguity guards (see `resolveFuzzyNpcTarget`, `resolveTravelIntent`).
 - Any `catch {}` / empty-string fallback in an AI call path must log its cause (copy `callAI` in `lib/ai/objectives.ts`).
