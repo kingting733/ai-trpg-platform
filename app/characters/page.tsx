@@ -4,6 +4,8 @@ import { useRouter } from "next/navigation";
 import { createClient, currentUser } from "@/lib/supabase/client";
 import { CardRollReveal, RevealCard } from "@/components/CardRollReveal";
 import { CardDetail, CardFace, RARITY, type CharacterCard as BaseCard } from "@/components/InvestigatorCard";
+import { Wardrobe } from "@/components/Wardrobe";
+import { cleanLook, type Look } from "@/lib/game/look";
 import { Dices } from "lucide-react";
 
 type CharacterCard = BaseCard & { roll_details: RevealCard["roll_details"] };
@@ -34,6 +36,8 @@ export default function CharactersPage() {
   /** Cards drawn during this visit, tagged 「新」 on the grid. */
   const [freshIds, setFreshIds] = useState<string[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  /** The card whose 造型 is being changed. */
+  const [dressId, setDressId] = useState<string | null>(null);
   const [sort, setSort] = useState<"new" | "rare">("new");
   const [rolling, setRolling] = useState<CharacterCard | null>(null);
   const [scenarioTitles, setScenarioTitles] = useState<Record<string, string>>({});
@@ -106,7 +110,8 @@ export default function CharactersPage() {
   async function finishReveal() {
     const card = rolling;
     setRolling(null);
-    if (card) { setFreshIds((ids) => [...ids, card.id]); setSort("new"); }
+    // A new investigator gets dressed right away; closing the 換裝間 skips it.
+    if (card) { setFreshIds((ids) => [...ids, card.id]); setSort("new"); setDressId(card.id); }
     await loadCards();
     // The drawn card is already persisted (the open API returned it). Make sure
     // it is in the list even if the reload above came back without it —
@@ -123,6 +128,7 @@ export default function CharactersPage() {
       : [...cards].sort((a, b) => (RARITY[b.rarity]?.stars ?? 0) - (RARITY[a.rarity]?.stars ?? 0) || b.total_stats - a.total_stats),
     [cards, sort],
   );
+  const dressing = cards.find((c) => c.id === dressId);
   const openAt = shown.findIndex((c) => c.id === openId);
 
   async function renameCard(id: string, name: string): Promise<string | null> {
@@ -136,6 +142,22 @@ export default function CharactersPage() {
       if (!res.ok) return "改名失敗，請再試一次。";
       const saved = data?.card?.name ?? name;
       setCards((prev) => prev.map((c) => c.id === id ? { ...c, name: saved } : c));
+      return null;
+    } catch {
+      return "網路錯誤，請再試一次。";
+    }
+  }
+
+  async function saveLook(id: string, look: Look): Promise<string | null> {
+    try {
+      const res = await fetch(`/api/characters/${id}/look`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ look }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) return data?.error ?? "造型存不起來，請再試一次。";
+      setCards((prev) => prev.map((c) => c.id === id ? { ...c, look: data?.look ?? look } : c));
       return null;
     } catch {
       return "網路錯誤，請再試一次。";
@@ -221,7 +243,21 @@ export default function CharactersPage() {
           onClose={() => setOpenId(null)}
           onStep={shown.length > 1 ? (d) => setOpenId(shown[(openAt + d + shown.length) % shown.length].id) : undefined}
           onRename={(name) => renameCard(shown[openAt].id, name)}
+          onDress={() => setDressId(shown[openAt].id)}
           onDelete={() => deleteCard(shown[openAt].id)}
+        />
+      )}
+
+      {/* Beside the detail, not inside it: a closing dialog also fires onClose
+          on the React parents around it. */}
+      {dressing && (
+        <Wardrobe
+          key={dressing.id}
+          name={dressing.name}
+          occupation={dressing.occupation}
+          look={cleanLook(dressing.look)}
+          onSave={(look) => saveLook(dressing.id, look)}
+          onClose={() => setDressId(null)}
         />
       )}
     </div>

@@ -31,6 +31,7 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 | Objectives (defs + AI judge) | `lib/game/objectives-def.ts`, `lib/ai/objectives.ts` |
 | Endings (sole game-ending authority) | `lib/game/endings.ts` |
 | Story machine: gate, critic reading, automatic walk-through | `scripts/story-machine/` (`validate.ts`, `critic.ts`, `walk.ts`) |
+| 角色造型 look (cosmetic only, layered pictures in `public/look`) | `lib/game/look.ts`, `components/LookArt.tsx`, `components/Wardrobe.tsx`, `app/api/characters/[id]/look` |
 | 劇本審核（發佈門檻 + 待審佇列） | `lib/game/scenario-quality.ts`, `app/api/scenarios/[id]/submit`, `app/api/admin/scenarios/[id]/review` |
 | NPC identity / combat stance | `lib/game/npc.ts`, `lib/game/npc-combat.ts` |
 | Inventory (soft, party-wide) | `lib/game/inventory.ts` |

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { cleanLook } from "@/lib/game/look";
 
 /**
  * SECURITY PHASE 2 (docs/design/security-hardening-pass.md): character
@@ -94,6 +95,8 @@ export async function POST(req: Request, { params }: { params: { id: string } })
     );
   }
 
+  // Left out when unset, so a room still opens on a database without the column.
+  const look = cleanLook(card.look);
   const { data: newChar, error: insertErr } = await admin
     .from("characters")
     .insert({
@@ -103,6 +106,7 @@ export async function POST(req: Request, { params }: { params: { id: string } })
       app: card.app, int: card.int, pow: card.pow, edu: card.edu,
       luck: card.luck, skills: card.skills ?? {}, occupation: card.occupation ?? null,
       cthulhu_knowledge: card.cthulhu_knowledge ?? 0, mythos_skills: card.mythos_skills ?? [],
+      ...(look ? { look } : {}),
     })
     .select("id")
     .single();

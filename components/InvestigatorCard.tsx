@@ -3,10 +3,12 @@
 // the two pages can't drift apart (they used to carry a copy each).
 // The face shows only WHO it is and how rare; every number lives in the detail.
 import { useEffect, useRef, useState } from "react";
-import { BookOpen, Check, ChevronLeft, ChevronRight, Drama, Hourglass, Pencil, Star, Trash2, Trophy, WandSparkles, X } from "lucide-react";
+import { BookOpen, Check, ChevronLeft, ChevronRight, Drama, Hourglass, Pencil, Shirt, Star, Trash2, Trophy, WandSparkles, X } from "lucide-react";
 import { MYTHOS_SPELLS, mythosSuccessRate } from "@/lib/game/mythos";
 import { itemById, effectText } from "@/lib/game/items";
 import { SKILL_ZH_BY_KEY } from "@/lib/game/skills";
+import { cleanLook } from "@/lib/game/look";
+import { LookArt } from "@/components/LookArt";
 
 export type CardRarity = "Common" | "Rare" | "Epic" | "Legendary";
 
@@ -27,6 +29,8 @@ export interface CharacterCard {
   mythos_skills?: string[] | null;
   /** 克蘇魯知識 — raises every 禁咒's success rate. Never allocatable. */
   cthulhu_knowledge?: number | null;
+  /** 造型 (look.ts). Unset = the occupation picture. Read it with cleanLook. */
+  look?: unknown;
   created_at: string;
 }
 
@@ -72,12 +76,13 @@ export function CardFace({ card, big = false, fresh = false, busy = false, selec
   card: CharacterCard; big?: boolean; fresh?: boolean; busy?: boolean; selected?: boolean;
 }) {
   const art = card.occupation ? OCCUPATION_ICON[card.occupation] : undefined;
+  const look = cleanLook(card.look);
   const hasSpell = (card.mythos_skills?.length ?? 0) > 0;
   const hasItem = !!itemById(card.equipped_item);
   return (
     <span className={`gcard t-${card.rarity}${big ? " gcard-big" : ""}${selected ? " is-selected" : ""}`}>
       <span className="gcard-in">
-        {art
+        {look ? <span className="gcard-look"><LookArt look={look} small={!big} /></span> : art
           // eslint-disable-next-line @next/next/no-img-element
           ? <img src={art} alt="" className="gcard-art" />
           : <span className="absolute inset-x-0 top-[26%] grid place-items-center text-gold/40"><Drama size={56} strokeWidth={1.2} /></span>}
@@ -114,13 +119,15 @@ const TABS = ["屬性", "技能", "裝備", "紀錄"] as const;
 
 /** Everything the face leaves out. `onRename`/`onDelete` return an error message
  *  to show, or null when it worked; leave them out for a read-only view. */
-export function CardDetail({ card, scenarioTitles, onClose, onStep, onRename, onDelete, onPick, pickDisabled }: {
+export function CardDetail({ card, scenarioTitles, onClose, onStep, onRename, onDress, onDelete, onPick, pickDisabled }: {
   card: CharacterCard;
   scenarioTitles?: Record<string, string>;
   onClose: () => void;
   /** Move to the previous (-1) or next (1) card. Omit when there is only one. */
   onStep?: (d: number) => void;
   onRename?: (name: string) => Promise<string | null>;
+  /** Opens the 換裝間. */
+  onDress?: () => void;
   onDelete?: () => Promise<string | null>;
   onPick?: () => void;
   pickDisabled?: boolean;
@@ -177,7 +184,13 @@ export function CardDetail({ card, scenarioTitles, onClose, onStep, onRename, on
 
         <div className="flex items-center justify-center gap-3">
           {onStep && <button type="button" disabled={saving} onClick={() => onStep(-1)} aria-label="上一位" className="icon-btn"><ChevronLeft size={22} /></button>}
-          <div key={card.id} className="card-detail-face"><CardFace card={card} big /></div>
+          <div key={card.id} className="card-detail-face">
+            <CardFace card={card} big />
+            {onDress && (
+              <button type="button" disabled={saving} onClick={onDress}
+                className="mt-3 w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg border border-gold/50 text-gold text-[15px] hover:bg-gold/10"><Shirt size={17} />換造型</button>
+            )}
+          </div>
           {onStep && <button type="button" disabled={saving} onClick={() => onStep(1)} aria-label="下一位" className="icon-btn"><ChevronRight size={22} /></button>}
         </div>
 

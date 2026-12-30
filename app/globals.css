@@ -878,3 +878,39 @@ body:has(.rm){overflow:hidden}body:has(.rm)>nav{display:none}
 .rm-sheet-side .rm-sheet-in{display:flex;flex-direction:column;height:80dvh}.rm-chat-list{flex:1;min-height:0;overflow-y:auto;display:grid;align-content:start;gap:12px;padding-bottom:16px}
 @media(min-width:640px){.rm-sheet-side .rm-sheet-in{height:100%}}
 .rm-lightbox{margin:auto;padding:0;max-width:96vw;max-height:94dvh;background:none;border:0}.rm-lightbox::backdrop{background:rgba(0,0,0,.88)}.rm-lightbox img{display:block;max-width:96vw;max-height:94dvh;border-radius:8px}.rm-lightbox button{position:fixed;top:14px;right:14px}
+
+/* 造型: an investigator drawn as stacked pictures (components/LookArt.tsx). */
+.look{position:relative;display:block;width:100%;aspect-ratio:1;overflow:hidden;background:#14100b;isolation:isolate}
+.look-sand{background:#cfc3b2}.look-wine{background:#6b1f1c}.look-moss{background:#3d4a40}.look-gold{background:#b8924e}
+.look-bg,.look-body,.look-body img{position:absolute;inset:0;width:100%;height:100%;max-width:none}.look-bg{object-fit:cover}
+.look-body{display:block;transform-origin:0 0}
+.gcard-look{position:absolute;inset:0 0 auto}
+.rm-face-look .look{position:absolute;inset:0;height:100%}.rm-face-look::after{content:none}
+.rm-face-look .look img{left:0;top:0;width:100%;height:100%;transform:none}
+
+/* 換裝間 (components/Wardrobe.tsx): the person stays in view, the parts scroll. */
+.wardrobe{overflow:hidden}
+.wd-in{height:100%;display:grid;grid-template:auto auto minmax(0,1fr) auto/minmax(0,1fr);gap:10px;padding:10px 14px 14px}
+.wd-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.wd-left{display:grid;gap:10px;justify-items:center}
+.wd-stage{width:min(100%,38vh);border:1px solid #c9a96e;padding:5px;background:#1a1612}
+.wd-tools{width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px}
+.wd-tools .rm-seg button{height:44px;padding:0 17px}
+.wd-tool{height:44px;padding:0 12px;display:inline-flex;align-items:center;gap:6px;border:1px solid #2e2416;border-radius:9px;font-size:14px;color:#e4e4e7;white-space:nowrap}.wd-tool:hover{border-color:#c9a96e}.wd-tool:disabled{opacity:.4;border-color:#2e2416}
+.wd-mini{width:44px;height:44px;border-radius:50%;overflow:hidden;border:1px solid #c9a96e}
+.wd-right{min-height:0;display:flex;flex-direction:column}
+.wd-tabs{display:flex;border-bottom:1px solid #2e2416;flex-shrink:0}
+.wd-tabs button{flex:1;height:44px;font-family:'Noto Serif TC',serif;font-weight:700;font-size:16px;color:#a1a1aa;border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap}.wd-tabs button[aria-pressed=true]{color:#d4b87a;border-color:#c9a96e}
+.wd-opts{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px 2px;display:grid;grid-template-columns:repeat(auto-fill,minmax(78px,1fr));gap:8px;align-content:start}
+.wd-opts button{padding:4px 4px 6px;border:1px solid #2e2416;border-radius:8px;background:#15110b;font-size:13px;line-height:1.35;color:#d4d4d8;text-align:center}.wd-opts button:hover{border-color:#7a6030}
+.wd-opts button[aria-pressed=true]{border-color:#c9a96e;box-shadow:inset 0 0 0 1px #c9a96e;color:#d4b87a}
+.wd-opts .look{border-radius:5px;margin-bottom:5px}
+.wd-none::before{content:"";position:absolute;left:33%;top:50%;width:34%;height:1px;background:#a1a1aa;rotate:-45deg}
+@media(min-width:768px){
+ .wardrobe{width:min(980px,calc(100vw - 48px));height:min(700px,calc(100vh - 32px))}
+ .wd-in{grid-template:"head head" auto "left right" minmax(0,1fr) "left foot" auto/400px minmax(0,1fr);gap:14px 26px;padding:18px 24px 22px}
+ .wd-head{grid-area:head}.wd-left{grid-area:left;align-content:start}.wd-right{grid-area:right}.wd-foot{grid-area:foot}
+ .wd-stage{width:min(100%,calc(100vh - 230px))}
+ .wd-opts{grid-template-columns:repeat(auto-fill,minmax(92px,1fr))}
+}
+@media(min-width:768px) and (max-width:900px){.wd-in{grid-template-columns:320px minmax(0,1fr)}}

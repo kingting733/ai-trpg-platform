@@ -7,6 +7,8 @@ import { Brain, Heart, Map as MapIcon, MapPin, Package, Search, Skull, Sparkles,
 import { DiceStage, type DiceStep } from "@/components/DiceStage";
 import { OCCUPATION_ICON } from "@/components/InvestigatorCard";
 import { SKILL_ZH_BY_KEY } from "@/lib/game/skills";
+import { cleanLook } from "@/lib/game/look";
+import { LookArt, CROP_HEAD } from "@/components/LookArt";
 import { MYTHOS_SPELLS, mythosSuccessRate } from "@/lib/game/mythos";
 
 export interface Character {
@@ -20,6 +22,8 @@ export interface Character {
   occupation: string | null;
   cthulhu_knowledge?: number | null;
   mythos_skills?: string[] | null;
+  /** 造型 (look.ts). Read it with cleanLook. */
+  look?: unknown;
 }
 
 export interface RollResult {
@@ -244,7 +248,7 @@ export function StoryBeat({ entry, who, isMe, rolling, onRolled, onVerdict, onZo
   const name = who?.name ?? entry.characters?.name ?? "調查員";
   return (
     <div className="rm-deed">
-      <span className="rm-medal rm-medal-plain" style={{ width: 38, height: 38 }}><Face name={name} occupation={who?.occupation} size={38} /></span>
+      <span className="rm-medal rm-medal-plain" style={{ width: 38, height: 38 }}><Face name={name} occupation={who?.occupation} look={who?.look} size={38} /></span>
       <div className="min-w-0">
         <p className="text-sm text-gold font-bold">{isMe ? "你" : name}</p>
         <p className="text-[15px] sm:text-base text-zinc-100 leading-relaxed break-words">{entry.content}</p>
@@ -263,7 +267,9 @@ export const maxOf = (c: Character) => ({
 export const conditionOf = (c: Character) =>
   c.hp <= 0 ? "倒下" : c.san <= 0 ? "發瘋" : c.hp <= LOW_HP ? "重傷" : c.san <= LOW_SAN ? "快崩潰" : "";
 
-function Face({ name, occupation, size }: { name: string; occupation?: string | null; size: number }) {
+function Face({ name, occupation, look, size }: { name: string; occupation?: string | null; look?: unknown; size: number }) {
+  const own = cleanLook(look);
+  if (own) return <span className="rm-face rm-face-look"><LookArt look={own} crop={CROP_HEAD} /></span>;
   const src = OCCUPATION_ICON[occupation ?? ""];
   return src
     ? <span className="rm-face"><Image src={src} alt="" width={size * 2} height={size * 2} /></span>
@@ -277,7 +283,7 @@ export function Medallion({ c, size, active }: { c: Character; size: number; act
   const L = "M46 97 A47 47 0 0 1 46 3", R = "M54 97 A47 47 0 0 0 54 3";
   return (
     <span className={`rm-medal ${active ? "is-active" : ""} ${dead ? "is-dead" : ""}`} style={{ width: size, height: size }}>
-      <Face name={c.name} occupation={c.occupation} size={size} />
+      <Face name={c.name} occupation={c.occupation} look={c.look} size={size} />
       <svg viewBox="0 0 100 100" aria-hidden>
         <g fill="none" strokeWidth="5" strokeLinecap="round">
           <path d={L} stroke="#2a2010" /><path d={R} stroke="#2a2010" />
