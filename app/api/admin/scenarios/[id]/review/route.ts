@@ -65,7 +65,7 @@ export async function POST(req: Request, { params }: { params: { id: string } })
   const { ok, failures } = checkScenarioQuality(scenario);
   if (!ok) {
     return NextResponse.json(
-      { error: "這個劇本目前不符合最低標準（送審後又被改動過）。", failures },
+      { error: "這個劇本目前不符合發佈標準。", failures },
       { status: 422 }
     );
   }
