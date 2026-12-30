@@ -38,6 +38,7 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 | 幕間任務 interlude missions (24h idle, points, capped growth) | `lib/game/interlude.ts`, `app/api/interlude/*`, `components/InterludePanel.tsx` |
 | Player room UI: logic / look (story, dice, party, pop-ups) | `app/rooms/[id]/page.tsx` / `components/RoomUI.tsx`, dice animation `components/DiceStage.tsx` (+ `dice3d.ts`), `.rm-*`/`.dc-*` in `app/globals.css` |
 | Scenario editors | `app/scenarios/new/page.tsx`, `app/scenarios/[id]/edit/page.tsx`, `components/*Editor*.tsx` |
+| 自動試玩檢查: two browser players play a whole game on a local copy, fake DB + fake AI. Run before every release: `node scripts/playtest/run.mjs` | `scripts/playtest/` (`README.md`) |
 | DB migrations (run manually!) | `supabase/migrations/` |
 
 ## AI-ops docs (read when relevant, not all upfront)

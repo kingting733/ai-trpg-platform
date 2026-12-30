@@ -1,0 +1,2543 @@
+{
+ "taken": "2026-12-30",
+ "migrations": [
+  "add_admin.sql",
+  "add_ai_settings.sql",
+  "add_atomic_points.sql",
+  "add_auth_trigger.sql",
+  "add_character_growth.sql",
+  "add_character_look.sql",
+  "add_daily_scenarios.sql",
+  "add_dice_resolution.sql",
+  "add_ending_detection.sql",
+  "add_injury_system.sql",
+  "add_interlude_missions.sql",
+  "add_inventory.sql",
+  "add_location_media.sql",
+  "add_location_system.sql",
+  "add_mythos_skills.sql",
+  "add_objective_progress_merge.sql",
+  "add_objective_tracker.sql",
+  "add_occupation.sql",
+  "add_old_god_prayer.sql",
+  "add_pending_objective_turns.sql",
+  "add_playable_context.sql",
+  "add_roll_details.sql",
+  "add_room_chat.sql",
+  "add_scenario_cover_image.sql",
+  "add_scenario_covers_bucket.sql",
+  "add_scenario_editor_v2.sql",
+  "add_scenario_endings.sql",
+  "add_scenario_objectives.sql",
+  "add_scenario_review.sql",
+  "add_source_document.sql",
+  "add_starter_card.sql",
+  "add_story_memory.sql",
+  "add_structured_conditions.sql",
+  "add_turn_lock.sql",
+  "add_winning_targets.sql",
+  "dodge_dex_third.sql",
+  "fix_publish_gate_service_role.sql",
+  "growth_per_scenario.sql",
+  "guard_room_join_and_busy_card.sql",
+  "harden_rls.sql",
+  "harden_rls_phase2.sql",
+  "harden_rls_phase3.sql",
+  "remove_dormant_epic_items.sql",
+  "restructure_scenario_fields.sql",
+  "update_stats_to_coc.sql"
+ ],
+ "tables": [
+  {
+   "t": "actions",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "turn_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "player_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "character_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "action_text",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "ai_settings",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "smallint",
+     "nn": true,
+     "id": "",
+     "d": "1"
+    },
+    {
+     "n": "thinking",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::jsonb"
+    },
+    {
+     "n": "updated_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "card_growth",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "gen_random_uuid()"
+    },
+    {
+     "n": "card_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "skill_key",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "d100_roll",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "old_value",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "gain",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "new_value",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "scenario_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "card_missions",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "gen_random_uuid()"
+    },
+    {
+     "n": "card_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "mission_type",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "success_rate",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "points_on_success",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "growth_skill",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "started_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "claimable_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "claimed_at",
+     "ty": "timestamp with time zone",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "cancelled",
+     "ty": "boolean",
+     "nn": true,
+     "id": "",
+     "d": "false"
+    },
+    {
+     "n": "outcome",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "equipped_item",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "character_cards",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "hp",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "san",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "str",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "int",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "luck",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "total_stats",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "rarity",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "roll_details",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "con",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "siz",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "dex",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "app",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "pow",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "edu",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "mp",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "skills",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "cleared_scenarios",
+     "ty": "uuid[]",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::uuid[]"
+    },
+    {
+     "n": "occupation",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "skills_allocated",
+     "ty": "boolean",
+     "nn": true,
+     "id": "",
+     "d": "false"
+    },
+    {
+     "n": "equipped_item",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "cthulhu_knowledge",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "0"
+    },
+    {
+     "n": "mythos_skills",
+     "ty": "text[]",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::text[]"
+    },
+    {
+     "n": "look",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "characters",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "background",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "hp",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "10"
+    },
+    {
+     "n": "san",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "10"
+    },
+    {
+     "n": "str",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "5"
+    },
+    {
+     "n": "int",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "5"
+    },
+    {
+     "n": "luck",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "5"
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "con",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "siz",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "dex",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "app",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "pow",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "edu",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "mp",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "skills",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "source_card_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "occupation",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "cthulhu_knowledge",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "0"
+    },
+    {
+     "n": "mythos_skills",
+     "ty": "text[]",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::text[]"
+    },
+    {
+     "n": "look",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "daily_seed_config",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "1"
+    },
+    {
+     "n": "config",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::jsonb"
+    },
+    {
+     "n": "updated_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "room_messages",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "author_name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "body",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "room_players",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "character_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "turn_order",
+     "ty": "integer",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "joined_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "rooms",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "scenario_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "host_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "room_code",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "status",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'waiting'::text"
+    },
+    {
+     "n": "max_players",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "4"
+    },
+    {
+     "n": "current_round",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "0"
+    },
+    {
+     "n": "current_turn_player_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "updated_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "current_choices",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "current_choices_for_player_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "ending_type",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "ending_title",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "ending_summary",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "objectives",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "objective_progress",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::jsonb"
+    },
+    {
+     "n": "story_summary",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "story_ledger",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "npc_states",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": "'{}'::jsonb"
+    },
+    {
+     "n": "first_aid_log",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": "'{\"round\": 0, \"healed\": []}'::jsonb"
+    },
+    {
+     "n": "revealed_locations",
+     "ty": "text[]",
+     "nn": true,
+     "id": "",
+     "d": "'{}'::text[]"
+    },
+    {
+     "n": "location_state",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "inventory",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "present_npcs",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "pending_objective_turns",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "turn_lock_until",
+     "ty": "timestamp with time zone",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "scenario_locations",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "scenario_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "description",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "scenario_npcs",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "scenario_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "name",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "description",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "role",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "scenarios",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "creator_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "title",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "description",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "genre",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "background",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "objective",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "rules",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "max_players",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "4"
+    },
+    {
+     "n": "status",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'draft'::text"
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "updated_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "difficulty",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'Normal'::text"
+    },
+    {
+     "n": "estimated_play_time",
+     "ty": "integer",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "tags",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "opening_scene",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "secret_rules",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "locations",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "npcs",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "threats",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "traps",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "key_items",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "ending_conditions",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "gm_notes",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "language",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'zh-TW'::text"
+    },
+    {
+     "n": "scene_flow",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "clues",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "winning_targets",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "source_document",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "each_player_targets",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "failure_conditions",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "failure_turn_limit",
+     "ty": "integer",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "cover_image_url",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "is_daily",
+     "ty": "boolean",
+     "nn": true,
+     "id": "",
+     "d": "false"
+    },
+    {
+     "n": "daily_date",
+     "ty": "date",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "location_graph",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "endings",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "objectives",
+     "ty": "jsonb",
+     "nn": true,
+     "id": "",
+     "d": "'[]'::jsonb"
+    },
+    {
+     "n": "mythos_reward",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "submitted_at",
+     "ty": "timestamp with time zone",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "reviewed_at",
+     "ty": "timestamp with time zone",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "reviewed_by",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "review_note",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "story_logs",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "round_number",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "entry_type",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "player_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "character_id",
+     "ty": "uuid",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "content",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "roll_result",
+     "ty": "jsonb",
+     "nn": false,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "media_url",
+     "ty": "text",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  },
+  {
+   "t": "turns",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "uuid_generate_v4()"
+    },
+    {
+     "n": "room_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "round_number",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "player_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "turn_order",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "status",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'pending'::text"
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "user_items",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": "gen_random_uuid()"
+    },
+    {
+     "n": "user_id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "item_id",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "obtained_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    }
+   ]
+  },
+  {
+   "t": "users",
+   "rls": true,
+   "cols": [
+    {
+     "n": "id",
+     "ty": "uuid",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "email",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "username",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": null
+    },
+    {
+     "n": "role",
+     "ty": "text",
+     "nn": true,
+     "id": "",
+     "d": "'player'::text"
+    },
+    {
+     "n": "created_at",
+     "ty": "timestamp with time zone",
+     "nn": true,
+     "id": "",
+     "d": "now()"
+    },
+    {
+     "n": "points",
+     "ty": "integer",
+     "nn": true,
+     "id": "",
+     "d": "0"
+    },
+    {
+     "n": "starter_card_granted_at",
+     "ty": "timestamp with time zone",
+     "nn": false,
+     "id": "",
+     "d": null
+    }
+   ]
+  }
+ ],
+ "cons": [
+  {
+   "t": "users",
+   "n": "users_role_check",
+   "ty": "c",
+   "d": "CHECK ((role = ANY (ARRAY['player'::text, 'creator'::text, 'admin'::text])))"
+  },
+  {
+   "t": "users",
+   "n": "users_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "users",
+   "n": "users_email_key",
+   "ty": "u",
+   "d": "UNIQUE (email)"
+  },
+  {
+   "t": "users",
+   "n": "users_username_key",
+   "ty": "u",
+   "d": "UNIQUE (username)"
+  },
+  {
+   "t": "users",
+   "n": "users_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (id) REFERENCES auth.users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_max_players_check",
+   "ty": "c",
+   "d": "CHECK (((max_players >= 2) AND (max_players <= 8)))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_int_check",
+   "ty": "c",
+   "d": "CHECK ((\"int\" >= 1))"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_creator_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "scenario_npcs",
+   "n": "scenario_npcs_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "scenario_npcs",
+   "n": "scenario_npcs_scenario_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (scenario_id) REFERENCES scenarios(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "scenario_locations",
+   "n": "scenario_locations_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "scenario_locations",
+   "n": "scenario_locations_scenario_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (scenario_id) REFERENCES scenarios(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_status_check",
+   "ty": "c",
+   "d": "CHECK ((status = ANY (ARRAY['waiting'::text, 'in_progress'::text, 'completed'::text])))"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_room_code_key",
+   "ty": "u",
+   "d": "UNIQUE (room_code)"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_scenario_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (scenario_id) REFERENCES scenarios(id)"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_host_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (host_id) REFERENCES users(id)"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_current_turn_player_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (current_turn_player_id) REFERENCES users(id)"
+  },
+  {
+   "t": "room_players",
+   "n": "room_players_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "room_players",
+   "n": "room_players_room_id_user_id_key",
+   "ty": "u",
+   "d": "UNIQUE (room_id, user_id)"
+  },
+  {
+   "t": "room_players",
+   "n": "room_players_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "room_players",
+   "n": "room_players_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id)"
+  },
+  {
+   "t": "characters",
+   "n": "characters_hp_check",
+   "ty": "c",
+   "d": "CHECK ((hp >= 0))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_san_check",
+   "ty": "c",
+   "d": "CHECK ((san >= 0))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_str_check",
+   "ty": "c",
+   "d": "CHECK ((str >= 1))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_luck_check",
+   "ty": "c",
+   "d": "CHECK ((luck >= 1))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "characters",
+   "n": "characters_user_id_room_id_key",
+   "ty": "u",
+   "d": "UNIQUE (user_id, room_id)"
+  },
+  {
+   "t": "characters",
+   "n": "characters_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id)"
+  },
+  {
+   "t": "characters",
+   "n": "characters_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "turns",
+   "n": "turns_status_check",
+   "ty": "c",
+   "d": "CHECK ((status = ANY (ARRAY['pending'::text, 'completed'::text, 'skipped'::text])))"
+  },
+  {
+   "t": "turns",
+   "n": "turns_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "turns",
+   "n": "turns_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "turns",
+   "n": "turns_player_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (player_id) REFERENCES users(id)"
+  },
+  {
+   "t": "actions",
+   "n": "actions_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "actions",
+   "n": "actions_turn_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (turn_id) REFERENCES turns(id)"
+  },
+  {
+   "t": "actions",
+   "n": "actions_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "actions",
+   "n": "actions_player_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (player_id) REFERENCES users(id)"
+  },
+  {
+   "t": "actions",
+   "n": "actions_character_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (character_id) REFERENCES characters(id)"
+  },
+  {
+   "t": "story_logs",
+   "n": "story_logs_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "story_logs",
+   "n": "story_logs_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "story_logs",
+   "n": "story_logs_player_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (player_id) REFERENCES users(id)"
+  },
+  {
+   "t": "story_logs",
+   "n": "story_logs_character_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (character_id) REFERENCES characters(id)"
+  },
+  {
+   "t": "rooms",
+   "n": "rooms_current_choices_for_player_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (current_choices_for_player_id) REFERENCES users(id)"
+  },
+  {
+   "t": "character_cards",
+   "n": "character_cards_rarity_check",
+   "ty": "c",
+   "d": "CHECK ((rarity = ANY (ARRAY['Common'::text, 'Rare'::text, 'Epic'::text, 'Legendary'::text])))"
+  },
+  {
+   "t": "character_cards",
+   "n": "character_cards_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "character_cards",
+   "n": "character_cards_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_difficulty_check",
+   "ty": "c",
+   "d": "CHECK ((difficulty = ANY (ARRAY['Story'::text, 'Normal'::text, 'Hard'::text, 'Nightmare'::text])))"
+  },
+  {
+   "t": "characters",
+   "n": "characters_source_card_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (source_card_id) REFERENCES character_cards(id) ON DELETE SET NULL"
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_reviewed_by_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (reviewed_by) REFERENCES auth.users(id)"
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_card_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (card_id) REFERENCES character_cards(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_scenario_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (scenario_id) REFERENCES scenarios(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "story_logs",
+   "n": "story_logs_entry_type_check",
+   "ty": "c",
+   "d": "CHECK ((entry_type = ANY (ARRAY['system'::text, 'action'::text, 'gm_response'::text, 'location_media'::text])))"
+  },
+  {
+   "t": "room_messages",
+   "n": "room_messages_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "room_messages",
+   "n": "room_messages_room_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "room_messages",
+   "n": "room_messages_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "daily_seed_config",
+   "n": "daily_seed_config_id_check",
+   "ty": "c",
+   "d": "CHECK ((id = 1))"
+  },
+  {
+   "t": "daily_seed_config",
+   "n": "daily_seed_config_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "scenarios",
+   "n": "scenarios_status_check",
+   "ty": "c",
+   "d": "CHECK ((status = ANY (ARRAY['draft'::text, 'pending'::text, 'published'::text])))"
+  },
+  {
+   "t": "card_missions",
+   "n": "card_missions_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "card_missions",
+   "n": "card_missions_card_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (card_id) REFERENCES character_cards(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "card_missions",
+   "n": "card_missions_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "user_items",
+   "n": "user_items_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  },
+  {
+   "t": "user_items",
+   "n": "user_items_user_id_item_id_key",
+   "ty": "u",
+   "d": "UNIQUE (user_id, item_id)"
+  },
+  {
+   "t": "user_items",
+   "n": "user_items_user_id_fkey",
+   "ty": "f",
+   "d": "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+  },
+  {
+   "t": "ai_settings",
+   "n": "ai_settings_singleton",
+   "ty": "c",
+   "d": "CHECK ((id = 1))"
+  },
+  {
+   "t": "ai_settings",
+   "n": "ai_settings_pkey",
+   "ty": "p",
+   "d": "PRIMARY KEY (id)"
+  }
+ ],
+ "idx": [
+  "CREATE INDEX idx_scenarios_creator ON public.scenarios USING btree (creator_id)",
+  "CREATE INDEX idx_scenarios_status ON public.scenarios USING btree (status)",
+  "CREATE INDEX idx_rooms_code ON public.rooms USING btree (room_code)",
+  "CREATE INDEX idx_rooms_status ON public.rooms USING btree (status)",
+  "CREATE INDEX idx_room_players_room ON public.room_players USING btree (room_id)",
+  "CREATE INDEX idx_room_players_user ON public.room_players USING btree (user_id)",
+  "CREATE INDEX idx_characters_room ON public.characters USING btree (room_id)",
+  "CREATE INDEX idx_turns_room ON public.turns USING btree (room_id)",
+  "CREATE INDEX idx_actions_room ON public.actions USING btree (room_id)",
+  "CREATE INDEX idx_story_logs_room ON public.story_logs USING btree (room_id)",
+  "CREATE INDEX idx_character_cards_user ON public.character_cards USING btree (user_id)",
+  "CREATE UNIQUE INDEX uniq_daily_date ON public.scenarios USING btree (daily_date) WHERE is_daily",
+  "CREATE INDEX idx_scenarios_is_daily ON public.scenarios USING btree (is_daily)",
+  "CREATE INDEX idx_card_growth_card ON public.card_growth USING btree (card_id)",
+  "CREATE INDEX idx_card_growth_room ON public.card_growth USING btree (room_id)",
+  "CREATE UNIQUE INDEX card_growth_card_scenario_uniq ON public.card_growth USING btree (card_id, scenario_id)",
+  "CREATE INDEX idx_card_growth_scenario ON public.card_growth USING btree (scenario_id)",
+  "CREATE INDEX idx_scenarios_pending ON public.scenarios USING btree (submitted_at DESC) WHERE (status = 'pending'::text)",
+  "CREATE INDEX idx_room_messages_room ON public.room_messages USING btree (room_id, created_at)",
+  "CREATE UNIQUE INDEX card_missions_one_active_per_user ON public.card_missions USING btree (user_id) WHERE (claimed_at IS NULL)",
+  "CREATE INDEX idx_card_missions_card ON public.card_missions USING btree (card_id)",
+  "CREATE INDEX idx_user_items_user ON public.user_items USING btree (user_id)",
+  "CREATE UNIQUE INDEX card_growth_card_room_null_scen_uniq ON public.card_growth USING btree (card_id, room_id) WHERE (scenario_id IS NULL)"
+ ],
+ "funcs": [
+  "CREATE OR REPLACE FUNCTION public.adjust_points(p_user uuid, p_delta integer, p_min integer DEFAULT 0)\n RETURNS integer\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\r\nDECLARE\r\n  new_points INTEGER;\r\nBEGIN\r\n  UPDATE public.users\r\n     SET points = points + p_delta\r\n   WHERE id = p_user\r\n     AND points >= p_min\r\n     AND points + p_delta >= 0     -- never let a balance go negative\r\n  RETURNING points INTO new_points;\r\n  RETURN new_points;               -- NULL if no row matched (guard failed)\r\nEND;\r\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.assert_room_joinable(p_room_id uuid)\n RETURNS void\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\ndeclare\n  v_status text;\n  v_max integer;\n  v_count integer;\nbegin\n  if pg_trigger_depth() = 0 then\n    raise exception 'assert_room_joinable may only be called from a trigger';\n  end if;\n\n  select status, max_players\n    into v_status, v_max\n    from public.rooms\n   where id = p_room_id\n   for update;\n\n  if not found then\n    raise exception '找不到此房間。';\n  end if;\n\n  if v_status is distinct from 'waiting' then\n    raise exception '此房間冒險已經開始，無法中途加入。';\n  end if;\n\n  select count(*)\n    into v_count\n    from public.room_players\n   where room_id = p_room_id;\n\n  if v_count >= coalesce(v_max, 8) then\n    raise exception '此房間已滿。';\n  end if;\nend $function$\n",
+  "CREATE OR REPLACE FUNCTION public.claim_starter_card(p_user uuid)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\r\ndeclare\r\n  claimed boolean;\r\nbegin\r\n  update public.users\r\n     set starter_card_granted_at = now()\r\n   where id = p_user\r\n     and starter_card_granted_at is null\r\n  returning true into claimed;\r\n\r\n  return coalesce(claimed, false);\r\nend;\r\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.enforce_scenario_publish_gate()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\nBEGIN\n  IF NEW.status = 'published'\n     AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'published')\n     AND NOT public.is_admin()\n     AND NOT public.is_service_role()\n  THEN\n    RAISE EXCEPTION '劇本需要通過審核才能發佈（status=pending 後由管理員核准）。';\n  END IF;\n  RETURN NEW;\nEND $function$\n",
+  "CREATE OR REPLACE FUNCTION public.guard_room_players_insert()\n RETURNS trigger\n LANGUAGE plpgsql\n SET search_path TO 'public'\nAS $function$\nbegin\n  if public.is_service_role() or current_user in ('postgres', 'supabase_admin') then\n    return new;\n  end if;\n\n  if new.user_id is distinct from auth.uid() then\n    raise exception '只能以自己的身分加入房間。';\n  end if;\n\n  perform public.assert_room_joinable(new.room_id);\n\n  new.character_id := null;\n  new.turn_order := null;\n  return new;\nend $function$\n",
+  "CREATE OR REPLACE FUNCTION public.guard_rooms_insert()\n RETURNS trigger\n LANGUAGE plpgsql\n SET search_path TO 'public'\nAS $function$\nbegin\n  if public.is_service_role() or current_user in ('postgres', 'supabase_admin') then\n    return new;\n  end if;\n  new.status := 'waiting';\n  new.current_round := 0;\n  new.current_turn_player_id := null;\n  new.current_choices := '[]'::jsonb;\n  new.current_choices_for_player_id := null;\n  new.ending_type := null;\n  new.ending_title := null;\n  new.ending_summary := null;\n  new.objectives := '[]'::jsonb;\n  new.objective_progress := '{}'::jsonb;\n  new.story_summary := null;\n  new.story_ledger := '[]'::jsonb;\n  new.npc_states := '{}'::jsonb;\n  new.first_aid_log := '{\"round\": 0, \"healed\": []}'::jsonb;\n  new.revealed_locations := '{}'::text[];\n  new.location_state := null;\n  new.inventory := '[]'::jsonb;\n  new.present_npcs := '[]'::jsonb;\n  new.pending_objective_turns := '[]'::jsonb;\n  new.turn_lock_until := null;\n  return new;\nend $function$\n",
+  "CREATE OR REPLACE FUNCTION public.guard_users_privileged()\n RETURNS trigger\n LANGUAGE plpgsql\n SET search_path TO 'public'\nAS $function$\nbegin\n  if public.is_service_role() or current_user in ('postgres', 'supabase_admin') then\n    return new;\n  end if;\n  if tg_op = 'INSERT' then\n    new.role := 'player';\n    new.points := 0;\n    new.starter_card_granted_at := null;\n  else\n    if new.role is distinct from old.role\n       or new.points is distinct from old.points\n       or new.starter_card_granted_at is distinct from old.starter_card_granted_at\n       or new.id is distinct from old.id then\n      raise exception 'users.role/points/starter_card_granted_at are server-only';\n    end if;\n  end if;\n  return new;\nend $function$\n",
+  "CREATE OR REPLACE FUNCTION public.handle_new_auth_user()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\r\nDECLARE\r\n  _username TEXT;\r\nBEGIN\r\n  _username := COALESCE(\r\n    NULLIF(TRIM((NEW.raw_user_meta_data->>'username')::TEXT), ''),\r\n    LEFT(SPLIT_PART(NEW.email, '@', 1), 20) || '_' || LEFT(NEW.id::TEXT, 4)\r\n  );\r\n\r\n  INSERT INTO public.users (id, email, username)\r\n  VALUES (NEW.id, NEW.email, _username)\r\n  ON CONFLICT (id) DO NOTHING;\r\n\r\n  RETURN NEW;\r\nEND;\r\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.is_admin()\n RETURNS boolean\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\r\n  SELECT EXISTS (\r\n    SELECT 1 FROM public.users\r\n    WHERE id = auth.uid() AND role = 'admin'\r\n  );\r\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.is_service_role()\n RETURNS boolean\n LANGUAGE sql\n STABLE\n SET search_path TO 'public'\nAS $function$\n  -- PostgREST exposes the request's JWT claims as a transaction-local GUC;\n  -- the service key carries role=service_role. Missing/blank GUC → false.\n  SELECT coalesce(\n    nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role',\n    ''\n  ) = 'service_role';\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.merge_objective_progress(p_room_id uuid, p_patch jsonb)\n RETURNS jsonb\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\nDECLARE\n  merged     jsonb;\n  safe_patch jsonb;\n  k          text;\n  v          jsonb;\nBEGIN\n  SELECT CASE\n           WHEN objective_progress IS NULL OR jsonb_typeof(objective_progress) <> 'object'\n           THEN '{}'::jsonb\n           ELSE objective_progress\n         END\n    INTO merged\n    FROM public.rooms\n   WHERE id = p_room_id\n     FOR UPDATE;            -- serialises concurrent turns on this room\n\n  IF NOT FOUND THEN\n    RETURN NULL;            -- no such room; caller logs it\n  END IF;\n\n  safe_patch := CASE\n    WHEN p_patch IS NULL OR jsonb_typeof(p_patch) <> 'object'\n    THEN '{}'::jsonb\n    ELSE p_patch\n  END;\n\n  FOR k, v IN SELECT key, value FROM jsonb_each(safe_patch) LOOP\n    -- A completion is permanent: never let a later (or staler) write undo it.\n    IF (merged -> k ->> 'done') = 'true' THEN\n      CONTINUE;\n    END IF;\n    merged := jsonb_set(merged, ARRAY[k], v, true);\n  END LOOP;\n\n  UPDATE public.rooms SET objective_progress = merged WHERE id = p_room_id;\n  RETURN merged;\nEND $function$\n",
+  "CREATE OR REPLACE FUNCTION public.reject_busy_card()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'public'\nAS $function$\nbegin\n  if new.source_card_id is not null and exists (\n    select 1 from public.card_missions m\n    where m.card_id = new.source_card_id and m.claimed_at is null\n  ) then\n    raise exception '此調查員正在執行幕間任務，尚未歸來。';\n  end if;\n\n  if new.source_card_id is not null and exists (\n    select 1\n    from public.characters c\n    join public.rooms r on r.id = c.room_id\n    where c.source_card_id = new.source_card_id\n      and c.room_id <> new.room_id\n      and r.status in ('waiting', 'in_progress')\n  ) then\n    raise exception '此調查員正在另一場冒險中，無法同時進入多個房間。';\n  end if;\n\n  return new;\nend;\n$function$\n",
+  "CREATE OR REPLACE FUNCTION public.update_updated_at()\n RETURNS trigger\n LANGUAGE plpgsql\n SET search_path TO 'public'\nAS $function$\r\nBEGIN\r\n  NEW.updated_at = NOW();\r\n  RETURN NEW;\r\nEND;\r\n$function$\n"
+ ],
+ "facl": [
+  {
+   "f": "adjust_points(uuid,integer,integer)",
+   "acl": "{postgres=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "assert_room_joinable(uuid)",
+   "acl": "{postgres=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "claim_starter_card(uuid)",
+   "acl": "{postgres=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "enforce_scenario_publish_gate()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "guard_room_players_insert()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "guard_rooms_insert()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "guard_users_privileged()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "handle_new_auth_user()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "is_admin()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "is_service_role()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "merge_objective_progress(uuid,jsonb)",
+   "acl": "{postgres=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "reject_busy_card()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  },
+  {
+   "f": "update_updated_at()",
+   "acl": "{=X/postgres,postgres=X/postgres,anon=X/postgres,authenticated=X/postgres,service_role=X/postgres}"
+  }
+ ],
+ "trg": [
+  "CREATE TRIGGER update_scenarios_updated_at BEFORE UPDATE ON public.scenarios FOR EACH ROW EXECUTE FUNCTION update_updated_at()",
+  "CREATE TRIGGER update_rooms_updated_at BEFORE UPDATE ON public.rooms FOR EACH ROW EXECUTE FUNCTION update_updated_at()",
+  "CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users FOR EACH ROW EXECUTE FUNCTION handle_new_auth_user()",
+  "CREATE TRIGGER scenarios_publish_gate BEFORE INSERT OR UPDATE ON public.scenarios FOR EACH ROW EXECUTE FUNCTION enforce_scenario_publish_gate()",
+  "CREATE TRIGGER trg_guard_users_privileged BEFORE INSERT OR UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION guard_users_privileged()",
+  "CREATE TRIGGER trg_guard_rooms_insert BEFORE INSERT ON public.rooms FOR EACH ROW EXECUTE FUNCTION guard_rooms_insert()",
+  "CREATE TRIGGER trg_guard_room_players_insert BEFORE INSERT ON public.room_players FOR EACH ROW EXECUTE FUNCTION guard_room_players_insert()",
+  "CREATE TRIGGER trg_reject_busy_card BEFORE INSERT ON public.characters FOR EACH ROW EXECUTE FUNCTION reject_busy_card()"
+ ],
+ "pol": [
+  {
+   "t": "users",
+   "n": "Users can view all profiles",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "true",
+   "w": null
+  },
+  {
+   "t": "scenarios",
+   "n": "Anyone can view published scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "((status = 'published'::text) OR (creator_id = auth.uid()))",
+   "w": null
+  },
+  {
+   "t": "scenarios",
+   "n": "Creators can insert their own scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(auth.uid() = creator_id)"
+  },
+  {
+   "t": "scenarios",
+   "n": "Creators can update their own scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "UPDATE",
+   "q": "(auth.uid() = creator_id)",
+   "w": null
+  },
+  {
+   "t": "scenarios",
+   "n": "Creators can delete their own scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "DELETE",
+   "q": "(auth.uid() = creator_id)",
+   "w": null
+  },
+  {
+   "t": "scenario_npcs",
+   "n": "NPCs inherit scenario visibility",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(EXISTS ( SELECT 1\n   FROM scenarios s\n  WHERE ((s.id = scenario_npcs.scenario_id) AND ((s.status = 'published'::text) OR (s.creator_id = auth.uid())))))",
+   "w": null
+  },
+  {
+   "t": "scenario_npcs",
+   "n": "Creators can manage their scenario NPCs",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "ALL",
+   "q": "(EXISTS ( SELECT 1\n   FROM scenarios s\n  WHERE ((s.id = scenario_npcs.scenario_id) AND (s.creator_id = auth.uid()))))",
+   "w": null
+  },
+  {
+   "t": "scenario_locations",
+   "n": "Locations inherit scenario visibility",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(EXISTS ( SELECT 1\n   FROM scenarios s\n  WHERE ((s.id = scenario_locations.scenario_id) AND ((s.status = 'published'::text) OR (s.creator_id = auth.uid())))))",
+   "w": null
+  },
+  {
+   "t": "scenario_locations",
+   "n": "Creators can manage their scenario locations",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "ALL",
+   "q": "(EXISTS ( SELECT 1\n   FROM scenarios s\n  WHERE ((s.id = scenario_locations.scenario_id) AND (s.creator_id = auth.uid()))))",
+   "w": null
+  },
+  {
+   "t": "rooms",
+   "n": "Anyone authenticated can view rooms",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "rooms",
+   "n": "Authenticated users can create rooms",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(auth.uid() = host_id)"
+  },
+  {
+   "t": "room_players",
+   "n": "Users can join rooms",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(auth.uid() = user_id)"
+  },
+  {
+   "t": "turns",
+   "n": "Host can insert turns",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(EXISTS ( SELECT 1\n   FROM rooms r\n  WHERE ((r.id = turns.room_id) AND (r.host_id = auth.uid()))))"
+  },
+  {
+   "t": "actions",
+   "n": "Players can only submit action on their turn",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "((auth.uid() = player_id) AND (EXISTS ( SELECT 1\n   FROM rooms r\n  WHERE ((r.id = actions.room_id) AND (r.current_turn_player_id = auth.uid()) AND (r.status = 'in_progress'::text)))))"
+  },
+  {
+   "t": "room_players",
+   "n": "Authenticated users can view room players",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "characters",
+   "n": "Players can view characters in their room",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "turns",
+   "n": "Room players can view turns",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "actions",
+   "n": "Room players can view actions",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "story_logs",
+   "n": "Room players can view story logs",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "character_cards",
+   "n": "Users can view their own character cards",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() = user_id)",
+   "w": null
+  },
+  {
+   "t": "users",
+   "n": "users_select_own",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "true",
+   "w": null
+  },
+  {
+   "t": "users",
+   "n": "users_insert_own",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(auth.uid() = id)"
+  },
+  {
+   "t": "scenarios",
+   "n": "Admins can view all scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "is_admin()",
+   "w": null
+  },
+  {
+   "t": "scenarios",
+   "n": "Admins can delete any scenario",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "DELETE",
+   "q": "is_admin()",
+   "w": null
+  },
+  {
+   "t": "rooms",
+   "n": "Admins can delete any room",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "DELETE",
+   "q": "is_admin()",
+   "w": null
+  },
+  {
+   "t": "card_growth",
+   "n": "card_growth_select_own",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(user_id = auth.uid())",
+   "w": null
+  },
+  {
+   "t": "room_messages",
+   "n": "Authenticated can view room messages",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(auth.uid() IS NOT NULL)",
+   "w": null
+  },
+  {
+   "t": "room_messages",
+   "n": "Authenticated can insert own room messages",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "INSERT",
+   "q": null,
+   "w": "(auth.uid() = user_id)"
+  },
+  {
+   "t": "daily_seed_config",
+   "n": "Admins can view daily seed config",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(EXISTS ( SELECT 1\n   FROM users u\n  WHERE ((u.id = auth.uid()) AND (u.role = 'admin'::text))))",
+   "w": null
+  },
+  {
+   "t": "daily_seed_config",
+   "n": "Admins can update daily seed config",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "UPDATE",
+   "q": "(EXISTS ( SELECT 1\n   FROM users u\n  WHERE ((u.id = auth.uid()) AND (u.role = 'admin'::text))))",
+   "w": null
+  },
+  {
+   "t": "card_missions",
+   "n": "card_missions_select_own",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(user_id = auth.uid())",
+   "w": null
+  },
+  {
+   "t": "user_items",
+   "n": "user_items_select_own",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(user_id = auth.uid())",
+   "w": null
+  },
+  {
+   "t": "scenarios",
+   "n": "Creators can view their own scenarios",
+   "p": "PERMISSIVE",
+   "r": "{public}",
+   "c": "SELECT",
+   "q": "(creator_id = auth.uid())",
+   "w": null
+  }
+ ],
+ "tacl": [
+  {
+   "t": "users",
+   "acl": "{postgres=arwdDxtm/postgres,anon=Dxtm/postgres,authenticated=aDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "scenario_npcs",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "scenario_locations",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "rooms",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "room_players",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "turns",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "characters",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "actions",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "story_logs",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "character_cards",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "daily_seed_config",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "scenarios",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "card_growth",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "room_messages",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "ai_settings",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "user_items",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  },
+  {
+   "t": "card_missions",
+   "acl": "{postgres=arwdDxtm/postgres,anon=arwdDxtm/postgres,authenticated=arwdDxtm/postgres,service_role=arwdDxtm/postgres}"
+  }
+ ],
+ "cacl": [
+  {
+   "t": "users",
+   "c": "id",
+   "acl": "{authenticated=r/postgres,anon=r/postgres}"
+  },
+  {
+   "t": "users",
+   "c": "username",
+   "acl": "{authenticated=r/postgres,anon=r/postgres}"
+  },
+  {
+   "t": "users",
+   "c": "role",
+   "acl": "{authenticated=r/postgres}"
+  },
+  {
+   "t": "users",
+   "c": "created_at",
+   "acl": "{authenticated=r/postgres}"
+  },
+  {
+   "t": "users",
+   "c": "points",
+   "acl": "{authenticated=r/postgres}"
+  },
+  {
+   "t": "users",
+   "c": "starter_card_granted_at",
+   "acl": "{authenticated=r/postgres}"
+  }
+ ]
+}

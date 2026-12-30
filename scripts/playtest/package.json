@@ -1,0 +1,15 @@
+{
+  "name": "trpg-playtest",
+  "private": true,
+  "type": "module",
+  "description": "Automatic player for the game. Kept apart from the site's own packages so the site never installs them.",
+  "scripts": {
+    "prove": "node prove.mjs",
+    "start": "node run.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.4",
+    "playwright-core": "^1.66.1",
+    "ws": "^8.23.4"
+  }
+}
