@@ -59,7 +59,7 @@ function GmText({ content }: { content: string }) {
         if (isBreak(para)) return <hr key={i} className="fx-divider" />;
         const header = para.match(/^\*\*(.+?)\*\*$/);
         return header
-          ? <p key={i} className="text-gold font-semibold text-sm">{header[1]}</p>
+          ? <p key={i} className="text-gold font-semibold text-sm">{renderInline(header[1])}</p>
           : <p key={i} className="text-zinc-300 text-sm leading-relaxed">{renderInline(para)}</p>;
       })}
     </div>
@@ -516,6 +516,8 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
     // the whole turn.
     setGmThinking(true);
     setStreamingText("");
+    // Set when the server could not finish the turn and put everything back.
+    let undone: string | null = null;
     try {
       const res = await fetch("/api/gm/respond", {
         method: "POST",
@@ -576,9 +578,11 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
               } else if (evt.type === "delta" && typeof evt.text === "string") {
                 live += evt.text;
                 setStreamingText(live);
+              } else if (evt.type === "error" && evt.retry) {
+                undone = evt.error;
               }
-              // "done"/"error" events carry the same info fetchAll() will pick
-              // up from the DB right after — no need to act on them here.
+              // "done" and other "error" events carry the same info fetchAll()
+              // will pick up from the DB right after — nothing to do here.
             } catch {
               // Malformed line — ignore and keep reading; fetchAll() below is
               // the source of truth regardless.
@@ -601,6 +605,15 @@ export default function RoomPlayPage({ params }: { params: { id: string } }) {
     setGmThinking(false);
     setSubmitting(false);
     streamingRef.current = false; // resume background polling
+    if (undone) {
+      // Nothing was spent: hand the words back so it can be sent again. A walk
+      // came from the 移動 button, which is still there.
+      if (!moveToNodeId) {
+        setActionText(finalText);
+        setSelectedSkill(forcedSkill ?? null);
+      }
+      window.alert(undone);
+    }
   }
 
   // Pull the skill out of the tag so the roll matches it, and leave the tag out

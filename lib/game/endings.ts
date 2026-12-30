@@ -208,12 +208,17 @@ export function evaluateEndings(
   currentRound: number,
   npcRoster: NpcRef[] = [],
   members?: string[],
+  /** False while somebody still has a turn left in this round. 「到第 28 回合」
+   *  used to end the game after the FIRST player of round 28 had acted; a losing
+   *  ending now counts a round only once everybody has had it. */
+  roundOver = true,
 ): ScenarioEnding | null {
   for (const ending of endings) {
     if (ending.condition.length === 0) continue;
+    const round = ending.type === "failure" && !roundOver ? currentRound - 1 : currentRound;
     const satisfied = ending.condition.some((group) =>
       group.every((term) =>
-        evalEndingTerm(term, locState, graph, npcStates, objectiveProgress, currentRound, npcRoster)
+        evalEndingTerm(term, locState, graph, npcStates, objectiveProgress, round, npcRoster)
       ) && gatheringPlace(group, locState, graph, members) === null
     );
     if (satisfied) return ending;

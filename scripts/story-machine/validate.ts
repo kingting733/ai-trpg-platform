@@ -19,6 +19,7 @@ import { normalizeImported, type ImportedScenario } from "@/lib/ai/import-scenar
 import { buildImportReport, type ImportCounts } from "@/lib/ai/import-report";
 import { checkScenarioQuality } from "@/lib/game/scenario-quality";
 import { DECISIONS_KEY } from "./prompts";
+import { pickupWarnings } from "./pickup";
 import { walkScenario } from "./walk";
 
 export interface MachineReport {
@@ -217,6 +218,7 @@ export function validateScenarioJson(raw: unknown): MachineReport {
   }
 
   // 4. Objective phrasing.
+  if (graph) warnings.push(...pickupWarnings(graph, normalized.npcs));
   warnings.push(...objectiveWarnings(normalized.objectives));
 
   // 5. Counts for the human.

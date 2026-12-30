@@ -105,11 +105,15 @@ export function addEvidenceItem(
   evidenceId: string,
   round: number,
 ): InventoryItem[] {
-  const exists = current.some(
-    (it) => it.evidence_id === evidenceId || norm(it.name) === norm(name),
-  );
-  if (exists) return current;
-  return [...current, { name: name.trim().slice(0, 80), evidence_id: evidenceId, round }].slice(0, MAX_ITEMS);
+  if (current.some((it) => it.evidence_id === evidenceId)) return current;
+  const same = current.findIndex((it) => norm(it.name) === norm(name));
+  // The story already put an ordinary copy in the bag: that one becomes the real
+  // thing, instead of blocking it.
+  if (same >= 0) return current.map((it, i) => (i === same && !it.evidence_id ? { ...it, evidence_id: evidenceId } : it));
+  // A full bag loses an ordinary item, never a piece of evidence.
+  const spare = current.length >= MAX_ITEMS ? current.findIndex((it) => !it.evidence_id) : -1;
+  const kept = spare >= 0 ? current.filter((_, i) => i !== spare) : current;
+  return [...kept, { name: name.trim().slice(0, 80), evidence_id: evidenceId, round }].slice(0, MAX_ITEMS);
 }
 
 // ── Firearms ─────────────────────────────────────────────────────────────────

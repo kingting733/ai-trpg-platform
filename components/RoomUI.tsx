@@ -85,13 +85,17 @@ const FX_TAGS = "dread|whisper|chant|key|eerie";
 const FX_SPAN = new RegExp(`(\\*\\*[\\s\\S]+?\\*\\*|\\[\\[(?:${FX_TAGS})\\]\\][\\s\\S]+?\\[\\[\\/(?:${FX_TAGS})\\]\\])`, "g");
 const FX_ONE = new RegExp(`^\\[\\[(${FX_TAGS})\\]\\]([\\s\\S]+?)\\[\\[\\/\\1\\]\\]$`);
 
-export function renderInline(text: string) {
+// A marker the stream has only half delivered (「[[ke」「[[/key]」).
+const HALF_MARK = /\[\[\/?[a-zA-Z]*\]?$/;
+
+// The GM also nests them (**[[key]]…[[/key]]**), so the inside is rendered too.
+export function renderInline(text: string): ReactNode[] {
   return text.split(FX_SPAN).map((part, j) => {
     let m: RegExpMatchArray | null;
-    if ((m = part.match(/^\*\*([\s\S]+?)\*\*$/))) return <strong key={j} className="font-bold">{m[1]}</strong>;
-    if ((m = part.match(FX_ONE))) return <span key={j} className={`fx-${m[1]}`}>{m[2]}</span>;
+    if ((m = part.match(/^\*\*([\s\S]+?)\*\*$/))) return <strong key={j} className="font-bold">{renderInline(m[1])}</strong>;
+    if ((m = part.match(FX_ONE))) return <span key={j} className={`fx-${m[1]}`}>{renderInline(m[2])}</span>;
     // Plain text — strip any stray/typo'd effect markers.
-    return part.replace(/\[\[\/?[a-zA-Z]+\]\]/g, "");
+    return part.replace(/\[\[\/?[a-zA-Z]+\]\]/g, "").replace(HALF_MARK, "").replace(/\*\*/g, "");
   });
 }
 
@@ -143,7 +147,7 @@ function Found({ entry, onZoom }: { entry: StoryLogEntry; onZoom: (src: string) 
         </button>
       )}
       {!entry.content ? null
-        : isNotice ? <figure className="rm-paper">{title && <figcaption>{title}</figcaption>}{body && <p>{renderInline(body)}</p>}</figure>
+        : isNotice ? <figure className="rm-paper">{title && <figcaption>{renderInline(title)}</figcaption>}{body && <p>{renderInline(body)}</p>}</figure>
         : splitMark(entry.content)[0] ? <SystemLine content={entry.content} />
         : <Prose content={entry.content} />}
     </>

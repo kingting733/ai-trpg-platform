@@ -35,6 +35,8 @@ node D:\trpg\scripts\playtest\run.mjs
 - 故事裡沒有露出 `[[key]]` 這類記號或程式碼；選項沒有被擋住。
 - 資料庫沒有拒絕任何要求（例如程式用了還沒加的欄位）。
 - 結局畫面看得到。
+- AI 壞掉時，玩家看到「沒有扣回合」，打的字還在，生命、包包、故事都回到行動之前；重送不能重擲。
+- 規則（`rules.mjs`）：東西真的進包包、條件沒到就拿不到、撬保險箱要擲骰、最後一回合每個人都輪得到。
 
 ## 它檢查不到什麼
 
@@ -55,6 +57,7 @@ node D:\trpg\scripts\playtest\prove.mjs
 |---|---|
 | `run.mjs` | 開始，寫報告 |
 | `play.mjs` | 兩位自動玩家和所有檢查 |
+| `rules.mjs` | 不看畫面、只問伺服器的規則測試，用自己的小故事 |
 | `story.mjs` / `ai.mjs` | 測試故事和假 AI 的回答 |
 | `db.mjs` / `live-schema.json` | 記憶體裡的 Postgres，加上遊戲用到的 Supabase 功能 |
 | `site.mjs` | 複製一份網站到 `trpg-scratch\playtest`，建立並啟動 |

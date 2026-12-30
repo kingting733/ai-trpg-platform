@@ -6,13 +6,15 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { loadDraftScenarioForRoom } from "@/lib/server/room-scenario";
 import {
-  resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
+  withDice, resolveAction, rollInjuryDamage, rollFirstAidHeal, resolveSanCheck,
   opensFire, resolveAttack, dodgeValueOf, dodgeFromDex, NPC_DEFAULT_DODGE, checkKindOf, AttackResult,
   parseAttackIntent, resolveActionTarget, spellTargetObject, type TargetIdentity, type TargetKey, type TargetResult,
   PLAYER_SKILL_LIST,
 } from "@/lib/game/resolution";
 import { generateSceneChoices } from "@/lib/ai/scene-choices";
 import { untagQuestion } from "@/lib/game/talk";
+import { clueWays, nameWords, namesObject } from "@/lib/game/clue-way";
+import { turnDice } from "@/lib/server/turn-dice";
 import { refreshStorySummary } from "@/lib/ai/summarize";
 import { coerceEndings, evaluateEndings, endingWaitingAt, type ScenarioEnding } from "@/lib/game/endings";
 import { generateEndingNarration } from "@/lib/ai/ending-narration";
@@ -38,7 +40,7 @@ import {
   type LocationState,
   prepareLocationTurn, classifyMovement, permitsEvidence,
   matchEvidence, enterLocation, refreshLocationProgress, locationLabel, type LocationNode,
-  evaluateNpcPlacements, performedClues, unshownClueObjects, markCluesShown, describeMissedSights, startChases, arriveChasers,
+  evaluateNpcPlacements, performedClues, needsForce, obtainableNow, acceptObtained, type EvidenceDef, unshownClueObjects, markCluesShown, describeMissedSights, startChases, arriveChasers,
   positionOf,
   composeSceneChoices,
   partitionExitsByNovelty,
@@ -79,6 +81,8 @@ function npcWound(hp: number, max: number): string {
   const r = max > 0 ? hp / max : 0;
   return r > 0.66 ? "輕傷" : r > 0.33 ? "負傷" : "重傷，搖搖欲墜";
 }
+
+const norm = (name: string) => name.normalize("NFKC").trim().toLowerCase();
 
 let loggedMissingPendingObjectiveTurnsCol = false;
 
@@ -151,17 +155,25 @@ const SCENARIO_COLUMNS =
   "title, background, objective, rules, opening_scene, npcs, objectives, winning_targets, each_player_targets, failure_conditions, failure_turn_limit, ending_conditions, gm_notes, source_document, language, location_graph, endings";
 
 export async function POST(request: Request) {
-  let release: (() => Promise<void>) | undefined;
+  let release: (() => Promise<boolean>) | undefined;
   try {
     return await respond(request, cleanup => { release = cleanup; });
   } catch (err) {
     console.error("[gm/respond] pre-stream resolution failed", err);
-    if (release) await release();
-    return NextResponse.json({ error: "回合結算失敗，請重新整理房間。" }, { status: 500 });
+    const undone = release ? await release() : false;
+    return NextResponse.json({ error: undone ? TURN_UNDONE : "回合結算失敗，請重新整理房間。" }, { status: 500 });
   }
 }
 
-async function respond(request: Request, onLease: (cleanup: () => Promise<void>) => void) {
+/** What the player reads when a turn could not be told. */
+const TURN_UNDONE = "主持人這次沒有回應。這次沒有扣回合，請再試一次。";
+/** Everything about the room a turn may write before it is handed over. */
+const TURN_COLUMNS = [
+  "npc_states", "first_aid_log", "current_choices", "current_choices_for_player_id", "location_state", "inventory",
+  "objectives", "objective_progress", "pending_objective_turns", "story_ledger", "story_summary",
+] as const;
+
+async function respond(request: Request, onLease: (cleanup: () => Promise<boolean>) => void) {
   const supabase = createClient();
   // Authoritative in-room state (character HP/SAN) is written server-side from
   // resolved dice results. After hardening, `characters` has no client UPDATE
@@ -286,6 +298,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     round: room.current_round, progress: objProgress, roster: npcRoster,
     npcsHere: locationGraph && locState
       ? npcsPresentAt(locationGraph, locState, room.current_round, objProgress, node, npcRoster, npcStateNow) : [],
+    party: sortedByDex.filter((c) => c.id !== resolvedActor.id).map((c) => c.name),
   });
   // Clue ids this action obtains outright. Doing exactly what a clue's 取得方式
   // asks for needs no dice: the player saw the thing and picked it up. A
@@ -511,9 +524,51 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
   }
 
-  onLease(releaseLease);
+  // === UNDO === A turn is settled step by step (HP, map, bag, log) before the
+  // GM narrates it. If the narration then fails, the player has paid for a turn
+  // they never got to read. So remember how everything stood, and put it back.
+  const { data: roomBefore, error: roomBeforeErr } = await admin.from("rooms").select("*").eq("id", roomId).single();
+  const { data: partyBefore, error: partyBeforeErr } = await admin.from("characters").select("id, hp, san, mp").eq("room_id", roomId);
+  if (roomBeforeErr || partyBeforeErr || !roomBefore || !partyBefore) {
+    console.error(`[turn:undo] could not read the state before the turn, room=${roomId}:`, roomBeforeErr ?? partyBeforeErr);
+    await releaseLease();
+    return refuse("連線不穩，請再試一次。", 503);
+  }
+  // Read before the lease, so another request may have been mid-turn (or been
+  // undone) in between: never settle a turn on numbers that no longer hold.
+  const vitals = (list: any[]) => list.map((c) => `${c.id}:${c.hp}:${c.san}:${c.mp}`).sort().join();
+  if (vitals(partyBefore) !== vitals(characters) ||
+    JSON.stringify([roomBefore.location_state, roomBefore.npc_states, roomBefore.inventory]) !== JSON.stringify([room.location_state, room.npc_states, room.inventory])) {
+    await releaseLease();
+    return refuse("上一回合剛結算完，請再送出一次。", 409);
+  }
+  let handedOver = false;
+  let turnStartedAt: string | null = null;
+  /** Put the room back as it was before this turn. False when it could not be. */
+  async function undoTurn(): Promise<boolean> {
+    if (handedOver) return false;
+    try {
+      for (const c of partyBefore!)
+        await admin.from("characters").update({ hp: c.hp, san: c.san, mp: c.mp }).eq("id", c.id).throwOnError();
+      if (turnStartedAt) await admin.from("story_logs").delete().eq("room_id", roomId).gte("created_at", turnStartedAt)
+        .in("entry_type", ["action", "system", "location_media", "gm_response"]).throwOnError();
+      const back = Object.fromEntries(TURN_COLUMNS.filter((k) => k in roomBefore).map((k) => [k, roomBefore[k]]));
+      await admin.from("rooms").update(back).eq("id", roomId)
+        .eq("current_turn_player_id", user!.id).eq("current_round", room!.current_round).throwOnError();
+      await releaseLease();
+      console.warn(`[turn:undo] room=${roomId} round=${room!.current_round} actor=${resolvedActor.name}: narration failed, turn undone`);
+      return true;
+    } catch (err) {
+      console.error(`[turn:undo] FAILED room=${roomId} round=${room!.current_round}; the turn stays half settled:`, err);
+      await releaseLease();
+      return false;
+    }
+  }
+
+  onLease(undoTurn);
+  const dice = turnDice(roomId, room.current_round, user.id);
   if (mythosSpell) {
-    const cast = resolveMythosCast(mythosSpell, resolvedActor);
+    const cast = resolveMythosCast(mythosSpell, resolvedActor, dice);
     if (!cast.ok) {
       await releaseLease();
       return refuse("魔力不足，無法施術。");
@@ -537,7 +592,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       const npcDex = declaredNpc && typeof (declaredNpc as any).dex === "number" ? (declaredNpc as any).dex : null;
       dodgeVal = npcDex != null && npcDex > 0 ? dodgeFromDex(npcDex) : NPC_DEFAULT_DODGE;
     }
-    attack = resolveAttack(resolvedActor, dodgeVal, attackType, targetName, isNpc);
+    attack = withDice(dice, () => resolveAttack(resolvedActor, dodgeVal, attackType, targetName, isNpc));
     violence = { victim: targetName, victimIsNpc: isNpc, hurt: attack.damage > 0 };
     combatSettled.add(target!.key);
     if (attack.fumble) combatSettled.add(`PC:${resolvedActor.id}`);
@@ -588,7 +643,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     } else if (attack.fumble && resolvedActor) {
       // 大失敗 (critical failure): the attacker botches and hurts THEMSELVES —
       // stumbles into their own strike, recoil, a slip. 1d2 self-damage.
-      const selfDmg = rollInjuryDamage("minor").amount; // 1d2
+      const selfDmg = withDice(dice, () => rollInjuryDamage("minor")).amount; // 1d2
       const attackerRow = sortedByDex.find((c: any) => c.id === resolvedActor.id);
       const curHp = attackerRow ? attackerRow.hp : null;
       if (attackerRow && curHp != null && curHp > 0) {
@@ -637,7 +692,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // The horror SAN check stacks on top of the attack, exactly like every
     // other action — charging the monster must not be a way to DODGE the
     // scene's SAN roll.
-    const attackSanCheck = resolveSanCheck(sceneContext, resolvedActor); // the scene, not the player's words
+    const attackSanCheck = withDice(dice, () => resolveSanCheck(sceneContext, resolvedActor)); // the scene, not the player's words
     if (attackSanCheck && attackSanCheck.san_loss > 0) {
       const newSan = Math.max(0, resolvedActor.san - attackSanCheck.san_loss);
       actorBroke = newSan <= 0;
@@ -672,7 +727,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // ── Mythos cast — costs already rolled; apply them, then the effect ──
     // The horror SAN check stacks on top of the cast price, exactly like every
     // other action (casting must not be a way to DODGE the scene's SAN roll).
-    const mythosSanCheck = resolveSanCheck(sceneContext, resolvedActor); // the scene, not the player's words
+    const mythosSanCheck = withDice(dice, () => resolveSanCheck(sceneContext, resolvedActor)); // the scene, not the player's words
     const horrorLoss = mythosSanCheck?.san_loss ?? 0;
     const totalSanLoss = Math.min(resolvedActor.san, mythosCast.sanLoss + horrorLoss);
     const newMp = Math.max(0, (resolvedActor.mp ?? 0) - mythosCast.mpCost);
@@ -688,7 +743,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     if (mythosSpell.effect === "damage" && mythosKey) combatSettled.add(`NPC:${mythosKey}`);
     if (succeeded && mythosSpell.effect === "damage" && mythosTargetName) {
       // Shrivelling damage — same NPC-hp authority path as attacks, no dodge.
-      const damage = rollShrivellingDamage(mythosCast.outcome);
+      const damage = rollShrivellingDamage(mythosCast.outcome, dice);
       const npcStates = { ...npcStateNow };
       const stateKey = mythosKey!;
       let npc = npcStateEntry(stateKey, npcRoster, npcStates);
@@ -764,8 +819,14 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       san_check: mythosSanCheck, // separate dice box, same as normal actions
     };
   } else {
-    const rawRoll = resolveAction(pureWalk ? "" : actionText, resolvedActor, sceneContext,
-      forcedSkill ?? (movement.kind === "searchAt" ? "spot_hidden" : null), cluesPerformed.length > 0);
+    // Prying a safe open always takes a check, whatever words or skill were used:
+    // 「我試著打開保險箱」 is still prying when that is the only way in.
+    const prying = !!locationGraph && !!locState && movement.kind === "local" && checkKindOf(actionText, forcedSkill) !== "other" &&
+      needsForce(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode));
+    const rawRoll = withDice(dice, () => prying
+      ? resolveAction("撬開", resolvedActor, sceneContext)
+      : resolveAction(pureWalk ? "" : actionText, resolvedActor, sceneContext,
+          forcedSkill ?? (movement.kind === "searchAt" ? "spot_hidden" : null), cluesPerformed.length > 0));
     roll = applyInfluenceImmunity(rawRoll, addressed);
     if (roll !== rawRoll) immuneName = addressed!.name;
 
@@ -799,7 +860,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     content: actionText,
     roll_result: roll,
   }).select("created_at").single().throwOnError();
-  const turnStartedAt: string | null = actionRow?.created_at ?? null;
+  turnStartedAt = actionRow?.created_at ?? null;
 
   // Contested-attack damage feedback (written after the action so it reads in order).
   if (attackSystemLog) {
@@ -911,6 +972,20 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     }
   };
 
+  /** Put a clue in the party's bag, with everything that comes with it. */
+  function awardClue(ev: EvidenceDef, ledger: LedgerEntry[]) {
+    locState!.evidence_found.push(ev.id);
+    locationProgress = true;
+    evidenceAwardedThisTurn.push({ name: ev.name, id: ev.id });
+    inventory = addEvidenceItem(inventory, ev.name, ev.id, room!.current_round);
+    mapEvent(`📦 取得物品：${ev.name}`);
+    mapMedia(ev.reveal_image, ev.reveal_text, `🔍 你取得了「${ev.name}」。`);
+    ledger.push({
+      turn: room!.current_round, type: "clue", character: resolvedActor?.name ?? "Unknown",
+      fact: `取得證物「${ev.name}」`, node: actorNode ?? undefined,
+    });
+  }
+
   if (locationGraph && locState) {
     for (const a of caughtUp) {
       const place = locationGraph.nodes.find((n) => n.id === a.at);
@@ -935,26 +1010,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     const checkPermits = permitsEvidence(movement, passedCheck, travelDirective?.kind === "arrived" ? actorNode : null);
     if (!attackIntent && !mythosCast && (checkPermits || cluesPerformed.length > 0)) {
       const isSearch = movement.kind === "searchAt" || (movement.kind === "local" && movement.search);
-      const performed = performedClues(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode));
+      const performed = performedClues(actionText, locationGraph, locState, actorNode, clueCtxAt(actorNode), passedCheck);
       const matched = checkPermits
         ? [...matchEvidence(actionText, locationGraph, locState, isSearch, actorNode, clueCtxAt(actorNode)), ...performed]
         : performed.filter((e) => cluesPerformed.includes(e.id));
       const found = Array.from(new Map(matched.map((e) => [e.id, e])).values());
-      for (const ev of found) {
-        locState.evidence_found.push(ev.id);
-        locationProgress = true;
-        evidenceAwardedThisTurn.push({ name: ev.name, id: ev.id });
-        inventory = addEvidenceItem(inventory, ev.name, ev.id, room.current_round);
-        mapEvent(`📦 取得物品：${ev.name}`);
-        mapMedia(ev.reveal_image, ev.reveal_text, `🔍 你取得了「${ev.name}」。`);
-        locationLedgerEntries.push({
-          turn: room.current_round,
-          type: "clue",
-          character: resolvedActor?.name ?? "Unknown",
-          fact: `取得證物「${ev.name}」`,
-          node: actorNode ?? undefined,
-        });
-      }
+      for (const ev of found) awardClue(ev, locationLedgerEntries);
     }
 
     const movedNpcStates = refreshMap(room.current_round, objProgress, "action");
@@ -1001,7 +1062,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         blockedReason = "full_hp";
         firstAidNote = `${targetChar.name} 目前生命值已滿（HP ${targetChar.hp}/${maxHp}），這次沒有額外效果。`;
       } else {
-        const newHp = Math.min(maxHp, targetChar.hp + rollFirstAidHeal(roll.outcome));
+        const newHp = Math.min(maxHp, targetChar.hp + withDice(dice, () => rollFirstAidHeal(roll!.outcome!)));
         healed = newHp - targetChar.hp;
         await admin.from("characters").update({ hp: newHp }).eq("id", targetChar.id).throwOnError();
         targetChar.hp = newHp;
@@ -1079,7 +1140,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       if (living.length === 0) break;
       const target =
         living.find((c: any) => c.id === resolvedActor.id) ??
-        living[Math.floor(Math.random() * living.length)];
+        living[Math.floor(dice() * living.length)];
 
       const maxHp = st?.max_hp ?? (typeof declared?.hp === "number" ? declared.hp : 10);
       const curNpc = st ?? { hp: maxHp, max_hp: maxHp, alive: true };
@@ -1088,9 +1149,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         str: declared?.str, siz: declared?.siz, dex: declared?.dex,
         skills: declared?.skills ?? null, armed: declared?.armed === true,
       };
-      const result = resolveAttack(
+      const result = withDice(dice, () => resolveAttack(
         npcAsAttacker(profile), dodgeValueOf(target), npcAttackType(profile), target.name, false,
-      );
+      ));
 
       // The 閃避 the server rolled for the target — shown, so a player can see
       // the reaction happened instead of wondering why they never got one.
@@ -1111,7 +1172,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
         });
         putNpcState(states, key, { ...curNpc, stance: "hostile", last_attack_round: room.current_round });
       } else if (result.fumble) {
-        const selfDmg = rollInjuryDamage("minor").amount; // 1d2
+        const selfDmg = withDice(dice, () => rollInjuryDamage("minor")).amount; // 1d2
         const nHp = Math.max(0, curNpc.hp - selfDmg);
         putNpcState(states, key, { ...curNpc, hp: nHp, alive: nHp > 0, stance: "hostile", last_attack_round: room.current_round });
         logLine = `💥 ${npcName} 攻擊大失敗，反傷自己（−${selfDmg} HP）。`;
@@ -1557,6 +1618,19 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   // The last narration heard at `origin` says nothing about a place just entered.
   const peopleNote = exitInput ? npcComingsAndGoings(exitInput, actorNode === origin ? sceneContext : "") : null;
 
+  // === ITEMS THE STORY MAY HAND OVER === What the GM's narration is allowed to
+  // put in the actor's hands. It reports back in "obtained"; acceptObtained decides.
+  const checkOutcome = roll?.requires_check ? roll.outcome : null;
+  const checkPassed = checkOutcome === "success" || checkOutcome === "critical_success";
+  const mayObtain = !!locationGraph && !!locState && !attackIntent && !mythosCast && !pureWalk && !actorDied && !actorBroke &&
+    movement.kind !== "declined" && movement.kind !== "leaveMap" && (!checkOutcome || checkPassed);
+  const offered = mayObtain ? obtainableNow(locationGraph!, locState!, actorNode, clueCtxAt(actorNode), actionText, checkPassed) : [];
+  const obtainableDirective = !locationGraph ? null : offered.length
+    ? `CAN CHANGE HANDS THIS TURN (GM-internal — never hint that these exist or how to get them):\n${offered
+        .map((o) => `- [${o.clue.id}] ${o.clue.name} — ${o.from ? `held by ${o.from}; ` : ""}obtained by: ${o.how}`).join("\n")}\n` +
+      `If ${resolvedActor.name}'s action this turn amounts to one of these, in whatever words (「把那張舊卡遞給婆婆」 is showing her the card), narrate them actually receiving it and put its [id] in "obtained". If it does not, nobody hands it over or holds it out, and "obtained" is []. No other scenario item can be received this turn.`
+    : `NOTHING FURTHER CAN CHANGE HANDS THIS TURN${evidenceAwardedThisTurn.length ? " beyond the ITEMS AWARDED above" : ""}: do not narrate anyone giving ${resolvedActor.name} a scenario item, or them finding one. If they try, show in the scene why it does not happen yet. "obtained" is [].`;
+
   const input: GMAIInput = {
     scenarioTitle: scenario?.title ?? "Unknown Scenario",
     scenarioBackground: scenario?.background ?? null,
@@ -1592,6 +1666,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           .map((e) => `- ${e.name}`)
           .join("\n")}`
       : null,
+    obtainableDirective,
     currentRound: room.current_round,
     // Split party → the prompt asks for "choices": [], so the validator must
     // not reject the response for having 0 instead of 3.
@@ -1723,9 +1798,17 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      // A player who closes the page must not break the turn for the others.
+      let listening = true;
       function send(obj: any) {
-        controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+        if (!listening) return;
+        try { controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n")); }
+        catch (err) {
+          listening = false;
+          console.warn(`[gm/respond] room=${roomId} the player left mid-turn; finishing it anyway:`, err instanceof Error ? err.message : err);
+        }
       }
+      function finish() { try { controller.close(); } catch { listening = false; /* already closed by the player leaving */ } }
   try {
     // === PRELUDE (variant B) — show the mechanics BEFORE the narration ===
     // Every mechanical row this turn (the action + its dice, 📍 travel, 📦
@@ -1756,21 +1839,34 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       send({ type: "delta", text: deltaText });
     });
 
+    // No story, no turn: put everything back and let the player send it again.
+    if (gmResponse.isFallback) throw new Error("the GM gave no narration");
+
     // Consume only markers included in this successful scene narration.
-    if (!gmResponse.isFallback) {
-      if (locState?.pending_beats) locState.pending_beats = locState.pending_beats.filter(p => p.node !== actorNode);
-    } else if (locState && locationGraph && actorNode) {
-      // Visits and encounters already fired. Retry narration without replaying mechanics.
-      const node = actorNode;
-      const pending = (locState.pending_beats ??= []);
-      const queue = (beat: "entry" | number) => {
-        if (!pending.some(p => p.node === node && p.beat === beat)) pending.push({ node, beat });
-      };
-      if (travelDirective?.kind === "arrived" && travelDirective.firstVisit && travelDirective.node.on_enter) queue("entry");
-      for (const enc of locationFiredEncounters) {
-        const index = locationGraph.npc_encounters.indexOf(enc);
-        if (index >= 0) queue(index);
-      }
+    if (locState?.pending_beats) locState.pending_beats = locState.pending_beats.filter(p => p.node !== actorNode);
+
+    // === HAND-OVERS === The narration gave them something: into the bag it goes,
+    // if the server agrees it could be had. Before the buttons and the goals are
+    // worked out, because both look at what the party holds.
+    const exitLedger: LedgerEntry[] = [];
+    const gmAcquired = gmResponse.items?.acquired ?? [];
+    const awardedBefore = evidenceAwardedThisTurn.length;
+    if (locationGraph && locState) {
+      const official = (name: string) => locationGraph.nodes.flatMap((n) => n.evidence).some((e) => norm(e.name) === norm(name));
+      // Reported in the wrong field: by its full name, or as the thing somebody
+      // here was holding (「黑色會員卡」 for 店長的主會員卡).
+      const misfiled = gmAcquired.flatMap((a) => {
+        const hits = offered.filter((o) => norm(o.clue.name) === norm(a.name) ||
+          (o.from && clueWays(o.clue.how).some((w) => w.kind === "ask" && namesObject(a.name, w.object))));
+        return hits.length === 1 ? [hits[0].clue.id] : [];
+      });
+      const reported = [...(gmResponse.obtained ?? []), ...misfiled];
+      const { accepted, refused } = acceptObtained(reported, offered, locState, actionText, checkPassed);
+      for (const ev of accepted) awardClue(ev, exitLedger);
+      const impossible = gmAcquired.map((a) => a.name).filter((n) => official(n) && !evidenceAwardedThisTurn.some((e) => norm(e.name) === norm(n)));
+      if (accepted.length) console.info(`[items:obtained] room=${roomId} round=${room.current_round} node=${actorNode} given=${JSON.stringify(accepted.map((e) => e.id))}`);
+      if (refused.length || impossible.length)
+        console.warn(`[items:obtained] room=${roomId} round=${room.current_round} node=${actorNode} refused=${JSON.stringify(refused)} narrated_but_impossible=${JSON.stringify(impossible)}`);
     }
 
     // === VISIBLE OBJECTS === The prompt asks the GM to show every clue object
@@ -1797,7 +1893,6 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // === NPC EXITS === The story showed them go, so they are gone before the
     // next player acts: not on the buttons, not to be spoken to, not to be hit.
     const leftNow = new Set<string>();
-    const exitLedger: LedgerEntry[] = [];
     if (exitInput && exitPermit && !gmResponse.isFallback) {
       const { left, refused, returned } = settleNpcExits(gmResponse.npc_exits ?? [], exitPermit, exitInput);
       for (const l of left) {
@@ -1952,7 +2047,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       combatSettled.add(permitted.target);
       const injury = gmResponse.injury;
       const severity = permitted.severity;
-      const dmg = rollInjuryDamage(severity);
+      const dmg = withDice(dice, () => rollInjuryDamage(severity));
 
       if (permitted.target.startsWith("NPC:")) {
         const npcStates = { ...npcStateNow };
@@ -2099,10 +2194,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     // 2) Apply the GM's narrated acquire/consume events. Context-only — this
     //    never gates progression, so a stray item is harmless.
     const gmItems = gmResponse.items ?? null;
-    const evidenceNames = new Set(locationGraph?.nodes.flatMap(n => n.evidence.map(e => e.name.normalize("NFKC").trim().toLowerCase())));
+    const evidenceNames = new Set(locationGraph?.nodes.flatMap(n => n.evidence.map(e => norm(e.name))));
     const deniedSearch = movement.kind === "declined" || movement.kind === "leaveMap";
     const acquired = !deniedSearch && Array.isArray(gmItems?.acquired)
-      ? gmItems.acquired.filter(a => !evidenceNames.has(a.name.normalize("NFKC").trim().toLowerCase())).slice(0, 5)
+      ? gmItems.acquired.filter(a => !evidenceNames.has(norm(a.name)))
+        // The same thing under another name, already awarded this turn.
+        .filter(a => !evidenceAwardedThisTurn.some(e => nameWords(e.name).some(w => a.name.includes(w)))).slice(0, 5)
       : [];
     const consumed = Array.isArray(gmItems?.consumed)
       ? gmItems!.consumed.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 5)
@@ -2133,7 +2230,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     };
     const invResult = applyItemEvents(inventory, acquired, consumed, room.current_round);
     const inventoryChanged =
-      invResult.added.length > 0 || invResult.removed.length > 0;
+      invResult.added.length > 0 || invResult.removed.length > 0 || evidenceAwardedThisTurn.length > awardedBefore;
     inventory = invResult.next;
     if (inventoryChanged) {
       await admin.from("rooms").update({ inventory }).eq("id", roomId).throwOnError();
@@ -2461,6 +2558,9 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           room.current_round,
           npcRoster,
           livingIds,
+          // A round is over once everybody has had it — and once the judge has
+          // said what the last action achieved (it gets one more turn to catch up).
+          nextRound !== room.current_round && !objectiveJudgeDeferred,
         );
         waitingAt = firedEnding || !locState ? null : endingWaitingAt(
           effectiveEndings, locState, locationGraph,
@@ -2559,6 +2659,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       if (endUpdateErr) {
         throw endUpdateErr;
       }
+      handedOver = true;
       turnLockAcquired = false;
       if (preWrapRows.length) await admin.from("story_logs").insert(preWrapRows).throwOnError();
       await publishMapRows();
@@ -2575,7 +2676,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
           summary: ending.summary,
         },
       });
-      controller.close();
+      finish();
       return;
     }
 
@@ -2597,6 +2698,7 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
     if (handoffErr) {
       throw handoffErr;
     }
+    handedOver = true;
     turnLockAcquired = false;
     if (preWrapRows.length) await admin.from("story_logs").insert(preWrapRows).throwOnError();
     if (nextRound !== room.current_round) {
@@ -2612,12 +2714,12 @@ async function respond(request: Request, onLease: (cleanup: () => Promise<void>)
       choicesForPlayerId: nextPlayerId,
       gameEnded: false,
     });
-    controller.close();
+    finish();
   } catch (err: any) {
     console.error(`[gm/respond] turn stream failed for room=${roomId}:`, err);
-    await releaseLease();
-    send({ type: "error", error: "回合結算失敗，請重新整理房間。" });
-    controller.close();
+    const undone = await undoTurn();
+    send(undone ? { type: "error", retry: true, error: TURN_UNDONE } : { type: "error", error: "回合結算失敗，請重新整理房間。" });
+    finish();
   }
     },
   });

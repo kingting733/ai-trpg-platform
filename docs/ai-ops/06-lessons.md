@@ -224,3 +224,10 @@
 - Fix: `walk.ts` reads official names (places, evidence, NPCs) from the text and checks each can be reached, taken or met in time; an objective naming none is reported as 無法確認. `checkScenarioQuality` now also refuses unreachable places, goals and endings.
 - Rule: a checker needs three answers — yes, no, and cannot tell. Test it with scenarios broken on purpose AND good ones with awkward wording.
 - File updated: lessons, story-machine README/rubric.
+
+### 2026-12-30 — The story said "she gives you the card", the bag stayed empty
+- Context: a blind playtest of 打烊補貨 as a player who did not know the story, then seven fixes in one pass (Carbon reviewed the plan).
+- Root causes: (1) items were awarded only when the typed sentence matched the 取得方式; the GM narrated hand-overs the server never heard about; (2) 「特別」 was read as the refusal 「別」, and quoted speech counted as an action; (3) an AI failure kept every side effect of the turn and passed the turn on; (4) buttons were checked for the object but not for the item's own name; (5) a 撬開 way was free, like picking up paper; (6) `round:N` endings fired on the first player's action of round N.
+- Fix: `clue-way.ts` splits a 取得方式 into ways and reads the player's clauses; the server lists what may change hands, the GM reports ids in `obtained`, `acceptObtained` decides (`[items:obtained]` in the log); a turn without narration is undone from a snapshot (`[turn:undo]`) and the client gets its text back; dice come from room + round + player, so a retry cannot re-roll; force ways take a STR check; failure endings wait for the round to finish.
+- Rules: (a) when the GM can narrate a state change, give it a field to report it in and let the server accept or refuse; (b) a turn is all or nothing: no story, no cost; (c) if a turn can be retried, its dice must not change; (d) test matching with whole sentences people really type, wanted AND unwanted ones; (e) test what is hidden from players as well: buttons and scenery lines may not name what nobody has seen.
+- Files updated: lessons, `CLAUDE.md` map, playtest README (+ `rules.mjs`), story-machine README (+ `pickup.ts`).

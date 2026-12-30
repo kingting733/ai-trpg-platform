@@ -8,6 +8,7 @@ import { startAi } from "./ai.mjs";
 import { startSite } from "./site.mjs";
 import { BREAKS } from "./breaks.mjs";
 import { play } from "./play.mjs";
+import { rules } from "./rules.mjs";
 import { STORY } from "./story.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,8 @@ const stamp = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toIS
 const out = join(here, "results", stamp + (port === 4390 ? "" : `-${port}`) + (broken ? `-${broken}` : ""));
 mkdirSync(out, { recursive: true });
 
+// What the site rightly logs when this check makes the storyteller fail.
+const ON_PURPOSE = /streaming attempt \d\/2 parse failed: AI API error: \{\}|turn stream failed for room=\S+ Error: the GM gave no narration|narration failed, turn undone/;
 const started = [], t0 = Date.now(), html = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 let report = { results: [], shots: [] };
 try {
@@ -34,10 +37,11 @@ try {
   const site = await startSite({ repo, dir: work, port, dbPort: port + 1, aiPort: port + 2, anonKey: ANON_KEY, serviceKey: SERVICE_KEY, breakWith: BREAKS[broken]?.apply, breakName: broken, onStep: console.log }); started.push(site);
   const chrome = ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"].find(existsSync);
   const browser = await chromium.launch(chrome ? { executablePath: chrome } : { channel: "chrome" }); started.push({ stop: () => browser.close() });
-  report = await play({ browser, url: site.url, db, storyId, accounts, out, note: console.log });
+  report = await play({ browser, url: site.url, db, ai, storyId, accounts, out, note: console.log });
+  report.results.push(...await rules({ browser, url: site.url, db, ai, accounts, storyId, note: console.log }));
   const add = (name, list) => report.results.push({ name, ok: !list.length, detail: [...new Set(list)].slice(0, 6).join("\n") });
   add("資料庫沒有拒絕任何要求", db.problems);
-  add("伺服器沒有記錄錯誤", site.logs.filter((l) => /⨯|error|failed|exception|fallback/i.test(l)));
+  add("伺服器沒有記錄錯誤", site.logs.filter((l) => /⨯|error|failed|exception|fallback/i.test(l) && !ON_PURPOSE.test(l)));
   add("每一種 AI 問題都有準備好的回答", ai.problems);
   if (db.fresh.length) report.results.push({ name: "這次有新的資料庫檔案，上線前要先在 Supabase 執行", ok: true, warn: true, detail: db.fresh.join("\n") });
   writeFileSync(join(out, "server.log"), site.logs.join("\n"));

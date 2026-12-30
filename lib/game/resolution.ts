@@ -209,7 +209,7 @@ const STAT_RULES: StatRule[] = [
     "kill", "stab", "shoot", "tackle", "wrestle",
     "break down", "force open", "force the door", "pry open",
     "攻擊", "打擊", "揮拳", "格鬥", "扭打", "砸", "撞開", "破門",
-    "用力推", "強行推", "用力扳", "踹開", "猛拉", "扯開",
+    "用力推", "強行推", "用力扳", "踹開", "猛拉", "扯開", "撬開",
   ]},
   { stat: "con", category: "physical", keywords: [
     "endure", "withstand", "tough out", "ignore the pain", "resist the poison",
@@ -230,12 +230,22 @@ const STAT_RULES: StatRule[] = [
   ]},
 ];
 
+let dice: () => number = Math.random;
+
+/** Throw every die inside `fn` from this source. `fn` must not await: other
+ *  rooms share this module. */
+export function withDice<T>(source: () => number, fn: () => T): T {
+  const was = dice;
+  dice = source;
+  try { return fn(); } finally { dice = was; }
+}
+
 function rollD100(): number {
-  return Math.floor(Math.random() * 100) + 1;
+  return Math.floor(dice() * 100) + 1;
 }
 
 function rollDice(sides: number): number {
-  return Math.floor(Math.random() * sides) + 1;
+  return Math.floor(dice() * sides) + 1;
 }
 
 function rollDiceN(n: number, sides: number): number {

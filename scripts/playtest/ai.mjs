@@ -7,6 +7,9 @@ import { EPILOGUE, OPENING, SCENES, choicesFor } from "./story.mjs";
 export async function startAi({ port }) {
   const asked = [], problems = [];
   let turn = 0, menus = 0;
+  // Answers prepared by a check, used before the fixed story: "fail" = the AI
+  // is out of order, or { scene, data } = say exactly this.
+  const script = [];
   const server = createServer(async (req, res) => {
     const chunks = []; for await (const c of req) chunks.push(c);
     let body; try { body = JSON.parse(Buffer.concat(chunks).toString()); } catch { res.writeHead(400).end(); return; }
@@ -18,9 +21,11 @@ export async function startAi({ port }) {
     };
     if (body.stream) {
       asked.push("故事");
-      const scene = SCENES[turn] ?? `雨還在下。\n\n燈塔裡很安靜，這是第 ${turn + 1} 段。`;
-      const data = { npc_exits: [], choices: choicesFor(turn + 1), memory: [`第 ${turn + 1} 段的事`], injury: null, items: { acquired: [], consumed: [] }, move_to: null, npc_calmed: null };
-      turn++;
+      const said = script.shift();
+      if (said === "fail") { res.writeHead(500).end("{}"); return; }
+      const scene = said ? said.scene ?? "店裡很安靜。" : SCENES[turn] ?? `雨還在下。\n\n燈塔裡很安靜，這是第 ${turn + 1} 段。`;
+      const data = { npc_exits: [], choices: choicesFor(turn + 1), memory: [`第 ${turn + 1} 段的事`], injury: null, items: { acquired: [], consumed: [] }, move_to: null, npc_calmed: null, ...said?.data };
+      if (!said) turn++;
       const whole = `${scene}\n<<<DATA>>>\n${JSON.stringify(data)}`;
       res.writeHead(200, { "content-type": "text/event-stream" });
       // Small uneven pieces, so markers and the data line arrive cut in half.
@@ -42,5 +47,5 @@ export async function startAi({ port }) {
     say("不認得", "{}");
   });
   await new Promise((ok, no) => server.once("error", no).listen(port, "127.0.0.1", ok));
-  return { asked, problems, stop: () => { server.closeAllConnections(); server.close(); } };
+  return { asked, problems, script, stop: () => { server.closeAllConnections(); server.close(); } };
 }

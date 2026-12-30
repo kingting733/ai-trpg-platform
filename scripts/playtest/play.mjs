@@ -9,7 +9,7 @@ const squash = (s) => s.replace(/\s+/g, "");
 const LEAK = /\[\[|\]\]|\*\*|<<<|>>>|"(?:choices|memory|npc_exits)"|undefined|NaN|\[object|null/;
 const pieces = (s) => plain(s).split(/\n\n/).map(squash);
 
-export async function play({ browser, url, db, storyId, accounts, out, note }) {
+export async function play({ browser, url, db, ai, storyId, accounts, out, note }) {
   const results = [], shots = [];
   const check = (name, ok, detail = "") => { results.push({ name, ok: !!ok, detail: ok ? "" : String(detail) }); note(`${ok ? "✓" : "✗"} ${name}${ok || !detail ? "" : `：${detail}`}`); return ok; };
   const warn = (name, detail) => results.push({ name, ok: true, warn: true, detail });
@@ -136,6 +136,19 @@ export async function play({ browser, url, db, storyId, accounts, out, note }) {
     await press(phone, "開始冒險", phone.page.getByRole("button", { name: "開始冒險" }));
     for (const p of both) await until(p, `${p.label}看得到開場故事`, shows, [pieces(OPENING), ".rm-prose"], 25000);
 
+    // The storyteller is out of order: nothing is spent, and the words come back.
+    {
+      const p = await phone.page.locator(".rm-say input:enabled").count() ? phone : desk, text = "仔細檢查書桌的抽屜";
+      const said = p.page.waitForEvent("dialog", { timeout: 20000 }).then(async (d) => { const m = d.message(); await d.accept(); return m; }).catch(() => "");
+      const vitals = () => db.query("select id, hp, san, mp from characters order by id"), before = JSON.stringify(await vitals());
+      ai.script.push("fail", "fail");
+      await p.page.fill(".rm-say input", text); await press(p, "AI 壞掉時送出行動", p.page.getByRole("button", { name: "送出行動" }));
+      check("AI 壞掉：玩家看到「沒有扣回合」", /沒有扣回合/.test(await said), "沒有跳出說明");
+      await until(p, "AI 壞掉：打的字還在輸入框裡，可以直接重送", (t) => document.querySelector(".rm-say input:enabled")?.value === t, text, 10000);
+      check("AI 壞掉：沒有留下行動，回合和生命也沒變", (await count()) === 0 && JSON.stringify(await vitals()) === before && (await db.query("select current_round r from rooms"))[0].r === 1);
+      check("AI 壞掉：畫面上也沒有留下那次行動", await p.page.locator(".rm-deed").count() === 0);
+      await p.page.fill(".rm-say input", "");
+    }
     const first = await turn(1, "自己打字", async (p) => {
       await choices(p, "開場後"); await shot(p, "開場故事和選項");
       const text = "仔細檢查書桌的抽屜";

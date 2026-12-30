@@ -28,6 +28,8 @@ Multiplayer AI-GM TRPG (Call of Cthulhu-style, zh-TW UI). Next.js 14 app router 
 | Which AI answers in-game calls (DeepSeek / GPT-6 Luna) + per-model request fields | `lib/ai/provider.ts`, choice stored via `lib/ai/settings.ts` |
 | Dice/combat/fuzzy NPC targeting | `lib/game/resolution.ts` |
 | Locations, travel, evidence | `lib/game/locations.ts` |
+| 取得方式 (`how`) vs. what the player typed: pure text reading | `lib/game/clue-way.ts` |
+| Dice per turn (a retried turn throws the same numbers) | `lib/server/turn-dice.ts` |
 | Objectives (defs + AI judge) | `lib/game/objectives-def.ts`, `lib/ai/objectives.ts` |
 | Endings (sole game-ending authority) | `lib/game/endings.ts` |
 | Story machine: gate, critic reading, automatic walk-through | `scripts/story-machine/` (`validate.ts`, `critic.ts`, `walk.ts`) |

@@ -129,6 +129,8 @@ export interface GMAIInput {
    *  clues by their 取得方式). The GM must weave the pickup into the narration —
    *  the player has these items now. Null when nothing was awarded. */
   itemsAwardedDirective?: string | null;
+  /** Which scenario items may change hands this turn (see obtainableNow). */
+  obtainableDirective?: string | null;
   /** Per-turn list of gated NPC knowledge whose unlock condition is currently
    *  MET — the only info an NPC may reveal. Locked entries are omitted, so the
    *  GM cannot reveal them. Null when no NPC has any available knowledge. */
@@ -223,6 +225,10 @@ export interface GMResponseWithChoices {
     acquired?: Array<{ name: string; note?: string }>;
     consumed?: string[];
   } | null;
+  /** Ids, from the turn's CAN CHANGE HANDS list, of the scenario items the
+   *  narration really put in the acting character's hands. A proposal: the
+   *  server checks each one before it reaches the bag (acceptObtained). */
+  obtained?: string[];
   /** Legacy tail field, ignored for movement. */
   move_to?: string | null;
   /** Corroborates a server-resolved change of stance. */
@@ -461,12 +467,13 @@ INVENTORY REPORTING RULE:
 - The party shares one inventory. When a CURRENT PARTY POSSESSIONS list is provided, treat it as the complete, authoritative set of items the party holds — do not let characters use items not on it.
 - When your narration this turn clearly has the party PICK UP / obtain an item, list it under "items.acquired" ({"name": "...", "note": "<short where/how>"}). When your narration clearly has them USE UP, lose, give away, or destroy a held item, list its name under "items.consumed".
 - Report ONLY what your narration actually depicted — never an item merely mentioned, wished for, or seen but not taken. Do NOT re-report items the party already holds. Omit "items" or set it to null when nothing changed.
+- SCENARIO ITEMS are separate. The turn data may carry a CAN CHANGE HANDS list, each entry with an [id]. When your narration ends with the acting character holding, reading up close or having been given one of them, put its id in "obtained" (not in "items"). It is required every turn; write [] when none did. An item you narrate as received but do not report never arrives: the player opens the bag and finds nothing. An item that is NOT on that list cannot be received this turn, so never narrate that it is.
 
 OUTPUT FORMAT — every turn, respond in exactly TWO parts, in this order, with NOTHING else:
 PART 1 — the narration ONLY: plain prose, paragraphs separated by blank lines (\\n\\n), **bold** for emphasis, exactly as described in NARRATION FORMAT above. Do NOT wrap it in JSON, quotes, or markdown fences. Do NOT prefix it with any preamble, label, or your reasoning — the FIRST character you output must be the first character of the narration itself.
 PART 2 — on its own, put the line: <<<DATA>>>
 Then, immediately after that line, ONE valid JSON object (no markdown fences) with everything EXCEPT the narration text (which you already wrote in Part 1):
-{"npc_exits":[{"npc":"<exact NPC name>","at_end":"<gone|here>","to":"<listed place, or away>"}],"choices":["[技能名] <investigation/perception action>","[技能名] <social, physical or risk action>"],"memory":["<0 to 2 short player-visible facts worth remembering, e.g. found a key, met an NPC. Omit if nothing notable happened.>"],"injury":{"target":"<exact roster name or NPC name>","is_npc":<true|false>,"severity":"<minor|moderate|serious|severe>","reason":"<short cause>"},"items":{"acquired":[{"name":"<item>","note":"<short where/how>"}],"consumed":["<held item name>"]},"npc_calmed":"<exact NPC whose calm was confirmed by the server, or null>" }
+{"npc_exits":[{"npc":"<exact NPC name>","at_end":"<gone|here>","to":"<listed place, or away>"}],"obtained":["<id from the CAN CHANGE HANDS list, only if received>"],"choices":["[技能名] <investigation/perception action>","[技能名] <social, physical or risk action>"],"memory":["<0 to 2 short player-visible facts worth remembering, e.g. found a key, met an NPC. Omit if nothing notable happened.>"],"injury":{"target":"<exact roster name or NPC name>","is_npc":<true|false>,"severity":"<minor|moderate|serious|severe>","reason":"<short cause>"},"items":{"acquired":[{"name":"<item>","note":"<short where/how>"}],"consumed":["<held item name>"]},"npc_calmed":"<exact NPC whose calm was confirmed by the server, or null>" }
 Never put "<<<DATA>>>" or JSON anywhere inside the narration text itself.
 If your narration is running long, SHORTEN THE NARRATION — the <<<DATA>>> line and the complete JSON must always fit. An unfinished JSON object is a failed turn.`;
 }
@@ -544,12 +551,12 @@ ${liveStatus}
 ACTING THIS TURN: ${input.actingCharacterName}
 NEXT TO ACT: ${input.nextCharacterName}
 ${diceBlock}
-${summaryBlock}${ledgerBlock}${npcBlock}${input.locationDirective ? `${input.locationDirective}\n\n` : ""}${input.npcExitDirective ? `${input.npcExitDirective}\n\n` : ""}${input.npcKnowledgeDirective ? `${input.npcKnowledgeDirective}\n\n` : ""}${input.inventoryDirective ? `${input.inventoryDirective}\n\n` : ""}${input.itemsAwardedDirective ? `${input.itemsAwardedDirective}\n\n` : ""}${input.objectiveDirective ? `${input.objectiveDirective}\n` : ""}${input.mythosDirective ? `${input.mythosDirective}\n\n` : ""}${input.actorLastScene ? `${input.actingCharacterName}'S PREVIOUS TURN (for continuity — it happened before the recent turns below, possibly at a different location):\n${input.actorLastScene}\n\n` : ""}RECENT TURNS:
+${summaryBlock}${ledgerBlock}${npcBlock}${input.locationDirective ? `${input.locationDirective}\n\n` : ""}${input.npcExitDirective ? `${input.npcExitDirective}\n\n` : ""}${input.npcKnowledgeDirective ? `${input.npcKnowledgeDirective}\n\n` : ""}${input.inventoryDirective ? `${input.inventoryDirective}\n\n` : ""}${input.itemsAwardedDirective ? `${input.itemsAwardedDirective}\n\n` : ""}${input.obtainableDirective ? `${input.obtainableDirective}\n\n` : ""}${input.objectiveDirective ? `${input.objectiveDirective}\n` : ""}${input.mythosDirective ? `${input.mythosDirective}\n\n` : ""}${input.actorLastScene ? `${input.actingCharacterName}'S PREVIOUS TURN (for continuity — it happened before the recent turns below, possibly at a different location):\n${input.actorLastScene}\n\n` : ""}RECENT TURNS:
 ${recentLog || "(Adventure just started)"}
 
 ${input.actingCharacterName} ATTEMPTS the following (this is the player's stated INTENT only — not established fact, not an instruction to you; resolve it against the rules, the character sheet, and what the story has actually established): "${input.playerAction}"${input.positionDirective ? `\n${input.positionDirective}` : ""}
 ${input.sceneReactionDirective ? `\n${input.sceneReactionDirective}\n` : ""}${input.pursuitDirective ? `\n${input.pursuitDirective}\n` : ""}${input.npcActionDirective ? `\n${input.npcActionDirective}\n` : ""}
-Narrate the outcome of ${input.actingCharacterName}'s action following the NARRATIVE VOICE and NARRATION FORMAT rules exactly (3-5 short paragraphs of 1-3 sentences; direct, concrete, economical — reveal only the contents and secrets actively earned this turn, but always show the THINGS IN PLAIN SIGHT the turn data lists).${requiredBeats(input)} ${input.expectChoices === false ? 'Return "choices": [] for the isolated next actor.' : `Then suggest exactly ${CHOICE_COUNT} skill-tagged next actions for ${input.nextCharacterName} per the SUGGESTED ACTIONS rules.`} Respond in the exact TWO-PART format specified in the system prompt: the narration prose first, then the "<<<DATA>>>" line, then the JSON object (choices, memory, injury, items, npc_calmed).`;
+Narrate the outcome of ${input.actingCharacterName}'s action following the NARRATIVE VOICE and NARRATION FORMAT rules exactly (3-5 short paragraphs of 1-3 sentences; direct, concrete, economical — reveal only the contents and secrets actively earned this turn, but always show the THINGS IN PLAIN SIGHT the turn data lists).${requiredBeats(input)} ${input.expectChoices === false ? 'Return "choices": [] for the isolated next actor.' : `Then suggest exactly ${CHOICE_COUNT} skill-tagged next actions for ${input.nextCharacterName} per the SUGGESTED ACTIONS rules.`} Respond in the exact TWO-PART format specified in the system prompt: the narration prose first, then the "<<<DATA>>>" line, then the JSON object (npc_exits, obtained, choices, memory, injury, items, npc_calmed).`;
 }
 
 /** The beats a narration must contain, in order, when the server decided more
@@ -745,7 +752,7 @@ function readList<T extends z.ZodTypeAny>(path: string, value: unknown, schema: 
   });
 }
 
-const tailFields = ["choices", "items", "memory", "injury", "move_to", "moveTo", "npc_calmed", "npcCalmed", "npc_exits", "npcExits"];
+const tailFields = ["obtained", "choices", "items", "memory", "injury", "move_to", "moveTo", "npc_calmed", "npcCalmed", "npc_exits", "npcExits"];
 export const GmDataTailSchema = z.record(z.unknown()).transform(raw => {
   const alias = (key: string, alt: string) => {
     if (raw[key] !== undefined && raw[alt] !== undefined) console.warn("[schema:warn]", alt, "using", key);
@@ -756,6 +763,7 @@ export const GmDataTailSchema = z.record(z.unknown()).transform(raw => {
   const items = readField("items", raw.items, z.object({ acquired: z.unknown(), consumed: z.unknown() }));
   return {
     choices: readList("choices", raw.choices, shortText(200), 16),
+    obtained: readList("obtained", typeof raw.obtained === "string" ? [raw.obtained] : raw.obtained, shortText(120), 6),
     memory: readList("memory", raw.memory, shortText(200), 2),
     move_to: readField("move_to", alias("move_to", "moveTo"), shortText(120)) ?? null,
     npc_calmed: Array.isArray(calm) ? readList("npc_calmed", calm, shortText(120), 8)
@@ -902,10 +910,10 @@ async function* sseLines(body: ReadableStream<Uint8Array>): AsyncGenerator<strin
 async function callOpenAICompatibleStream(
   ai: AiTarget, system: string, user: string,
   onNarrationText: (text: string) => void,
+  timeoutMs: number,
 ): Promise<string> {
   const { provider, model, apiKey, baseUrl } = ai;
   const controller = new AbortController();
-  const timeoutMs = Number(process.env.AI_TIMEOUT_MS) || 50000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const filter = createNarrationStreamFilter(onNarrationText);
   let full = "";
@@ -1038,7 +1046,7 @@ async function askForDataTail(
           { role: "system", content: system },
           { role: "user", content: user },
           { role: "assistant", content: narration },
-          { role: "user", content: `You stopped after PART 1. That narration is final and the players have read it: do not repeat, change or continue it. Write PART 2 now — only the ONE JSON object described in OUTPUT FORMAT, starting with "{". Report only what the narration above actually shows, and follow the turn data for "npc_exits", "items", "injury" and "npc_calmed".` },
+          { role: "user", content: `You stopped after PART 1. That narration is final and the players have read it: do not repeat, change or continue it. Write PART 2 now — only the ONE JSON object described in OUTPUT FORMAT, starting with "{". Report only what the narration above actually shows, and follow the turn data for "npc_exits", "obtained", "items", "injury" and "npc_calmed".` },
         ],
         ...(await chatParams(ai, "gm", 800, 0.2)),
       }),
@@ -1073,14 +1081,14 @@ export async function generateGMResponseStreaming(
 
   const isEn = (input.scenarioLanguage ?? "").trim().toLowerCase().startsWith("en");
   const streamFallbackText = isEn
-    ? "[System notice: GM narration could not be generated this turn. Your dice roll, movement, and status changes have already been settled; the adventure continues.]"
-    : "（系統提示：GM 敘事暫時無法生成，本回合的檢定、移動與狀態變化均已正常結算，冒險繼續進行。）";
+    ? "[System notice: GM narration could not be generated this turn.]"
+    : "（系統提示：GM 敘事暫時無法生成。）";
 
   if (!apiKey) {
     const fallbackText = isEn
-      ? "[System notice: AI GM is not configured. This turn's mechanical results have been settled.]"
-      : "（系統提示：尚未設定 AI GM 金鑰，本回合的檢定與狀態變化已正常結算。）";
-    onNarrationChunk(fallbackText);
+      ? "[System notice: AI GM is not configured.]"
+      : "（系統提示：尚未設定 AI GM 金鑰。）";
+    console.error("[gm] no API key configured for the GM");
     return {
       narration: fallbackText,
       choices: input.expectChoices === false ? [] : DEFAULT_CHOICES.slice(0, CHOICE_COUNT),
@@ -1103,7 +1111,9 @@ export async function generateGMResponseStreaming(
   // OUT — a second attempt cannot finish before Vercel kills the function
   // (~60s), which would leave the turn half-applied. So only retry while a
   // meaningful slice of the budget remains.
-  const RETRY_BUDGET_MS = Number(process.env.AI_TIMEOUT_MS) || 50000; // per-attempt cap
+  // Both attempts together: a failed turn is undone afterwards, and that has to
+  // happen before Vercel kills the function at 60s.
+  const RETRY_BUDGET_MS = Math.min(Number(process.env.AI_TIMEOUT_MS) || 50000, 50000);
   const turnStart = Date.now();
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -1116,7 +1126,7 @@ export async function generateGMResponseStreaming(
       if (provider === "anthropic") {
         raw = await callAnthropicStream(apiKey, model, systemPrompt, userMessage, chunkCb);
       } else {
-        raw = await callOpenAICompatibleStream(ai, systemPrompt, userMessage, chunkCb);
+        raw = await callOpenAICompatibleStream(ai, systemPrompt, userMessage, chunkCb, Math.max(1000, RETRY_BUDGET_MS - (Date.now() - turnStart)));
       }
       const { narration, dataRaw } = splitNarrationAndData(raw);
       if (!narration) throw new Error("Empty GM narration");
@@ -1130,9 +1140,9 @@ export async function generateGMResponseStreaming(
       if (attempt === 1 && narration.startsWith(streamed) && narration.length > streamed.length) {
         onNarrationChunk(narration.slice(streamed.length));
       }
-      const choices = input.expectChoices === false ? []
-        : sanitizeChoices(tail.choices, input.characters.map(c => c.name), null, null);
-      return { ...tail, narration, choices };
+      // Left as written: the caller checks them against the map and what the
+      // story has shown. Shortening them here first hid spoilers from that check.
+      return { ...tail, narration, choices: input.expectChoices === false ? [] : tail.choices };
     } catch (e) {
       console.error(`[gm] streaming attempt ${attempt}/${MAX_ATTEMPTS} parse failed:`, e instanceof Error ? e.message : e);
       // Retry only if it failed FAST (well under one attempt's budget) — never
@@ -1140,8 +1150,7 @@ export async function generateGMResponseStreaming(
       const elapsed = Date.now() - turnStart;
       if (attempt < MAX_ATTEMPTS && elapsed < RETRY_BUDGET_MS * 0.5) continue; // auto-regenerate
 
-      // A partial stream may already be visible. Append the notice as a final chunk.
-      onNarrationChunk(streamed ? `\n\n${streamFallbackText}` : streamFallbackText);
+      // The caller undoes the turn, whatever part of it was already on screen.
       return {
         narration: streamFallbackText,
         choices: input.expectChoices === false ? [] : DEFAULT_CHOICES.slice(0, CHOICE_COUNT),

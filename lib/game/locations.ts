@@ -6,6 +6,7 @@
 // state and given narration directives; it never decides what is locked,
 // unlocked, or who is present.
 
+import { clueWays, nameWords, namesObject, playerWords, stripSpeech, wayScore, type ClueWay, type People } from "@/lib/game/clue-way";
 import { type NpcRef, npcDisplayName, npcStateEntry, npcStateKey } from "@/lib/game/npc";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -1416,7 +1417,6 @@ function typedPlaces(graph: LocationGraph, state: LocationState, origin: string 
   return { find, similar, mentionsOther };
 }
 const outside = /^(?:go outside|leave (?:this|the) (?:room|map|building)|(?:走到|前往|去|走去|走出|離開)(?:外面|室外|街上|這裡|這裏|此地|地圖)|出去)$/i;
-const stripSpeech = (s: string) => s.replace(/「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|"[^"]*(?:"|$)/g, " ");
 
 export function classifyMovement(
   raw: string, graph: LocationGraph | null, state: LocationState | null, origin: string | null,
@@ -1636,38 +1636,12 @@ function howIsGenericSearch(how?: string): boolean {
 }
 
 // ── Clue objects ─────────────────────────────────────────────────────────────
-// A 取得方式 is "verb + object" (「撿起湖邊的殘頁」). The OBJECT is what the
-// narration has to show and what the player will name back in their own words
-// (「查看地上的殘頁」) — matching the whole phrase never recognised those.
-
-const CLUE_VERB_RE = /^(?:用手電筒|仔細|小心|認真)*(?:查看|翻看|翻查|搜查|檢查|觀察|閱讀|撿起|拾起|拿起|拿走|拿取|取下|取走|取得|撬開|打開|掀開|向|照|翻|看|讀|搜|撿|拿|取|撬|查)+/;
-const CLUE_PLACE_RE = /^.{1,4}?[上下旁邊後前裡內中](?=.{2,}$)/;
-const CLUE_TOUCH_RE = /走近|靠近|行近|撿|拾|拿|取|執|攞|看|睇|望|查|翻|讀|閱|照|搜|撬|打開|掀|摸|檢|觀察|研究|收起|帶走|抄|拍|pick|take|grab|read|look|examin|inspect|search|open/i;
-const CLUE_REFUSE_RE = /不要|不去|不想|不看|不拿|不碰|不理|別|唔好|唔去|唔理/;
-const CLUE_NOT_ME_RE = /不要|不去|不想|不看|不拿|不碰|不理|別|唔好|唔去|唔理|問|叫|請|告訴|說|講|談/;
-
-/** 取得方式 without its closing full stop: 「翻查日結簿。」 made the object
- *  「日結簿。」, which no player ever types. */
-function plainHow(how: string | undefined): string {
-  return (how ?? "").trim().replace(/[。．.!！?？…；;，,\s]+$/, "");
-}
+// Reading the wording itself — a 取得方式, and the player's sentence — lives in
+// clue-way.ts. Here it meets the map: what is found, who is present, the round.
 
 /** The thing a clue's 取得方式 acts on, e.g. 撿起湖邊的殘頁 → 殘頁. "" if none. */
 export function clueObject(how: string): string {
-  const h = plainHow(how);
-  if (!h) return "";
-  const tail = h.split(/[的之]/).pop()!.trim();
-  const noVerb = (tail === h ? h.replace(CLUE_VERB_RE, "") : tail).trim();
-  const noPlace = noVerb.replace(CLUE_PLACE_RE, "").trim();
-  const obj = noPlace.length >= 2 ? noPlace : noVerb;
-  return obj.length >= 2 ? obj : "";
-}
-
-/** Does the text name this object — in full, or by the tail of a long name
- *  (「工具箱」 for 維修工具箱)? */
-function namesObject(text: string, obj: string): boolean {
-  if (!obj) return false;
-  return text.includes(obj) || (obj.length >= 4 && (text.includes(obj.slice(-3)) || text.includes(obj.slice(-2))));
+  return clueWays(how)[0]?.object ?? "";
 }
 
 /** What is needed to judge whether a clue can be had right now. */
@@ -1677,57 +1651,160 @@ export interface ClueContext {
   roster?: NpcRef[];
   /** NPC refs standing at the actor's node. */
   npcsHere?: string[];
+  /** The players' investigators: handing something to one of them is not
+   *  handing it to an NPC. */
+  party?: string[];
 }
 
+/** The roster NPC a 取得方式 gets the thing from. */
+function clueHolder(e: EvidenceDef, roster: NpcRef[]): NpcRef | undefined {
+  return roster.filter((n) => n.name && e.how.includes(n.name)).sort((a, b) => b.name.length - a.name.length)[0];
+}
+
+const isHere = (n: NpcRef, ctx: ClueContext) => {
+  const key = npcStateKey(n.name, ctx.roster ?? []);
+  return (ctx.npcsHere ?? []).some((ref) => npcStateKey(ref, ctx.roster ?? []) === key);
+};
+
+/** Is this one way open right now: its round has come, the person it needs is
+ *  here (or gone), and what it shows them has been found? */
+function wayOpen(way: ClueWay, e: EvidenceDef, graph: LocationGraph, state: LocationState, ctx: ClueContext): boolean {
+  if (way.fromRound > ctx.round) return false;
+  if (way.show && graph.nodes.some((n) => n.evidence.some((x) => x.id !== e.id && x.name.includes(way.show) && !state.evidence_found.includes(x.id)))) return false;
+  if (!ctx.npcsHere) return true;
+  const holder = clueHolder(e, ctx.roster ?? []);
+  if (!holder) return true;
+  if (way.whileAway) return !isHere(holder, ctx);
+  if (way.kind !== "ask") return true;
+  const key = npcStateKey(holder.name, ctx.roster ?? []);
+  const placed = graph.npc_placements.some((p) => npcStateKey(p.npc, ctx.roster ?? []) === key) || !!moveInForce(state, key, -1, ctx.round);
+  return !placed || isHere(holder, ctx);
+}
+
+const openWays = (e: EvidenceDef, graph: LocationGraph, state: LocationState, ctx?: ClueContext): ClueWay[] =>
+  clueWays(e.how).filter((w) => !ctx || wayOpen(w, e, graph, state, ctx));
+
 /** Can this clue be obtained at all right now? No while its own `when` is
- *  unmet, nor while the roster NPC it must be got from is somewhere else. */
+ *  unmet, nor while every way to it is closed. */
 export function clueAvailable(e: EvidenceDef, graph: LocationGraph, state: LocationState, ctx?: ClueContext): boolean {
   if (!ctx) return !e.when?.length;
   if (e.when?.length && !condSatisfied(e.when, state, graph, ctx.round, ctx.progress)) return false;
-  const roster = ctx.roster ?? [];
-  const how = (e.how ?? "").trim();
-  if (!ctx.npcsHere || !CLUE_HELD_RE.test(how)) return true;
-  const holder = roster.filter((n) => n.name && how.includes(n.name)).sort((a, b) => b.name.length - a.name.length)[0];
-  if (!holder) return true;
-  const key = npcStateKey(holder.name, roster);
-  const placed = graph.npc_placements.some((p) => npcStateKey(p.npc, roster) === key) || !!moveInForce(state, key, -1, ctx.round);
-  return !placed || ctx.npcsHere.some((ref) => npcStateKey(ref, roster) === key);
+  return !clueWays(e.how).length || openWays(e, graph, state, ctx).length > 0;
 }
 
-/** Clues whose 取得方式 this action PERFORMS: the player handles the very object
- *  the creator named. Those need no dice. Conservative — a negation, a question
- *  to somebody, or an object shared by two unfound clues matches nothing. */
+/** The one clue here whose 取得方式 this action carries out, and whether that
+ *  takes force (prying a safe is never free). Conservative — a refusal, a
+ *  question, or an object shared by two unfound clues matches nothing. */
+function clueDone(
+  actionText: string,
+  graph: LocationGraph,
+  state: LocationState,
+  atNode: string | null | undefined,
+  ctx?: ClueContext,
+): { clue: EvidenceDef; force: boolean } | null {
+  const node = graph.nodes.find((n) => n.id === atNode);
+  if (!node || !actionText.trim()) return null;
+  const said = playerWords(actionText);
+  if (!said.clauses.length) return null;
+  const roster = ctx?.roster ?? [];
+  const held = graph.nodes.flatMap((n) => n.evidence).filter((e) => state.evidence_found.includes(e.id))
+    .flatMap((e) => [e.name, e.name.split(/[的之]/).pop()!]);
+  let best: { clue: EvidenceDef; way: ClueWay; score: number }[] = [];
+  for (const clue of node.evidence) {
+    if (state.evidence_found.includes(clue.id)) continue;
+    const holder = clueHolder(clue, roster);
+    const who: People = {
+      holder: holder?.name ?? "",
+      others: [...roster.filter((n) => n !== holder).map((n) => n.name), ...(ctx?.party ?? [])].filter(Boolean),
+      holderAlone: !!holder && !!ctx && isHere(holder, ctx) && new Set((ctx.npcsHere ?? []).map((r) => npcStateKey(r, roster))).size === 1,
+    };
+    const ways = clueWays(clue.how);
+    // Known from somebody who has since left: the thing may be called by name.
+    const itemName = ways.some((w) => w.kind === "ask") ? ways.find((w) => w.kind === "ask")!.object : "";
+    const scored = ways.map((way) => ({
+      clue, way,
+      score: Math.max(wayScore(way, said, who, held, itemName),
+        way.whileAway && itemName ? wayScore({ ...way, object: itemName }, said, who, held) : 0),
+    })).filter((x) => x.score > 0 && (!ctx || wayOpen(x.way, clue, graph, state, ctx)));
+    // 「用密碼打開」 is not prying it open, even though the safe is the same.
+    const other = ways.some((w) => w.tool && said.whole.includes(w.tool));
+    const top = scored.filter((x) => !(other && x.way.force)).sort((a, b) => b.score - a.score || Number(a.way.force) - Number(b.way.force))[0];
+    if (top) best.push(top);
+  }
+  const score = Math.max(0, ...best.map((x) => x.score));
+  best = best.filter((x) => x.score === score);
+  if (best.length !== 1 || !clueAvailable(best[0].clue, graph, state, ctx)) return null;
+  return { clue: best[0].clue, force: best[0].way.force };
+}
+
+/** Clues whose 取得方式 this action PERFORMS. Those need no dice — except by
+ *  force, which counts only once a check has been passed. */
 export function performedClues(
   actionText: string,
   graph: LocationGraph,
   state: LocationState,
   atNode: string | null | undefined,
   ctx?: ClueContext,
+  passedCheck = false,
 ): EvidenceDef[] {
+  const done = clueDone(actionText, graph, state, atNode, ctx);
+  return done && (!done.force || passedCheck) ? [done.clue] : [];
+}
+
+/** This action tries to pry something open: it has to be rolled for. */
+export function needsForce(
+  actionText: string, graph: LocationGraph, state: LocationState, atNode: string | null | undefined, ctx?: ClueContext,
+): boolean {
+  return clueDone(actionText, graph, state, atNode, ctx)?.force === true;
+}
+
+// ── Hand-overs the story itself brings about ─────────────────────────────────
+// Players say things no matcher will ever cover (「我把那張舊卡遞給婆婆」). The GM
+// understands them and used to narrate the receipt changing hands — while the
+// bag stayed empty. So the server tells it which clues can change hands this
+// turn, it reports the ones its narration really gave, and the server decides.
+
+export interface Obtainable { clue: EvidenceDef; how: string; from: string | null }
+
+/** What may be obtained at this node this turn. `forced` = a check was passed. */
+export function obtainableNow(
+  graph: LocationGraph, state: LocationState, atNode: string | null | undefined, ctx: ClueContext,
+  actionText: string, forced: boolean,
+): Obtainable[] {
   const node = graph.nodes.find((n) => n.id === atNode);
-  const text = actionText.trim();
-  if (!node || !text) return [];
-  const unfound = node.evidence.filter((e) => e.how?.trim() && !state.evidence_found.includes(e.id));
-  const exact = unfound.filter((e) => plainHow(e.how) && text.includes(plainHow(e.how)));
-  if (exact.length) return exact.filter((e) => clueAvailable(e, graph, state, ctx));
-  if (CLUE_REFUSE_RE.test(text)) return [];
-  const touching = CLUE_TOUCH_RE.test(text);
-  const requesting = /要|索|借|討|交/.test(text);
-  if (!touching && !requesting) return [];
-  const asking = CLUE_NOT_ME_RE.test(text);
-  // Asking for something IS the way to get what somebody holds — provided the
-  // person named is the one holding it, or at least is here.
-  const named = (ctx?.roster ?? []).filter((n) => n.name && text.includes(n.name));
-  const hits = unfound.filter((e) => {
-    if (!namesObject(text, clueObject(e.how))) return false;
-    const held = CLUE_HELD_RE.test(e.how.trim());
-    if (!touching && !held) return false;
-    if (!asking) return true;
-    if (!held) return false;
-    return named.every((n) => e.how.includes(n.name) ||
-      (ctx?.npcsHere ?? []).some((ref) => npcStateKey(ref, ctx!.roster ?? []) === npcStateKey(n.name, ctx!.roster ?? [])));
+  return (node?.evidence ?? []).filter((e) => !state.evidence_found.includes(e.id) && clueAvailable(e, graph, state, ctx)).flatMap((clue) => {
+    const ways = openWays(clue, graph, state, ctx).filter((w) => !w.force || forced)
+      .filter((w) => !w.tool || actionText.includes(w.tool));
+    if (!ways.length) return [];
+    const holder = ways[0].kind === "ask" ? clueHolder(clue, ctx.roster ?? []) : undefined;
+    return [{ clue, how: ways.map((w) => w.text).join("；或"), from: holder && isHere(holder, ctx) ? holder.name : null }];
   });
-  return hits.length === 1 ? hits.filter((e) => clueAvailable(e, graph, state, ctx)) : [];
+}
+
+/** Turn the GM's report into clues to award. It names them by id (or exact
+ *  name); everything else is refused and says why. Somebody handing a thing over
+ *  is taken at its word — the creator's conditions are already met. A thing
+ *  simply lying here must be one the story has shown or a passed check found,
+ *  and the player must have been dealing with it. */
+export function acceptObtained(
+  reported: string[], offered: Obtainable[], state: LocationState, actionText: string, passedCheck: boolean,
+): { accepted: EvidenceDef[]; refused: string[] } {
+  const accepted: EvidenceDef[] = [], refused: string[] = [];
+  const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase();
+  const said = playerWords(actionText).whole;
+  for (const raw of Array.from(new Set(reported.map(norm)))) {
+    const o = offered.find((x) => norm(x.clue.id) === raw) ?? offered.find((x) => norm(x.clue.name) === raw);
+    if (!o) { refused.push(`${raw}:not-offered`); continue; }
+    if (accepted.includes(o.clue)) continue;
+    if (!o.from) {
+      const words = [...clueWays(o.clue.how).map((w) => w.object), ...nameWords(o.clue.name)];
+      if (!passedCheck && !words.some((w) => namesObject(said, w))) { refused.push(`${raw}:not-what-the-player-did`); continue; }
+      if (!passedCheck && !state.clues_shown.includes(o.clue.id)) { refused.push(`${raw}:never-shown`); continue; }
+    }
+    if (accepted.length >= 2) { refused.push(`${raw}:too-many`); continue; }
+    accepted.push(o.clue);
+  }
+  return { accepted, refused };
 }
 
 // ── What the players can SEE of a clue ───────────────────────────────────────
@@ -1738,19 +1815,24 @@ export function performedClues(
 /** Inside, under or behind something, or only found by looking for it: the
  *  object is NOT in plain sight and must never be volunteered. */
 const CLUE_HIDDEN_RE = /(?:地板|床|毯|枕|石|櫃|土)下|找到|找出|搜出|尋找|發現|得知|(?:裡|裏|內|底下|下面|背後|夾層|暗格|縫隙)面?的/;
-/** In somebody's possession — only their being here and showing it reveals it. */
-const CLUE_HELD_RE = /^(?:向|跟|同|從|問|請|叫|說服).+?(?:拿|要|取|借|討|問|說|交)/;
 const CLUE_SPOT_RE = /[底下後裡內旁]$/;
 
 interface ClueSight { id: string; object: string; phrase: string; spot: boolean }
 
 function clueSight(e: EvidenceDef): ClueSight | null {
-  const how = plainHow(e.how);
-  const object = clueObject(how);
-  if (!object || CLUE_HIDDEN_RE.test(how) || CLUE_HELD_RE.test(how)) return null;
-  const phrase = how.replace(CLUE_VERB_RE, "").trim();
-  if (!phrase || phrase.length > 20) return null;
-  return { id: e.id, object, phrase, spot: CLUE_SPOT_RE.test(object) };
+  // Only a thing that simply lies there: not one in somebody's possession, and
+  // not one that has to be dug out first.
+  const way = clueWays(e.how)[0];
+  if (!way || way.kind === "ask" || !way.object || !way.phrase || way.phrase.length > 20 || CLUE_HIDDEN_RE.test(way.text)) return null;
+  return { id: e.id, object: way.object, phrase: way.phrase, spot: CLUE_SPOT_RE.test(way.object) };
+}
+
+/** Has this text shown the clue's object? Something in a person's hands counts
+ *  only when named properly: any other 「收據」 is not her receipt. */
+function showsClue(text: string, e: EvidenceDef): boolean {
+  return clueWays(e.how).some((w) => w.kind === "ask"
+    ? text.includes(w.object) && w.object.length >= 3 || text.includes(e.name)
+    : namesObject(text, w.object));
 }
 
 /** Clue objects standing in plain sight at a node that its story has not shown
@@ -1779,7 +1861,7 @@ export function undescribedSights(
 export function markCluesShown(graph: LocationGraph, state: LocationState, nodeId: string | null | undefined, text: string): void {
   const node = graph.nodes.find((n) => n.id === nodeId);
   for (const e of node?.evidence ?? []) {
-    if (!state.clues_shown.includes(e.id) && namesObject(text, clueObject(e.how))) state.clues_shown.push(e.id);
+    if (!state.clues_shown.includes(e.id) && showsClue(text, e)) state.clues_shown.push(e.id);
   }
 }
 
@@ -1828,16 +1910,23 @@ export function unshownClueObjects(
   // Shown but out of reach (behind the glass) is not a button either.
   const known = (e: EvidenceDef) => state.evidence_found.includes(e.id) ||
     (state.clues_shown.includes(e.id) && clueAvailable(e, graph, state, ctx));
+  const objectsOf = (e: EvidenceDef) => clueWays(e.how).map((w) => w.object).filter(Boolean);
   const here = graph.nodes.find((n) => n.id === nodeId)?.evidence ?? [];
-  const visibleHere = here.filter(known).map((e) => clueObject(e.how)).filter(Boolean);
+  const elsewhere = graph.nodes.filter((n) => n.id !== nodeId).flatMap((n) => n.evidence).filter((e) => !state.evidence_found.includes(e.id));
+  const visibleHere = here.filter(known).flatMap(objectsOf);
   const objects = [
-    ...here.filter((e) => !known(e)).map((e) => clueObject(e.how)),
-    ...graph.nodes.filter((n) => n.id !== nodeId).flatMap((n) => n.evidence)
-      .filter((e) => !state.evidence_found.includes(e.id))
-      .map((e) => clueObject(e.how))
-      .filter((obj) => !namesObject(shownText, obj)),
+    ...here.filter((e) => !known(e)).flatMap(objectsOf),
+    ...elsewhere.flatMap(objectsOf).filter((obj) => !namesObject(shownText, obj)),
   ];
-  return Array.from(new Set(objects.filter((obj) => obj && !visibleHere.some((v) => v.includes(obj)))));
+  // What the thing IS, not only where it lies: 「拿出宵夜收據換門卡」 told the
+  // player about a card nobody had mentioned. Words of anything already found or
+  // read in the story stay free to use. Having seen the safe is not knowing what
+  // is in it: a clue that was shown makes its OBJECT familiar, never its name.
+  const familiar = [shownText, ...graph.nodes.flatMap((n) => n.evidence).flatMap((e) =>
+    state.evidence_found.includes(e.id) ? [e.name] : state.clues_shown.includes(e.id) ? objectsOf(e) : [])].join("\n");
+  const names = [...here, ...elsewhere].filter((e) => !state.evidence_found.includes(e.id))
+    .flatMap((e) => nameWords(e.name)).filter((w) => !familiar.includes(w));
+  return Array.from(new Set([...objects, ...names].filter((obj) => obj && !visibleHere.some((v) => v.includes(obj)))));
 }
 
 // ── Pursuit ──────────────────────────────────────────────────────────────────
@@ -1918,10 +2007,10 @@ export function matchEvidence(
   if (!node) return [];
   const unfound = node.evidence.filter((e) => !state.evidence_found.includes(e.id) && clueAvailable(e, graph, state, ctx));
   if (unfound.length === 0) return [];
-  const a = stripSpeech(actionText).toLowerCase().split(/[，,；;。]/)
-    .filter(c => !/[?？]|(?:不要|不會|沒有|別|如果|問.*是否|問.*有沒有)/.test(c)).join(" ");
+  const a = playerWords(actionText).clauses
+    .filter(c => !c.question && !/問.*(?:是否|有沒有)/.test(c.text)).map(c => c.text).join(" ").toLowerCase();
   const specific = unfound.filter(e => mentionScore(a, e.name) > 0 ||
-    (!!e.how && !howIsGenericSearch(e.how) && a.includes(e.how.trim().toLowerCase())));
+    (!!e.how && !howIsGenericSearch(e.how) && clueWays(e.how).some(w => a.includes(w.text.toLowerCase()))));
   return specific.length ? specific : isSearch ? unfound.filter(e => howIsGenericSearch(e.how)).slice(0, 1) : [];
 }
 
@@ -1990,15 +2079,18 @@ export function composeSceneChoices(
     const p = resolveNpcPresence(graph, state, currentRound, objectiveProgress, n.id ?? n.name, npcRoster, npcStates);
     return p.kind === "offstage" || (p.kind === "at" && p.node !== nodeId);
   });
-  for (const how of (node?.evidence ?? [])
-    .filter((e) => !state.evidence_found.includes(e.id) && state.clues_shown.includes(e.id))
-    .filter((e) => clueAvailable(e, graph, state, {
-      round: currentRound, progress: objectiveProgress, roster: npcRoster,
-      npcsHere: evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, nodeId, npcRoster),
-    }))
-    .map((e) => e.how.trim())
-    .filter((how) => how && !notHere.some((n) => n.name && how.includes(n.name)) && !npcRoster.some((n) => n.name && how.endsWith(n.name)))) {
-    out.push(`[偵查] ${clip(how)}`);
+  const ctx: ClueContext = {
+    round: currentRound, progress: objectiveProgress, roster: npcRoster,
+    npcsHere: evaluateNpcPlacements(graph, state, currentRound, objectiveProgress, nodeId, npcRoster),
+  };
+  for (const e of node?.evidence ?? []) {
+    if (state.evidence_found.includes(e.id) || !state.clues_shown.includes(e.id) || !clueAvailable(e, graph, state, ctx)) continue;
+    // One way that is open now, never the whole 「…，或…」.
+    const way = openWays(e, graph, state, ctx).find((w) => !w.tool);
+    if (!way) continue;
+    const how = way.showText || way.text;
+    if (notHere.some((n) => n.name && how.includes(n.name)) || npcRoster.some((n) => n.name && how.endsWith(n.name))) continue;
+    out.push(way.kind === "touch" && !way.force ? `[偵查] ${clip(how)}` : clip(how));
   }
 
   // 2. Engage — an NPC present at this node (placed or anchored, and still alive).
